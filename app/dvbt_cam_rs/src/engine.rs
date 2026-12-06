@@ -823,9 +823,11 @@ pub fn detect_devices() -> DeviceList {
         }
     }
 
+    let mut has_pulse_default = false;
     if which_exe("pactl").is_some() {
         let (rc, out, _) = run_cmd_capture(&["pactl", "list", "sources"], 2000);
         if rc == 0 && !out.trim().is_empty() {
+            has_pulse_default = true;
             dl.audios.push(AudioDev {
                 id: "pulse:default".to_string(),
                 label: "System Default Microphone (Pulse/PipeWire)".to_string(),
@@ -855,16 +857,51 @@ pub fn detect_devices() -> DeviceList {
             flush(&cur_name, &cur_desc, &mut dl.audios);
         }
     }
+    if !has_pulse_default {
+        // PipeWire / PulseAudio minimal installs without pulseaudio-utils (pactl):
+        if let Ok(rt) = env::var("XDG_RUNTIME_DIR") {
+            let p_sock = Path::new(&rt).join("pulse").join("native");
+            let pw_sock = Path::new(&rt).join("pipewire-0");
+            if p_sock.exists() || pw_sock.exists() {
+                dl.audios.push(AudioDev {
+                    id: "pulse:default".to_string(),
+                    label: "System Default Microphone (Pulse/PipeWire)".to_string(),
+                });
+            }
+        }
+    }
 
+    let mut alsa_found = false;
     if which_exe("arecord").is_some() {
         let (rc, out, _) = run_cmd_capture(&["arecord", "-l"], 2000);
         if rc == 0 {
             for line in out.lines() {
                 if let Some((cnum, cname, dnum, dname)) = parse_alsa_line(line.trim()) {
+                    alsa_found = true;
                     dl.audios.push(AudioDev {
                         id: format!("alsa:plughw:{},{}", cnum, dnum),
                         label: format!("ALSA: {} — {} (hw:{},{})", cname, dname, cnum, dnum),
                     });
+                }
+            }
+        }
+    }
+    if !alsa_found {
+        // Pure-Rust fallback via /proc/asound/pcm when alsa-utils (arecord) is not installed
+        if let Ok(pcm) = fs::read_to_string("/proc/asound/pcm") {
+            for line in pcm.lines() {
+                if !line.contains("capture") { continue; }
+                let mut parts = line.split(':');
+                let id_part = parts.next().unwrap_or("").trim();
+                let name_part = parts.next().unwrap_or("").trim();
+                if let Some((cs, ds)) = id_part.split_once('-') {
+                    if let (Ok(cnum), Ok(dnum)) = (cs.trim().parse::<u32>(), ds.trim().parse::<u32>()) {
+                        let lbl = if name_part.is_empty() { format!("hw:{},{}", cnum, dnum) } else { name_part.to_string() };
+                        dl.audios.push(AudioDev {
+                            id: format!("alsa:plughw:{},{}", cnum, dnum),
+                            label: format!("ALSA: {} (hw:{},{})", lbl, cnum, dnum),
+                        });
+                    }
                 }
             }
         }
