@@ -257,7 +257,7 @@ function DvbtTxPage() {
 function DvbtWebcamPage() {
   return (
     <div className="page">
-      <iframe src="/DVB-T/webcam.html?embed=1&v=2" title="DVB-T Webcam" className="dvbt-frame" allow="camera; microphone; autoplay" />
+      <iframe src="/DVB-T/webcam.html?embed=1&v=3" title="DVB-T Webcam" className="dvbt-frame" allow="camera; microphone; autoplay" />
     </div>
   );
 }

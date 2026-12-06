@@ -40,10 +40,10 @@
   .badge.err { background: color-mix(in oklab, var(--red) 18%, transparent); border-color: color-mix(in oklab, var(--red) 45%, transparent); color: var(--red); }
 
   .container { max-width: 1320px; margin: 12px auto; padding: 0 14px 20px; display: flex; flex-direction: column; gap: 12px; }
-  .previews { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  @media (max-width: 860px) { .previews { grid-template-columns: 1fr; } }
-  .controls-grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px; align-items: start; }
-  @media (max-width: 860px) { .controls-grid { grid-template-columns: 1fr; } }
+  .previews { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+  @media (max-width: 860px) { .previews { grid-template-columns: minmax(0, 1fr); } }
+  .controls-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 12px; align-items: start; }
+  @media (max-width: 860px) { .controls-grid { grid-template-columns: minmax(0, 1fr); } }
 
   .card { background: var(--panel); border: 1px solid var(--border-soft); border-radius: var(--r); padding: 13px 15px; box-shadow: var(--shadow); }
   .card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 8px; flex-wrap: wrap; }
@@ -54,12 +54,12 @@
   .vid-pill { position: absolute; top: 8px; left: 8px; padding: 3px 9px; border-radius: 6px; font-size: 0.72rem; font-weight: 700; letter-spacing: 0.04em; background: rgba(0,0,0,0.68); border: 1px solid rgba(255,255,255,0.12); color: var(--text); }
   .vid-pill.live { background: rgba(201,59,43,0.9); border-color: #ff6b5b; color: #fff; }
 
-  .row { margin-bottom: 10px; }
-  .row label { display: flex; justify-content: space-between; font-size: 0.76rem; color: var(--muted); margin-bottom: 4px; gap: 8px; }
-  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+  .row { margin-bottom: 10px; min-width: 0; }
+  .row label { display: flex; justify-content: space-between; align-items: center; font-size: 0.76rem; color: var(--muted); margin-bottom: 4px; gap: 8px; }
+  .two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 9px; }
 
   select, input[type="text"], input[type="password"], input[type="number"] {
-    width: 100%; background-color: #14161a; background-color: var(--inset); color: #eceff4; color: var(--text);
+    width: 100%; min-width: 0; max-width: 100%; background-color: #14161a; background-color: var(--inset); color: #eceff4; color: var(--text);
     border: 1px solid var(--border); border-radius: var(--r-sm); padding: 7px 9px;
     font-size: 0.84rem; font-family: "IBM Plex Mono", ui-monospace, monospace;
   }
@@ -67,6 +67,9 @@
     -webkit-appearance: none;
     appearance: none;
     padding-right: 28px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23b6bcc6' d='M2.2 4.2L6 8l3.8-3.8-.9-.9L6 6.2 3.1 3.3z'/%3E%3C/svg%3E");
     background-repeat: no-repeat;
     background-position: right 9px center;
@@ -246,7 +249,7 @@
           <select id="f-cam"></select>
         </div>
         <div class="row">
-          <label><span>Microphone</span></label>
+          <label><span>Audio Source / Microphone</span><button type="button" class="sm" id="btn-unlock-mic" style="padding:1px 7px;font-size:0.68rem;display:none;" title="Grant microphone permission to list all audio inputs">Unlock Mics</button></label>
           <select id="f-mic"></select>
         </div>
       </div>
@@ -1101,14 +1104,24 @@ function makeAdtsHeader(aacLen, sampleRate = 48000, channels = 2) {
 // =========================================================================
 // Camera & Microphone Management + Optional Browser UVC PTZ
 // =========================================================================
+let micUserChoseNone = !!(savedWcamPrefs && savedWcamPrefs.micId === 'none');
+let micsNeedUnlock = false;
+
 async function refreshDevices(activeCamId = null, activeMicId = null, requestPerm = false) {
-  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+  const unlockBtn = $('btn-unlock-mic');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+    $('f-cam').innerHTML = '<option value="">(HTTPS required for camera)</option>';
+    $('f-mic').innerHTML = '<option value="none">(HTTPS required for audio)</option>';
+    micsNeedUnlock = false;
+    if (unlockBtn) unlockBtn.style.display = 'none';
+    return;
+  }
   let list = await navigator.mediaDevices.enumerateDevices();
   let cams = list.filter(d => d.kind === 'videoinput');
   let mics = list.filter(d => d.kind === 'audioinput');
-  // If microphone labels/IDs are still masked by browser privacy (only 1 blank placeholder),
-  // request brief audio permission when explicitly refreshing so all mics become visible.
-  const micsMasked = !mics.length || mics.every(d => !d.deviceId || !d.label);
+  // If microphone labels/IDs are still masked by browser privacy (0 items or blank placeholder),
+  // request brief audio permission when explicitly refreshing/unlocking so all audio sources become visible.
+  let micsMasked = !mics.length || mics.every(d => !d.deviceId || !d.label);
   if (requestPerm && micsMasked && navigator.mediaDevices.getUserMedia) {
     try {
       const tmp = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
@@ -1116,10 +1129,19 @@ async function refreshDevices(activeCamId = null, activeMicId = null, requestPer
       list = await navigator.mediaDevices.enumerateDevices();
       cams = list.filter(d => d.kind === 'videoinput');
       mics = list.filter(d => d.kind === 'audioinput');
-    } catch (e) {}
+      micsMasked = !mics.length || mics.every(d => !d.deviceId || !d.label);
+    } catch (e) {
+      if (e && e.name === 'NotAllowedError') {
+        showErr('Microphone permission denied by browser — allow microphone access in the address bar, then click Unlock Mics.');
+      }
+    }
   }
+  micsNeedUnlock = micsMasked;
+  if (unlockBtn) unlockBtn.style.display = micsMasked ? 'inline-block' : 'none';
+
   const prevCam = (typeof activeCamId === 'string' && activeCamId) ? activeCamId : $('f-cam').value;
-  const prevMic = (typeof activeMicId === 'string' && activeMicId) ? activeMicId : $('f-mic').value;
+  const rawPrevMic = (typeof activeMicId === 'string' && activeMicId) ? activeMicId : $('f-mic').value;
+  const prevMic = (rawPrevMic === 'none' && !micUserChoseNone) ? 'default' : rawPrevMic;
   $('f-cam').innerHTML = cams.length ? '' : '<option value="">(No camera)</option>';
   cams.forEach((d, i) => {
     const o = document.createElement('option');
@@ -1131,18 +1153,27 @@ async function refreshDevices(activeCamId = null, activeMicId = null, requestPer
   const realMics = mics.filter(d => d.deviceId !== 'communications');
   const micList = realMics.length ? realMics : mics;
   let matchedMic = false;
-  micList.forEach((d, i) => {
+  if (micList.length === 0) {
+    // Before mic permission is granted (e.g. Firefox/Safari), enumerateDevices() may return 0 audioinputs.
+    // Provide a Default Audio Source option so openCamera() still requests mic permission instead of getting stuck on 'none'!
     const o = document.createElement('option');
-    o.value = d.deviceId;
-    o.textContent = d.label || `Microphone ${i + 1}`;
-    if (prevMic === 'none') { /* keep No Audio selected */ }
-    else if (prevMic && d.deviceId === prevMic) { o.selected = true; matchedMic = true; }
+    o.value = 'default';
+    o.textContent = 'Default Audio Source (grant mic permission)';
     $('f-mic').appendChild(o);
-  });
-  if (prevMic === 'none') {
+  } else {
+    micList.forEach((d, i) => {
+      const o = document.createElement('option');
+      o.value = d.deviceId || 'default';
+      o.textContent = d.label || `Default Audio Source (click Unlock Mics)`;
+      if (prevMic === 'none' && micUserChoseNone) { /* keep No Audio selected */ }
+      else if (prevMic && o.value === prevMic) { o.selected = true; matchedMic = true; }
+      $('f-mic').appendChild(o);
+    });
+  }
+  if (prevMic === 'none' && micUserChoseNone) {
     $('f-mic').value = 'none';
-  } else if (!matchedMic && micList.length > 0) {
-    $('f-mic').value = micList[0].deviceId;
+  } else if (!matchedMic) {
+    $('f-mic').value = micList.length > 0 ? (micList[0].deviceId || 'default') : 'default';
   }
 }
 
@@ -2507,9 +2538,18 @@ $('f-cam').addEventListener('change', () => {
   else openCamera().catch(e => showErr('Camera error: ' + e.message));
 });
 $('f-mic').addEventListener('change', () => {
+  micUserChoseNone = ($('f-mic').value === 'none');
   saveWcamPrefs();
   if (streaming) startStreaming();
   else if (mediaStream) openCamera().catch(e => showErr('Camera error: ' + e.message));
+});
+$('btn-unlock-mic')?.addEventListener('click', async () => {
+  micUserChoseNone = false;
+  await refreshDevices(null, null, true);
+  if (mediaStream && !streaming) openCamera().catch(() => {});
+});
+$('f-mic').addEventListener('mousedown', () => {
+  if (micsNeedUnlock) refreshDevices(null, null, true).catch(() => {});
 });
 document.querySelectorAll('.res-btn').forEach(b => b.addEventListener('click', () => {
   document.querySelectorAll('.res-btn').forEach(x => x.classList.remove('active'));
