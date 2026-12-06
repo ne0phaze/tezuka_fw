@@ -1635,7 +1635,7 @@ pub struct CamEngine {
     log_state: Mutex<LogState>,
     frame: (Mutex<FrameState>, Condvar),
     overlay_wake: (Mutex<()>, Condvar),
-    hb_wake: (Mutex<()>, Condvar),
+    hb_wake: (Mutex<u64>, Condvar),
     pub boot_id: String,
     clock_file: String,
     bar_file: String,
@@ -1777,7 +1777,7 @@ impl CamEngine {
                 Condvar::new(),
             ),
             overlay_wake: (Mutex::new(()), Condvar::new()),
-            hb_wake: (Mutex::new(()), Condvar::new()),
+            hb_wake: (Mutex::new(0), Condvar::new()),
             boot_id,
             clock_file,
             bar_file,
@@ -1837,7 +1837,8 @@ impl CamEngine {
     }
 
     pub fn notify_heartbeat(&self) {
-        let _g = self.hb_wake.0.lock().unwrap();
+        let mut g = self.hb_wake.0.lock().unwrap();
+        *g = g.wrapping_add(1);
         self.hb_wake.1.notify_all();
     }
 
@@ -1852,6 +1853,7 @@ impl CamEngine {
         // Native Rust deadman heartbeat thread: immune to Chromium background-tab/window throttling
         // and zero-wakeup when idle. Fires immediately on stream start and every 1.5 s while streaming.
         while !self.stop_bg.load(Ordering::Relaxed) {
+            let gen_before = *self.hb_wake.0.lock().unwrap();
             let active = {
                 let s = self.state.lock().unwrap();
                 if s.mode == "streaming" && !s.cfg.sdr_ip.is_empty() && is_safe_host(&s.cfg.sdr_ip) {
@@ -1863,10 +1865,14 @@ impl CamEngine {
             if let Some((ip, tok)) = active {
                 let _ = crate::server::sdr_http_request(&ip, 8089, "/api/tx/heartbeat", "POST", "{}", 1500, &tok);
                 let g = self.hb_wake.0.lock().unwrap();
-                drop(self.hb_wake.1.wait_timeout(g, Duration::from_millis(1500)));
+                if *g == gen_before && !self.stop_bg.load(Ordering::Relaxed) {
+                    drop(self.hb_wake.1.wait_timeout(g, Duration::from_millis(1500)));
+                }
             } else {
-                let g = self.hb_wake.0.lock().unwrap();
-                drop(self.hb_wake.1.wait(g));
+                let mut g = self.hb_wake.0.lock().unwrap();
+                while *g == gen_before && !self.stop_bg.load(Ordering::Relaxed) {
+                    g = self.hb_wake.1.wait(g).unwrap();
+                }
             }
         }
     }

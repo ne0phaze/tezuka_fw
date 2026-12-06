@@ -606,6 +606,7 @@ class CamEngine:
 
     def _tx_heartbeat_loop(self):
         while True:
+            self._hb_wake.clear()
             with self.lock:
                 streaming = (self.mode == "streaming")
                 sdr_ip = str(self.cfg.get("sdr_ip", "")).strip()
@@ -616,10 +617,8 @@ class CamEngine:
                 except Exception:
                     pass
                 self._hb_wake.wait(1.5)
-                self._hb_wake.clear()
             else:
                 self._hb_wake.wait(0.5)
-                self._hb_wake.clear()
 
     def trigger_ping(self):
         now = time.time()
