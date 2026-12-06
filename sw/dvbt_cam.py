@@ -498,7 +498,9 @@ class CamEngine:
         )
         if self.nvenc_probe_err and self.gpu_name:
             self.log_event("NVENC", self.nvenc_probe_err.replace("\n", " | "))
+        self._hb_wake = threading.Event()
         threading.Thread(target=self._overlay_clock_loop, daemon=True).start()
+        threading.Thread(target=self._tx_heartbeat_loop, daemon=True).start()
 
     def log_event(self, cat: str, msg: str):
         now = time.time()
@@ -601,6 +603,23 @@ class CamEngine:
                 time.sleep(0.033)
             else:
                 time.sleep(0.15)
+
+    def _tx_heartbeat_loop(self):
+        while True:
+            with self.lock:
+                streaming = (self.mode == "streaming")
+                sdr_ip = str(self.cfg.get("sdr_ip", "")).strip()
+                sdr_tok = str(self.cfg.get("sdr_token", "")).strip()
+            if streaming and sdr_ip and SAFE_HOST_RE.match(sdr_ip):
+                try:
+                    sdr_request(sdr_ip, 8089, "/api/tx/heartbeat", method="POST", body={}, timeout=1.5, token=sdr_tok)
+                except Exception:
+                    pass
+                self._hb_wake.wait(1.5)
+                self._hb_wake.clear()
+            else:
+                self._hb_wake.wait(0.5)
+                self._hb_wake.clear()
 
     def trigger_ping(self):
         now = time.time()
@@ -1814,6 +1833,7 @@ def make_handler(engine, shutdown_cb=None):
                             "rf_port": tx_port,
                             "source": tr_src,
                             "auto_key": True,
+                            "require_heartbeat": True,
                         }, timeout=2.5, token=sdr_tok)
                     except urllib.error.HTTPError as he:
                         arm_err = f"SDR TX arm failed (HTTP {he.code})"
@@ -1828,6 +1848,8 @@ def make_handler(engine, shutdown_cb=None):
                     except Exception as e:
                         arm_err = f"Could not arm SDR TX: {e}"
                 ok = engine.start_stream(body)
+                if ok:
+                    engine._hb_wake.set()
                 if arm_err:
                     with engine.lock:
                         engine.last_error = arm_err
@@ -1944,6 +1966,7 @@ def make_handler(engine, shutdown_cb=None):
                         modulation = normalize_modulation(engine.cfg.get("modulation", "QPSK"))
                         tx_port = 2 if int(engine.cfg.get("tx_rf_port", 1)) == 2 else 1
                         src = "tcp" if engine.cfg.get("transport") == "tcp" else "udp"
+                        is_streaming = (engine.mode == "streaming")
                     if not sdr_ip:
                         self._send_json({"ok": True, "freq_mhz": freq_mhz})
                         return
@@ -1956,6 +1979,7 @@ def make_handler(engine, shutdown_cb=None):
                         "rf_port": tx_port,
                         "source": src,
                         "auto_key": True,
+                        "require_heartbeat": is_streaming,
                     }, timeout=2.5, token=sdr_tok)
                     self._send_bytes(200, "application/json", raw)
                 except urllib.error.HTTPError as he:

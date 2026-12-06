@@ -766,6 +766,7 @@ if (savedWcamPrefs) {
 
 let mediaStream = null;
 let streaming = false;
+let streamStartAt = 0;
 let ws = null;
 let vEnc = null, aEnc = null;
 let vStop = false, aStop = false;
@@ -1567,7 +1568,7 @@ async function startStreaming(modeOverride = '') {
       return;
     }
     const txPort = parseInt($('f-tx-port')?.value, 10) || 1;
-    const armBody = { freq_mhz: fMhz, bw_mhz: dp.bw, fec_rate: dp.fec, gi_sel: dp.gi, modulation: dp.mod, source: 'tcp', auto_key: true };
+    const armBody = { freq_mhz: fMhz, bw_mhz: dp.bw, fec_rate: dp.fec, gi_sel: dp.gi, modulation: dp.mod, source: 'tcp', auto_key: true, require_heartbeat: true };
     if (txPort === 2) armBody.rf_port = 2;
     const ar = await fetch(TX_HTTP + '/api/tx/start', {
       method: 'POST',
@@ -1600,7 +1601,12 @@ async function startStreaming(modeOverride = '') {
     }
   };
 
-  streaming = true; vStop = false; aStop = false;
+  streaming = true; streamStartAt = Date.now(); vStop = false; aStop = false;
+  fetch(TX_HTTP + '/api/tx/heartbeat', {
+    method: 'POST', credentials: 'same-origin',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: '{}'
+  }).catch(() => {});
   frameCount = 0; sentBytes = 0; streamT0 = performance.now();
   resetDiag();
   diag.camSettings = { width: s.width, height: s.height, frameRate: s.frameRate, targetW: w, targetH: h, targetFps: fps, targetVb: vb, targetAb: ab };
@@ -2564,7 +2570,7 @@ async function applyTxFreq(f) {
     method: 'POST',
     credentials: 'same-origin',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ freq_mhz: f, bw_mhz: dp.bw, fec_rate: dp.fec, gi_sel: dp.gi, modulation: dp.mod, source: 'tcp', auto_key: true }),
+    body: JSON.stringify({ freq_mhz: f, bw_mhz: dp.bw, fec_rate: dp.fec, gi_sel: dp.gi, modulation: dp.mod, source: 'tcp', auto_key: true, require_heartbeat: streaming }),
   }).catch(() => null);
   if (r && !r.ok) {
     const ej = await r.json().catch(() => ({}));
@@ -2841,6 +2847,7 @@ async function pollSdr() {
   }
   let txOk = IS_RX_POPOUT, rxOk = false;
   if (!IS_RX_POPOUT) try {
+    const txPollAt = Date.now();
     const tr = await fetch(TX_HTTP + '/api/tx/status', { headers: authHeaders() });
     if (tr.status === 401) { showAuthGate(true); return; }
     showAuthGate(false);
@@ -2869,7 +2876,7 @@ async function pollSdr() {
       else if (t.armed) { tb.textContent = 'SDR TX: ARMED'; tb.className = 'badge warn'; }
       else { tb.textContent = 'SDR TX: MUTED'; tb.className = 'badge ok'; }
       $('st-tx').textContent = t.on_air ? `ON AIR${totTag}` : (t.armed ? 'ARMED' : 'MUTED');
-      if (sf.tripped && streaming) {
+      if (sf.tripped && streaming && txPollAt > streamStartAt + 1500) {
         const why = sf.tripped === 1
           ? `TX stopped: browser/control session lost (>${sf.deadman_sec || 15}s deadman timeout).`
           : `TX stopped: max TX time-out timer reached (${fmtLeft(sf.max_tx_sec)}).`;
@@ -2992,7 +2999,7 @@ async function pollSdr() {
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: '{}'
     }).catch(() => {});
-  }, 3000);
+  }, 1500);
 })();
 </script>
 </body>

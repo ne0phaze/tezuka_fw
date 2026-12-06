@@ -720,6 +720,11 @@ startBtn.addEventListener('click', async () => {
     document.getElementById('status-banner').textContent = j.error || ('TX start rejected (HTTP ' + r.status + ')');
     return;
   }
+  fetch(TX_BASE + '/api/tx/heartbeat', {
+    method: 'POST', credentials: 'same-origin',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: '{}'
+  }).catch(() => {});
   poll();
 });
 
@@ -1042,7 +1047,7 @@ document.getElementById('btn-wk-dismiss')?.addEventListener('click', () => {
   if (mask) mask.style.display = 'none';
 });
 
-// Control-link deadman heartbeat every 3 s while TX is active/armed
+// Control-link deadman heartbeat every 1.5 s while TX is active/armed
 setInterval(() => {
   if (!txRunningNow) return;
   fetch(TX_BASE + '/api/tx/heartbeat', {
@@ -1050,7 +1055,7 @@ setInterval(() => {
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: '{}'
   }).catch(() => {});
-}, 3000);
+}, 1500);
 
 poll();
 setInterval(poll, 600);

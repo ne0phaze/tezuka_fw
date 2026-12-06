@@ -793,6 +793,7 @@ fn handle_parsed_request(
                     arm.set("modulation", mod_s);
                     arm.set("source", tr);
                     arm.set("auto_key", true);
+                    arm.set("require_heartbeat", true);
                     arm.set("rf_port", if tx_port == 2 { 2 } else { 1 });
                     let r = sdr_http_request(&ip, 8089, "/api/tx/start", "POST", &arm.dump(), 2500, &tok);
                     if r.status == 401 {
@@ -814,6 +815,9 @@ fn handle_parsed_request(
                     }
                 }
                 let ok = engine.start_stream(Some(&jbody), false);
+                if ok {
+                    engine.notify_heartbeat();
+                }
                 if !arm_err.is_empty() {
                     engine.state.lock().unwrap().last_error = arm_err;
                 }
@@ -927,7 +931,7 @@ fn handle_parsed_request(
                     send_http_json(&mut client, &err, 400);
                     return;
                 }
-                let (ip, tok, bw, fec, gi, mod_s, tx_port, src) = {
+                let (ip, tok, bw, fec, gi, mod_s, tx_port, src, is_streaming) = {
                     let mut s = engine.state.lock().unwrap();
                     s.cfg.tx_freq_mhz = f;
                     if jbody.has("bw_mhz") { s.cfg.bw_mhz = normalize_bw_mhz(jbody.get("bw_mhz").as_num(2.0)); }
@@ -941,6 +945,7 @@ fn handle_parsed_request(
                         s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone(), s.cfg.bw_mhz,
                         s.cfg.fec_rate.clone(), s.cfg.gi_sel, s.cfg.modulation.clone(),
                         s.cfg.tx_rf_port, if s.cfg.transport == "tcp" { "tcp" } else { "udp" }.to_string(),
+                        s.mode == "streaming",
                     )
                 };
                 if ip.is_empty() {
@@ -950,7 +955,8 @@ fn handle_parsed_request(
                     let mut b = Json::object();
                     b.set("freq_mhz", f); b.set("bw_mhz", bw); b.set("fec_rate", fec);
                     b.set("gi_sel", gi); b.set("modulation", mod_s); b.set("source", src);
-                    b.set("auto_key", true); b.set("rf_port", if tx_port == 2 { 2 } else { 1 });
+                    b.set("auto_key", true); b.set("require_heartbeat", is_streaming);
+                    b.set("rf_port", if tx_port == 2 { 2 } else { 1 });
                     relay_resp(&mut client, sdr_http_request(&ip, 8089, "/api/tx/start", "POST", &b.dump(), 2500, &tok));
                 }
             }

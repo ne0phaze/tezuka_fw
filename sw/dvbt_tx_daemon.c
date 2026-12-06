@@ -1278,7 +1278,7 @@ static int tx_eff_deadman_sec_locked(const TxDaemon* d) {
 static int tx_safety_check_locked(const TxDaemon* d, int* out_limit_sec) {
     double now = now_sec();
     int eff_dm = tx_eff_deadman_sec_locked(d);
-    if (d->ctrl_hb_required && eff_dm > 0 && d->last_ctrl_hb_ts > 0.0) {
+    if (d->on_air && d->ctrl_hb_required && eff_dm > 0 && d->last_ctrl_hb_ts > 0.0) {
         if ((now - d->last_ctrl_hb_ts) > (double)eff_dm) {
             if (out_limit_sec) *out_limit_sec = eff_dm;
             return 1;
@@ -1703,7 +1703,11 @@ static void* tx_mod_thread(void* arg) {
                 out_open = 1;
             }
             pthread_mutex_lock(&d->lock);
-            if (!d->on_air) sess_begin_locked(d, freq, mod_c, fec_c, gi);
+            if (!d->on_air) {
+                sess_begin_locked(d, freq, mod_c, fec_c, gi);
+                d->safety_tripped = 0;
+                if (d->ctrl_hb_required) d->last_ctrl_hb_ts = now_sec();
+            }
             d->on_air = 1;
             snprintf(d->dma_mode, sizeof(d->dma_mode), "%s", use_direct_dma ? "direct_mmap" : "iio_writedev");
             d->dma_block_syms = batch_target;
@@ -3095,7 +3099,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
     pthread_mutex_unlock(&d->ring.mtx);
     double now_t = now_sec();
     int eff_dm = tx_eff_deadman_sec_locked(d);
-    int dm_armed = (d->ctrl_hb_required && eff_dm > 0 && d->want_run && !d->inhibit && !d->sdr_disarmed) ? 1 : 0;
+    int dm_armed = (d->on_air && d->ctrl_hb_required && eff_dm > 0 && d->want_run && !d->inhibit && !d->sdr_disarmed) ? 1 : 0;
     double dm_rem = -1.0;
     if (dm_armed && d->last_ctrl_hb_ts > 0.0) {
         dm_rem = (double)eff_dm - (now_t - d->last_ctrl_hb_ts);
@@ -5514,7 +5518,11 @@ int main(int argc, char** argv) {
                             g_tx.last_ctrl_hb_ts = now_sec();
                             g_tx.ctrl_is_remote = via_cf ? 1 : 0;
                             {
-                                int req_hb = 1;
+                                // Remote/Cloudflare and non-VOX continuous TX (e.g. SD Test Card) always default
+                                // to requiring control-link heartbeats. On LAN auto_key VOX streams (UDP/TCP/RTMP),
+                                // 2s VOX idle unkey already mutes RF on disconnect, so enforce HTTP heartbeat only
+                                // when explicitly requested (require_heartbeat: true) — preserves OBS & older apps.
+                                int req_hb = (via_cf || !g_tx.auto_key || new_file) ? 1 : 0;
                                 if (!via_cf) (void)json_get_bool(body, "require_heartbeat", &req_hb);
                                 g_tx.ctrl_hb_required = via_cf ? 1 : (req_hb ? 1 : 0);
                             }

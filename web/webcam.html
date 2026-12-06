@@ -902,6 +902,8 @@
 const $ = (id) => document.getElementById(id);
 const IS_RX_POPOUT = new URLSearchParams(window.location.search).get('popout') === 'rx';
 let state = { cfg: {}, channels: {} };
+let streamStartAt = 0;
+let safetyBannerMsg = '';
 let rxPlayer = null;
 let rxWs = null;
 let rxDecoder = null;
@@ -1305,6 +1307,7 @@ function applyStatus(st, firstLoad = false) {
 
   const eb = $('err-box');
   if (st.error) { eb.textContent = st.error; eb.style.display = 'block'; }
+  else if (safetyBannerMsg) { eb.textContent = safetyBannerMsg; eb.style.display = 'block'; }
   else { eb.style.display = 'none'; }
   $('lbl-ffstats').textContent = st.stats || (st.mode === 'idle' ? 'Encoder idle.' : 'Running...');
   const logBox = $('live-log-box');
@@ -2046,6 +2049,8 @@ $('btn-stream').addEventListener('click', async () => {
   }
   sourceSwitchBusy = true;
   txStarting = true;
+  safetyBannerMsg = '';
+  streamStartAt = Date.now();
   camUserStopped = false;
   camManualReleased = false;
   camAutoBusy = true;
@@ -2058,6 +2063,10 @@ $('btn-stream').addEventListener('click', async () => {
     await stopBrowserPreview(150);
     const st = await apiPost('/api/stream/start', cfg);
     if (st) {
+      if (st.mode === 'streaming') {
+        streamStartAt = Date.now();
+        apiPost('/proxy/tx/heartbeat', {}).catch(() => {});
+      }
       applyStatus(st, false);
       if (st.mode === 'streaming' && cfg.sdr_ip && !document.body.classList.contains('rx-popped-out')) {
         rxUserStopped = false;
@@ -2080,6 +2089,7 @@ $('btn-stream').addEventListener('click', async () => {
 $('btn-stop').addEventListener('click', async () => {
   if (sourceSwitchBusy) return;
   clearTimeout(liveRestartTimer);
+  safetyBannerMsg = '';
   sourceSwitchBusy = true;
   try {
     const cfg = collectCfg();
@@ -2103,6 +2113,7 @@ $('btn-stop').addEventListener('click', async () => {
 });
 $('btn-emg-mute').addEventListener('click', async () => {
   clearTimeout(liveRestartTimer);
+  safetyBannerMsg = '';
   sourceSwitchBusy = true;
   try {
     const cfg = collectCfg();
@@ -4239,6 +4250,7 @@ async function pollLoop() {
     } catch (e) {}
   }
   try {
+    const sdrPollAt = Date.now();
     const sdr = await (await fetch('/proxy/sdr/status')).json();
     if (sdr.auth_required) {
       if (!IS_RX_POPOUT) {
@@ -4272,10 +4284,11 @@ async function pollLoop() {
         else if (t.inhibit) { tb.textContent = 'SDR TX: INHIBITED'; tb.className = 'badge warn'; }
         else { tb.textContent = 'SDR TX: MUTED'; tb.className = 'badge ok'; }
         $('st-tx').textContent = t.on_air ? `ON AIR${totTag}` : (t.armed ? 'ARMED' : 'MUTED');
-        if (sf.tripped && state && state.mode === 'streaming') {
+        if (sf.tripped && state && state.mode === 'streaming' && !txStarting && sdrPollAt > streamStartAt + 1500) {
           const why = sf.tripped === 1
             ? `TX stopped: control session lost (>${sf.deadman_sec || 15}s deadman timeout).`
             : `TX stopped: max TX time-out timer reached (${fmtLeft(sf.max_tx_sec)}).`;
+          safetyBannerMsg = why;
           $('err-box').textContent = why;
           $('err-box').style.display = 'block';
           apiPost('/api/stop', { mute_sdr: false, reason: sf.tripped === 1 ? 'deadman' : 'tot' }).then(r => applyStatus(r, false)).catch(() => {});
@@ -4433,7 +4446,7 @@ async function pollLoop() {
   setInterval(() => {
     if (!state || state.mode !== 'streaming') return;
     apiPost('/proxy/tx/heartbeat', {}).catch(() => {});
-  }, 3000);
+  }, 1500);
   // Auto-grab USB webcam preview once unlocked if another browser/app was holding it
   // (NEVER re-grab after the user explicitly clicked Release Cam or Stop!)
   let hideSleepTimer = null;

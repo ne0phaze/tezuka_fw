@@ -1598,6 +1598,7 @@ pub struct CamEngine {
     log_state: Mutex<LogState>,
     frame: (Mutex<FrameState>, Condvar),
     overlay_wake: (Mutex<()>, Condvar),
+    hb_wake: (Mutex<()>, Condvar),
     pub boot_id: String,
     clock_file: String,
     bar_file: String,
@@ -1739,6 +1740,7 @@ impl CamEngine {
                 Condvar::new(),
             ),
             overlay_wake: (Mutex::new(()), Condvar::new()),
+            hb_wake: (Mutex::new(()), Condvar::new()),
             boot_id,
             clock_file,
             bar_file,
@@ -1763,6 +1765,8 @@ impl CamEngine {
 
         let bg = Arc::clone(&eng);
         thread::spawn(move || bg.overlay_clock_loop());
+        let bg_hb = Arc::clone(&eng);
+        thread::spawn(move || bg_hb.tx_heartbeat_loop());
 
         {
             let s = eng.state.lock().unwrap();
@@ -1795,10 +1799,39 @@ impl CamEngine {
         self.overlay_wake.1.notify_all();
     }
 
+    pub fn notify_heartbeat(&self) {
+        let _g = self.hb_wake.0.lock().unwrap();
+        self.hb_wake.1.notify_all();
+    }
+
     pub fn shutdown_bg(&self) {
         self.stop_bg.store(true, Ordering::Relaxed);
         self.notify_overlay();
+        self.notify_heartbeat();
         self.stop();
+    }
+
+    fn tx_heartbeat_loop(&self) {
+        // Native Rust deadman heartbeat thread: immune to Chromium background-tab/window throttling
+        // and zero-wakeup when idle. Fires immediately on stream start and every 1.5 s while streaming.
+        while !self.stop_bg.load(Ordering::Relaxed) {
+            let active = {
+                let s = self.state.lock().unwrap();
+                if s.mode == "streaming" && !s.cfg.sdr_ip.is_empty() && is_safe_host(&s.cfg.sdr_ip) {
+                    Some((s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone()))
+                } else {
+                    None
+                }
+            };
+            if let Some((ip, tok)) = active {
+                let _ = crate::server::sdr_http_request(&ip, 8089, "/api/tx/heartbeat", "POST", "{}", 1500, &tok);
+                let g = self.hb_wake.0.lock().unwrap();
+                drop(self.hb_wake.1.wait_timeout(g, Duration::from_millis(1500)));
+            } else {
+                let g = self.hb_wake.0.lock().unwrap();
+                drop(self.hb_wake.1.wait(g));
+            }
+        }
     }
 
     pub fn refresh_devices(&self) -> DeviceList {
@@ -2804,6 +2837,9 @@ impl CamEngine {
             s.started_at = Instant::now();
         }
         self.notify_overlay();
+        if new_mode == "streaming" {
+            self.notify_heartbeat();
+        }
 
         if let (Some(spec), Some(fs_in)) = (feed_spec, feeder_stdin) {
             let f_stop = Arc::clone(&feeder_stop);
