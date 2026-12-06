@@ -2463,8 +2463,10 @@ function startRxMonitor() {
   if (!window.mpegts || !mpegts.isSupported()) return;
   const v = $('rx-vid');
   const rxTok = getAuthToken();
+  const rxStreamUrl = RX_HTTP + '/stream.ts' + (rxTok ? ('?token=' + encodeURIComponent(rxTok)) : '');
+  const rxSameOrigin = rxStreamUrl.startsWith(location.origin + '/');
   const p = mpegts.createPlayer(
-    { type: 'mpegts', isLive: true, url: RX_HTTP + '/stream.ts' + (rxTok ? ('?token=' + encodeURIComponent(rxTok)) : ''), hasAudio: true, hasVideo: true, withCredentials: true },
+    { type: 'mpegts', isLive: true, url: rxStreamUrl, hasAudio: true, hasVideo: true, withCredentials: rxSameOrigin },
     {
       enableWorker: true,
       enableStashBuffer: false,

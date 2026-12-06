@@ -675,8 +675,9 @@ function startPlayerInternal() {
   }
   const tok = getAuthToken();
   const streamUrl = RX_BASE + '/stream.ts' + (tok ? ('?token=' + encodeURIComponent(tok)) : '');
+  const sameOriginRx = streamUrl.startsWith(window.location.origin + '/');
   const p = window.mpegts.createPlayer(
-    { type: 'mpegts', isLive: true, url: streamUrl, hasAudio: true, hasVideo: true, withCredentials: true },
+    { type: 'mpegts', isLive: true, url: streamUrl, hasAudio: true, hasVideo: true, withCredentials: sameOriginRx },
     {
       enableWorker: true,
       enableStashBuffer: false,
