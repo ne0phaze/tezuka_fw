@@ -51,6 +51,28 @@
 
   .vid-box { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #0a0b0d; border-radius: var(--r-sm); overflow: hidden; border: 1px solid var(--border-soft); display: flex; align-items: center; justify-content: center; }
   .vid-box video { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+  .vid-placeholder { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); font-size: 0.84rem; gap: 6px; pointer-events: none; text-align: center; padding: 14px; }
+  .rx-nosig-bg {
+    background:
+      radial-gradient(ellipse at 50% 45%, rgba(245, 179, 1, 0.07) 0%, rgba(10, 11, 13, 0.94) 72%),
+      repeating-linear-gradient(0deg, rgba(255,255,255,0.018) 0 1px, transparent 1px 28px),
+      repeating-linear-gradient(90deg, rgba(255,255,255,0.018) 0 1px, transparent 1px 28px),
+      #0a0b0d;
+  }
+  .rx-testcard-bg { padding: 0; background: #000; }
+  .rx-testcard-wrap { width: 100%; height: 100%; display: none; align-items: center; justify-content: center; background: #000; }
+  .rx-testcard-wrap svg { width: 100%; height: 100%; display: block; }
+  select.rx-card-sel {
+    width: auto;
+    padding: 3px 22px 3px 7px;
+    font-size: 0.74rem;
+    font-family: inherit;
+    font-weight: 600;
+    background-color: var(--panel-2);
+    border-color: var(--border);
+    background-position: right 6px center;
+    background-size: 11px 11px;
+  }
   .vid-pill { position: absolute; top: 8px; left: 8px; padding: 3px 9px; border-radius: 6px; font-size: 0.72rem; font-weight: 700; letter-spacing: 0.04em; background: rgba(0,0,0,0.68); border: 1px solid rgba(255,255,255,0.12); color: var(--text); }
   .vid-pill.live { background: rgba(201,59,43,0.9); border-color: #ff6b5b; color: #fff; }
 
@@ -220,6 +242,15 @@
         <h2>SDR RX Monitor</h2>
         <div class="btns" style="align-items:center;">
           <span id="popout-rx-badge" class="badge">RX: --</span>
+          <select id="f-rx-card" class="rx-card-sel" title="No-signal / off-air test card">
+            <option value="dark">Card: Studio Dark</option>
+            <option value="us_smpte">USA · SMPTE Bars</option>
+            <option value="us_offair">USA · 1950s Off-Air</option>
+            <option value="uk_bbc">UK · BBC Test Card F</option>
+            <option value="uk_iba">UK · IBA Colour Bars</option>
+            <option value="uk_pm5544">UK/EU · PM5544 Circle</option>
+            <option value="cal_card">Color &amp; Contrast Calibration</option>
+          </select>
           <button type="button" class="sm primary" id="btn-rx-play">Watch RX</button>
           <button type="button" class="sm" id="btn-rx-stop">Stop RX</button>
           <button type="button" class="sm" id="btn-rx-popout" title="Open RX Monitor in a separate movable window">Pop Out</button>
@@ -227,9 +258,12 @@
         </div>
       </div>
       <div class="vid-box">
-        <video id="rx-vid" controls autoplay muted playsinline></video>
+        <video id="rx-vid" controls autoplay muted playsinline style="display:none;"></video>
         <canvas id="rx-canvas" style="display:none;width:100%;height:100%;object-fit:contain;background:#000;"></canvas>
-        <span id="rx-pill" class="vid-pill">SDR RX · STANDBY</span>
+        <div id="rx-ph" class="vid-placeholder rx-nosig-bg">
+          <div id="rx-testcard-wrap" class="rx-testcard-wrap"></div>
+        </div>
+        <span id="rx-pill" class="vid-pill">SDR RX · NO SIGNAL</span>
         <span id="rx-lat-pill" class="vid-pill" style="left:auto;right:10px;top:auto;bottom:38px;display:none;background:rgba(0,0,0,0.68);color:#fff;"></span>
       </div>
     </div>
@@ -2362,7 +2396,387 @@ class JsTsH264Demuxer {
   }
 }
 
-function stopRxMonitor(keepWant = false) {
+const RX_CARD_KEY = 'dvbt_rx_test_card';
+const RX_CARD_STYLES = new Set(['dark', 'us_smpte', 'us_offair', 'uk_bbc', 'uk_iba', 'uk_pm5544', 'cal_card']);
+let rxStandbyMode = 'waiting';
+let rxStandbyLastKey = '';
+
+function getRxCardStyle() {
+  try {
+    const v = localStorage.getItem(RX_CARD_KEY) || 'dark';
+    return RX_CARD_STYLES.has(v) ? v : 'dark';
+  } catch (e) {
+    return 'dark';
+  }
+}
+
+function escSvg(s) {
+  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function svgCastellations(w, h, thickness, step) {
+  let out = '';
+  const nx = Math.ceil(w / step);
+  for (let i = 0; i < nx; i++) {
+    const c = (i % 2 === 0) ? '#101010' : '#f0f0f0';
+    const x = i * step;
+    const bw = Math.min(step, w - x);
+    out += `<rect x="${x}" y="0" width="${bw}" height="${thickness}" fill="${c}"/>`;
+    out += `<rect x="${x}" y="${h - thickness}" width="${bw}" height="${thickness}" fill="${(i % 2 === 0) ? '#f0f0f0' : '#101010'}"/>`;
+  }
+  const ny = Math.ceil((h - thickness * 2) / step);
+  for (let j = 0; j < ny; j++) {
+    const c = (j % 2 === 0) ? '#f0f0f0' : '#101010';
+    const y = thickness + j * step;
+    const bh = Math.min(step, h - thickness - y);
+    out += `<rect x="0" y="${y}" width="${thickness}" height="${bh}" fill="${c}"/>`;
+    out += `<rect x="${w - thickness}" y="${y}" width="${thickness}" height="${bh}" fill="${(j % 2 === 0) ? '#101010' : '#f0f0f0'}"/>`;
+  }
+  return out;
+}
+
+function svgGrid(w, h, pad, step, stroke = '#d6d6d6') {
+  let out = '';
+  for (let x = pad; x <= w - pad; x += step) {
+    out += `<line x1="${x}" y1="${pad}" x2="${x}" y2="${h - pad}" stroke="${stroke}" stroke-width="2"/>`;
+  }
+  for (let y = pad; y <= h - pad; y += step) {
+    out += `<line x1="${pad}" y1="${y}" x2="${w - pad}" y2="${y}" stroke="${stroke}" stroke-width="2"/>`;
+  }
+  return out;
+}
+
+function svgGratings(x0, y0, totalW, h, bands) {
+  let out = '';
+  const bw = totalW / bands.length;
+  bands.forEach((b, idx) => {
+    const bx = x0 + idx * bw;
+    out += `<rect x="${bx.toFixed(1)}" y="${y0}" width="${bw.toFixed(1)}" height="${h}" fill="#141414"/>`;
+    const pitch = b.pitch;
+    for (let lx = bx; lx < bx + bw; lx += pitch * 2) {
+      const lw = Math.min(pitch, bx + bw - lx);
+      out += `<rect x="${lx.toFixed(1)}" y="${y0}" width="${lw.toFixed(1)}" height="${h}" fill="#ebebeb"/>`;
+    }
+    if (b.label) {
+      out += `<rect x="${(bx + bw / 2 - 26).toFixed(1)}" y="${y0 + h - 22}" width="52" height="18" rx="3" fill="rgba(0,0,0,0.82)"/>`;
+      out += `<text x="${(bx + bw / 2).toFixed(1)}" y="${y0 + h - 9}" fill="#ffffff" font-family="IBM Plex Mono,monospace" font-size="12" font-weight="700" text-anchor="middle">${escSvg(b.label)}</text>`;
+    }
+  });
+  return out;
+}
+
+function buildRxTestCardSvg(style) {
+  if (style === 'us_smpte') {
+    const topColors = ['#c0c0c0', '#c0c000', '#00c0c0', '#00c000', '#c000c0', '#c00000', '#0000c0'];
+    const midColors = ['#0000c0', '#131313', '#c000c0', '#131313', '#00c0c0', '#131313', '#c0c0c0'];
+    const bw = 1600 / 7;
+    let bars = '';
+    topColors.forEach((c, i) => {
+      bars += `<rect x="${(i * bw).toFixed(2)}" y="0" width="${(bw + 0.5).toFixed(2)}" height="603" fill="${c}"/>`;
+    });
+    midColors.forEach((c, i) => {
+      bars += `<rect x="${(i * bw).toFixed(2)}" y="603" width="${(bw + 0.5).toFixed(2)}" height="72" fill="${c}"/>`;
+    });
+    return `<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+      ${bars}
+      <rect x="0" y="675" width="286" height="225" fill="#00214c"/>
+      <rect x="286" y="675" width="286" height="225" fill="#ffffff"/>
+      <rect x="572" y="675" width="285" height="225" fill="#32006a"/>
+      <rect x="857" y="675" width="286" height="225" fill="#131313"/>
+      <rect x="1143" y="675" width="76" height="225" fill="#090909"/>
+      <rect x="1219" y="675" width="76" height="225" fill="#131313"/>
+      <rect x="1295" y="675" width="76" height="225" fill="#1d1d1d"/>
+      <rect x="1371" y="675" width="229" height="225" fill="#131313"/>
+    </svg>`;
+  }
+
+  if (style === 'us_offair') {
+    const bullseye = (cx, cy) => `
+      <circle cx="${cx}" cy="${cy}" r="96" fill="#ececec" stroke="#121212" stroke-width="5"/>
+      <circle cx="${cx}" cy="${cy}" r="72" fill="#141414"/>
+      <circle cx="${cx}" cy="${cy}" r="48" fill="#ececec"/>
+      <circle cx="${cx}" cy="${cy}" r="24" fill="#141414"/>
+      <circle cx="${cx}" cy="${cy}" r="7" fill="#ececec"/>
+      <line x1="${cx - 110}" y1="${cy}" x2="${cx + 110}" y2="${cy}" stroke="#121212" stroke-width="2.5"/>
+      <line x1="${cx}" y1="${cy - 110}" x2="${cx}" y2="${cy + 110}" stroke="#121212" stroke-width="2.5"/>`;
+    let wedges = '';
+    for (let a = -18; a <= 18; a += 4) {
+      const r = a * Math.PI / 180;
+      const x1 = 800 + Math.sin(r) * 115, y1 = 450 - Math.cos(r) * 115;
+      const x2 = 800 + Math.sin(r) * 355, y2 = 450 - Math.cos(r) * 355;
+      wedges += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="#111111" stroke-width="3.5"/>`;
+      wedges += `<line x1="${x1.toFixed(1)}" y1="${(900 - y1).toFixed(1)}" x2="${x2.toFixed(1)}" y2="${(900 - y2).toFixed(1)}" stroke="#111111" stroke-width="3.5"/>`;
+      const lx1 = 800 - Math.cos(r) * 115, ly1 = 450 + Math.sin(r) * 115;
+      const lx2 = 800 - Math.cos(r) * 355, ly2 = 450 + Math.sin(r) * 355;
+      wedges += `<line x1="${lx1.toFixed(1)}" y1="${ly1.toFixed(1)}" x2="${lx2.toFixed(1)}" y2="${ly2.toFixed(1)}" stroke="#111111" stroke-width="3.5"/>`;
+      wedges += `<line x1="${(1600 - lx1).toFixed(1)}" y1="${ly1.toFixed(1)}" x2="${(1600 - lx2).toFixed(1)}" y2="${ly2.toFixed(1)}" stroke="#111111" stroke-width="3.5"/>`;
+    }
+    return `<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+      <rect width="1600" height="900" fill="#777777"/>
+      ${svgCastellations(1600, 900, 26, 50)}
+      <rect x="44" y="44" width="1512" height="812" fill="none" stroke="#ececec" stroke-width="4"/>
+      <rect x="54" y="54" width="1492" height="792" fill="none" stroke="#151515" stroke-width="3"/>
+      <line x1="800" y1="54" x2="800" y2="846" stroke="#ececec" stroke-width="2"/>
+      <line x1="54" y1="450" x2="1546" y2="450" stroke="#ececec" stroke-width="2"/>
+      ${bullseye(195, 178)}
+      ${bullseye(1405, 178)}
+      ${bullseye(195, 722)}
+      ${bullseye(1405, 722)}
+      <circle cx="800" cy="450" r="392" fill="#e6e6e6" stroke="#111111" stroke-width="10"/>
+      <circle cx="800" cy="450" r="360" fill="#a8a8a8" stroke="#111111" stroke-width="4"/>
+      <circle cx="800" cy="450" r="295" fill="#d8d8d8" stroke="#111111" stroke-width="3"/>
+      <circle cx="800" cy="450" r="215" fill="none" stroke="#111111" stroke-width="2.5"/>
+      ${wedges}
+      <circle cx="800" cy="450" r="115" fill="#ececec" stroke="#121212" stroke-width="6"/>
+      <circle cx="800" cy="450" r="82" fill="#141414"/>
+      <circle cx="800" cy="450" r="52" fill="#ececec"/>
+      <circle cx="800" cy="450" r="24" fill="#141414"/>
+      <line x1="685" y1="450" x2="915" y2="450" stroke="#ececec" stroke-width="3"/>
+      <line x1="800" y1="335" x2="800" y2="565" stroke="#ececec" stroke-width="3"/>
+      <circle cx="800" cy="450" r="6" fill="#ececec"/>
+      <text x="800" y="294" fill="#121212" font-family="IBM Plex Mono,monospace" font-size="22" font-weight="700" text-anchor="middle">200</text>
+      <text x="800" y="626" fill="#121212" font-family="IBM Plex Mono,monospace" font-size="22" font-weight="700" text-anchor="middle">200</text>
+      <text x="615" y="458" fill="#121212" font-family="IBM Plex Mono,monospace" font-size="22" font-weight="700" text-anchor="middle">300</text>
+      <text x="985" y="458" fill="#121212" font-family="IBM Plex Mono,monospace" font-size="22" font-weight="700" text-anchor="middle">300</text>
+    </svg>`;
+  }
+
+  if (style === 'uk_bbc') {
+    const palCols = ['#c0c000', '#00c0c0', '#00c000', '#c000c0', '#c00000', '#0000c0'];
+    const greyCols = ['#ffffff', '#cccccc', '#999999', '#666666', '#333333', '#000000'];
+    let palBars = '', greyBars = '';
+    palCols.forEach((c, i) => {
+      palBars += `<rect x="${430 + i * 124}" y="210" width="124.5" height="122" fill="${c}"/>`;
+    });
+    greyCols.forEach((c, i) => {
+      greyBars += `<rect x="${430 + i * 124}" y="592" width="124.5" height="84" fill="${c}"/>`;
+    });
+    const gratings = svgGratings(435, 488, 730, 104, [
+      { pitch: 15, label: '1.5' },
+      { pitch: 10, label: '2.5' },
+      { pitch: 7, label: '3.5' },
+      { pitch: 5, label: '4.5' },
+      { pitch: 3.5, label: '5.25' },
+    ]);
+    let centerGrid = '';
+    for (let gx = 480; gx <= 1120; gx += 80) {
+      centerGrid += `<line x1="${gx}" y1="332" x2="${gx}" y2="488" stroke="#e4e4e4" stroke-width="2"/>`;
+    }
+    return `<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+      <defs><clipPath id="bbc-circ"><circle cx="800" cy="450" r="365"/></clipPath></defs>
+      <rect width="1600" height="900" fill="#808080"/>
+      ${svgGrid(1600, 900, 36, 80, '#dcdcdc')}
+      ${svgCastellations(1600, 900, 36, 80)}
+      <rect x="116" y="196" width="80" height="508" fill="#121212" stroke="#f0f0f0" stroke-width="3"/>
+      <rect x="128" y="210" width="56" height="145" fill="#f0f0f0"/>
+      <rect x="128" y="370" width="56" height="160" fill="#808080"/>
+      <rect x="128" y="545" width="56" height="145" fill="#f0f0f0"/>
+      <rect x="1404" y="196" width="80" height="508" fill="#121212" stroke="#f0f0f0" stroke-width="3"/>
+      <rect x="1416" y="210" width="56" height="115" fill="#c0c000"/>
+      <rect x="1416" y="335" width="56" height="115" fill="#c00000"/>
+      <rect x="1416" y="460" width="56" height="115" fill="#00c0c0"/>
+      <rect x="1416" y="585" width="56" height="105" fill="#0000c0"/>
+      <g clip-path="url(#bbc-circ)">
+        <rect x="430" y="80" width="740" height="130" fill="#111111"/>
+        <text x="800" y="176" fill="#ffffff" font-family="IBM Plex Sans,system-ui,sans-serif" font-size="38" font-weight="800" letter-spacing="6" text-anchor="middle">TEZUKA</text>
+        ${palBars}
+        <rect x="430" y="332" width="740" height="156" fill="#181818"/>
+        ${centerGrid}
+        <line x1="430" y1="410" x2="1170" y2="410" stroke="#ffffff" stroke-width="3"/>
+        <line x1="800" y1="332" x2="800" y2="488" stroke="#ffffff" stroke-width="3"/>
+        <rect x="760" y="370" width="80" height="80" fill="none" stroke="#ffffff" stroke-width="3"/>
+        <rect x="786" y="396" width="28" height="28" fill="#ffffff"/>
+        ${gratings}
+        ${greyBars}
+        <rect x="430" y="676" width="740" height="74" fill="#111111"/>
+        <text x="800" y="724" fill="#e8e8e8" font-family="IBM Plex Mono,monospace" font-size="28" font-weight="700" letter-spacing="6" text-anchor="middle">DVB-T</text>
+        <rect x="430" y="750" width="740" height="70" fill="#c0c000"/>
+        <rect x="765" y="750" width="70" height="70" fill="#c00000"/>
+      </g>
+      <circle cx="800" cy="450" r="365" fill="none" stroke="#f4f4f4" stroke-width="4"/>
+    </svg>`;
+  }
+
+  if (style === 'uk_iba') {
+    const ebu = ['#ebebeb', '#c0c000', '#00c0c0', '#00c000', '#c000c0', '#c00000', '#0000c0', '#101010'];
+    let bars = '';
+    ebu.forEach((c, i) => {
+      bars += `<rect x="${i * 200}" y="0" width="200.5" height="900" fill="${c}"/>`;
+    });
+    return `<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">${bars}</svg>`;
+  }
+
+  if (style === 'cal_card') {
+    const p100 = [['#ffffff', 'W'], ['#ffff00', 'Y'], ['#00ffff', 'C'], ['#00ff00', 'G'], ['#ff00ff', 'M'], ['#ff0000', 'R'], ['#0000ff', 'B']];
+    const p75 = [['#bfbfbf', 'W'], ['#bfbf00', 'Y'], ['#00bfbf', 'C'], ['#00bf00', 'G'], ['#bf00bf', 'M'], ['#bf0000', 'R'], ['#0000bf', 'B']];
+    let row1 = '';
+    const pw1 = 744 / 7;
+    p100.forEach(([c, lbl], i) => {
+      const x = 44 + i * pw1;
+      row1 += `<rect x="${x.toFixed(1)}" y="108" width="${(pw1 + 0.5).toFixed(1)}" height="98" fill="${c}"/>`;
+      row1 += `<text x="${(x + pw1 / 2).toFixed(1)}" y="221" fill="#d8dee9" font-family="IBM Plex Mono,monospace" font-size="13" font-weight="700" text-anchor="middle">100% ${lbl}</text>`;
+    });
+    p75.forEach(([c, lbl], i) => {
+      const x = 812 + i * pw1;
+      row1 += `<rect x="${x.toFixed(1)}" y="108" width="${(pw1 + 0.5).toFixed(1)}" height="98" fill="${c}"/>`;
+      row1 += `<text x="${(x + pw1 / 2).toFixed(1)}" y="221" fill="#d8dee9" font-family="IBM Plex Mono,monospace" font-size="13" font-weight="700" text-anchor="middle">75% ${lbl}</text>`;
+    });
+    const cc24 = [
+      '#735244', '#c29682', '#627a9d', '#576c43', '#8580b1', '#67bdaa', '#d67e2c', '#505ba6',
+      '#c15a63', '#5e3c6c', '#9dbc40', '#e0a32e', '#383d96', '#469449', '#af363c', '#e7c71f',
+      '#bb5695', '#0885a1', '#f3f3f2', '#c8c8c8', '#a0a0a0', '#7a7a79', '#555555', '#343434',
+    ];
+    let row2 = '';
+    const ccW = (1512 - 7 * 8) / 8, ccH = 54;
+    cc24.forEach((c, idx) => {
+      const r = Math.floor(idx / 8), col = idx % 8;
+      row2 += `<rect x="${(44 + col * (ccW + 8)).toFixed(1)}" y="${232 + r * (ccH + 9)}" width="${ccW.toFixed(1)}" height="${ccH}" fill="${c}" stroke="#20242c" stroke-width="1.5"/>`;
+    });
+    let row3 = '';
+    const gw = 1512 / 11;
+    for (let i = 0; i <= 10; i++) {
+      const v = Math.round((i * 255) / 10);
+      const hex = '#' + [v, v, v].map(n => n.toString(16).padStart(2, '0')).join('');
+      const x = 44 + i * gw;
+      row3 += `<rect x="${x.toFixed(1)}" y="426" width="${(gw + 0.5).toFixed(1)}" height="82" fill="${hex}"/>`;
+      row3 += `<text x="${(x + gw / 2).toFixed(1)}" y="502" fill="${i >= 6 ? '#111111' : '#f0f0f0'}" font-family="IBM Plex Mono,monospace" font-size="13" font-weight="700" text-anchor="middle">${i * 10}%</text>`;
+    }
+    const blkSteps = [0, 2, 4, 6, 8, 10, 14, 18], whtSteps = [82, 86, 90, 92, 94, 96, 98, 100];
+    let row4 = `<rect x="44" y="522" width="744" height="114" fill="#000000" stroke="#2c313c" stroke-width="1.5"/><rect x="812" y="522" width="744" height="114" fill="#ffffff" stroke="#2c313c" stroke-width="1.5"/>`;
+    const psW = 720 / 8;
+    blkSteps.forEach((pct, i) => {
+      const v = Math.round((pct * 255) / 100), hex = '#' + [v, v, v].map(n => n.toString(16).padStart(2, '0')).join('');
+      const x = 56 + i * psW;
+      row4 += `<rect x="${x.toFixed(1)}" y="532" width="${(psW - 8).toFixed(1)}" height="76" fill="${hex}"/>`;
+      row4 += `<text x="${(x + (psW - 8) / 2).toFixed(1)}" y="626" fill="#a8b0be" font-family="IBM Plex Mono,monospace" font-size="12" font-weight="700" text-anchor="middle">${pct}%</text>`;
+    });
+    whtSteps.forEach((pct, i) => {
+      const v = Math.round((pct * 255) / 100), hex = '#' + [v, v, v].map(n => n.toString(16).padStart(2, '0')).join('');
+      const x = 824 + i * psW;
+      row4 += `<rect x="${x.toFixed(1)}" y="532" width="${(psW - 8).toFixed(1)}" height="76" fill="${hex}"/>`;
+      row4 += `<text x="${(x + (psW - 8) / 2).toFixed(1)}" y="626" fill="#30343d" font-family="IBM Plex Mono,monospace" font-size="12" font-weight="700" text-anchor="middle">${pct}%</text>`;
+    });
+    let gammaLines = '', chromaBars = '';
+    for (let gy = 650; gy < 768; gy += 4) gammaLines += `<rect x="1230" y="${gy}" width="156" height="2" fill="#ffffff"/>`;
+    for (let cx = 1402; cx < 1556; cx += 12) {
+      chromaBars += `<rect x="${cx}" y="650" width="6" height="56" fill="#ff0000"/><rect x="${cx + 6}" y="650" width="6" height="56" fill="#0000ff"/><rect x="${cx}" y="712" width="6" height="56" fill="#00ffff"/><rect x="${cx + 6}" y="712" width="6" height="56" fill="#ff00ff"/>`;
+    }
+    return `<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <linearGradient id="cal-luma" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#000000"/><stop offset="100%" stop-color="#ffffff"/></linearGradient>
+        <linearGradient id="cal-r" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#000000"/><stop offset="100%" stop-color="#ff0000"/></linearGradient>
+        <linearGradient id="cal-g" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#000000"/><stop offset="100%" stop-color="#00ff00"/></linearGradient>
+        <linearGradient id="cal-b" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#000000"/><stop offset="100%" stop-color="#0000ff"/></linearGradient>
+      </defs>
+      <rect width="1600" height="900" fill="#000000"/>
+      <rect x="32" y="100" width="1536" height="680" fill="#121418" stroke="#242933" stroke-width="1.5"/>
+      ${row1}${row2}${row3}${row4}
+      <rect x="44" y="650" width="1170" height="26" fill="url(#cal-luma)"/>
+      <rect x="44" y="680" width="1170" height="26" fill="url(#cal-r)"/>
+      <rect x="44" y="710" width="1170" height="26" fill="url(#cal-g)"/>
+      <rect x="44" y="740" width="1170" height="26" fill="url(#cal-b)"/>
+      <rect x="1230" y="650" width="156" height="118" fill="#000000"/>${gammaLines}
+      <rect x="1268" y="676" width="80" height="66" fill="#bababa"/>
+      <text x="1308" y="714" fill="#1a1a1a" font-family="IBM Plex Mono,monospace" font-size="14" font-weight="800" text-anchor="middle">&#947;2.2</text>
+      ${chromaBars}
+    </svg>`;
+  }
+
+  // uk_pm5544 — Philips PM5544 Circle Test Card
+  const palCols = ['#c0c000', '#00c0c0', '#00c000', '#c000c0', '#c00000', '#0000c0'];
+  const greyCols = ['#ffffff', '#cccccc', '#999999', '#666666', '#333333', '#000000'];
+  let palBars = '', greyBars = '';
+  palCols.forEach((c, i) => { palBars += `<rect x="${430 + i * 124}" y="250" width="124.5" height="142" fill="${c}"/>`; });
+  greyCols.forEach((c, i) => { greyBars += `<rect x="${430 + i * 124}" y="576" width="124.5" height="72" fill="${c}"/>`; });
+  const gratings = svgGratings(435, 464, 730, 112, [
+    { pitch: 18, label: '0.8' }, { pitch: 12, label: '1.8' }, { pitch: 8, label: '2.8' }, { pitch: 5.5, label: '3.8' }, { pitch: 3.8, label: '4.8' },
+  ]);
+  return `<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+    <defs><clipPath id="pm-circ"><circle cx="800" cy="450" r="368"/></clipPath></defs>
+    <rect width="1600" height="900" fill="#7c7c7c"/>
+    ${svgGrid(1600, 900, 30, 80, '#e0e0e0')}
+    ${svgCastellations(1600, 900, 30, 80)}
+    <circle cx="150" cy="150" r="56" fill="none" stroke="#f0f0f0" stroke-width="4"/>
+    <circle cx="1450" cy="150" r="56" fill="none" stroke="#f0f0f0" stroke-width="4"/>
+    <circle cx="150" cy="750" r="56" fill="none" stroke="#f0f0f0" stroke-width="4"/>
+    <circle cx="1450" cy="750" r="56" fill="none" stroke="#f0f0f0" stroke-width="4"/>
+    <rect x="110" y="290" width="76" height="160" fill="#c0c000"/>
+    <rect x="110" y="450" width="76" height="160" fill="#c00000"/>
+    <rect x="1414" y="290" width="76" height="160" fill="#00c0c0"/>
+    <rect x="1414" y="450" width="76" height="160" fill="#0000c0"/>
+    <g clip-path="url(#pm-circ)">
+      <rect x="430" y="80" width="740" height="96" fill="#ececec"/>
+      <rect x="772" y="80" width="56" height="96" fill="#111111"/>
+      <rect x="430" y="176" width="740" height="74" fill="#111111"/>
+      <text x="800" y="226" fill="#ffffff" font-family="IBM Plex Mono,monospace" font-size="36" font-weight="800" letter-spacing="6" text-anchor="middle">TEZUKA</text>
+      ${palBars}
+      <rect x="430" y="392" width="740" height="72" fill="#141414"/>
+      <line x1="430" y1="428" x2="1170" y2="428" stroke="#ffffff" stroke-width="3"/>
+      <line x1="800" y1="392" x2="800" y2="464" stroke="#ffffff" stroke-width="4"/>
+      <rect x="768" y="392" width="64" height="72" fill="none" stroke="#ffffff" stroke-width="2"/>
+      ${gratings}${greyBars}
+      <rect x="430" y="648" width="740" height="98" fill="#101010"/>
+      <text x="800" y="710" fill="#ffffff" font-family="IBM Plex Mono,monospace" font-size="34" font-weight="800" letter-spacing="6" text-anchor="middle">DVB-T</text>
+      <rect x="430" y="746" width="740" height="78" fill="#c0c000"/>
+      <rect x="758" y="746" width="84" height="78" fill="#c00000"/>
+    </g>
+    <circle cx="800" cy="450" r="368" fill="none" stroke="#f4f4f4" stroke-width="4"/>
+  </svg>`;
+}
+
+function setRxStandbyUi(mode = 'waiting') {
+  rxStandbyMode = mode;
+  const ph = $('rx-ph');
+  const pill = $('rx-pill');
+  const tcWrap = $('rx-testcard-wrap');
+  const cardStyle = getRxCardStyle();
+  const sel = $('f-rx-card');
+  if (sel && sel.value !== cardStyle) sel.value = cardStyle;
+  if (ph) ph.style.display = 'flex';
+  if (cardStyle !== rxStandbyLastKey) {
+    rxStandbyLastKey = cardStyle;
+    if (cardStyle === 'dark') {
+      if (ph) { ph.classList.add('rx-nosig-bg'); ph.classList.remove('rx-testcard-bg'); }
+      if (tcWrap) { tcWrap.style.display = 'none'; tcWrap.innerHTML = ''; }
+    } else {
+      if (ph) { ph.classList.remove('rx-nosig-bg'); ph.classList.add('rx-testcard-bg'); }
+      if (tcWrap) {
+        tcWrap.style.display = 'flex';
+        tcWrap.innerHTML = buildRxTestCardSvg(cardStyle);
+      }
+    }
+  }
+  if (pill) {
+    pill.textContent = mode === 'waiting' ? 'SDR RX · NO SIGNAL' : 'SDR RX · STANDBY';
+    pill.className = 'vid-pill';
+  }
+}
+
+function setRxCardStyle(style, persist = true) {
+  const s = RX_CARD_STYLES.has(style) ? style : 'dark';
+  if (persist) {
+    try { localStorage.setItem(RX_CARD_KEY, s); } catch (e) {}
+  }
+  const sel = $('f-rx-card');
+  if (sel && sel.value !== s) sel.value = s;
+  rxStandbyLastKey = '';
+  const ph = $('rx-ph');
+  if (ph && ph.style.display !== 'none') {
+    setRxStandbyUi(rxStandbyMode);
+  }
+}
+
+$('f-rx-card')?.addEventListener('change', (ev) => {
+  setRxCardStyle(ev.target.value, true);
+});
+window.addEventListener('storage', (ev) => {
+  if (ev && ev.key === RX_CARD_KEY && ev.newValue) {
+    setRxCardStyle(ev.newValue, false);
+  }
+});
+setRxCardStyle(getRxCardStyle(), false);
+
+function stopRxMonitor(keepWant = false, standbyMode = 'standby') {
   if (!keepWant) rxWant = false;
   if (rxRecon) { clearTimeout(rxRecon); rxRecon = null; }
   if (rxPlayer) {
@@ -2381,11 +2795,10 @@ function stopRxMonitor(keepWant = false) {
   rxWcGotKey = false;
   rxWcCanvasReady = false;
   rxUsingWc = false;
-  if (!keepWant) {
-    $('rx-vid').style.display = 'block';
+  if (standbyMode !== null) {
+    $('rx-vid').style.display = 'none';
     $('rx-canvas').style.display = 'none';
-    $('rx-pill').textContent = 'SDR RX · STANDBY';
-    $('rx-pill').className = 'vid-pill';
+    setRxStandbyUi(standbyMode === 'standby' ? (rxUserStopped ? 'stopped' : 'waiting') : standbyMode);
   }
 }
 
@@ -2494,7 +2907,9 @@ function startRxWebCodecs() {
 
 function startRxMonitor() {
   rxWant = true;
-  stopRxMonitor(true);
+  stopRxMonitor(true, null);
+  const ph = $('rx-ph');
+  if (ph) ph.style.display = 'none';
   $('rx-vid').style.display = 'block';
   $('rx-canvas').style.display = 'none';
   if (!window.mpegts || !mpegts.isSupported()) return;
@@ -2524,8 +2939,12 @@ function startRxMonitor() {
   p.attachMediaElement(v);
   p.on(mpegts.Events.ERROR, () => {
     if (rxPlayer !== p || !rxWant || rxRecon) return;
+    if (!window.__rxLastCarrier) {
+      stopRxMonitor(true, 'waiting');
+      return;
+    }
     $('rx-pill').textContent = 'SDR RX · RECONNECTING...';
-    rxRecon = setTimeout(() => { rxRecon = null; if (rxWant) startRxMonitor(); }, 700);
+    rxRecon = setTimeout(() => { rxRecon = null; if (rxWant && window.__rxLastCarrier) startRxMonitor(); else stopRxMonitor(true, 'waiting'); }, 700);
   });
   p.on(mpegts.Events.MEDIA_INFO, (info) => {
     if (rxPlayer !== p) return;
@@ -2689,8 +3108,13 @@ if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
 $('btn-start').addEventListener('click', () => { camManualReleased = false; camWantAuto = true; claimCamera(); startStreaming(); });
 $('btn-stop').addEventListener('click', () => stopStreaming(true));
 $('btn-emg-mute').addEventListener('click', () => stopStreaming(true));
-$('btn-rx-play').addEventListener('click', () => { rxUserStopped = false; startRxMonitor(); });
-$('btn-rx-stop').addEventListener('click', () => { rxUserStopped = true; stopRxMonitor(false); });
+$('btn-rx-play').addEventListener('click', () => {
+  rxUserStopped = false;
+  rxWant = true;
+  if (window.__rxLastCarrier) startRxMonitor();
+  else { setRxStandbyUi('waiting'); pollSdr(); }
+});
+$('btn-rx-stop').addEventListener('click', () => { rxUserStopped = true; stopRxMonitor(false, 'stopped'); });
 
 let rxPopoutWin = null;
 let rxPopoutChk = null;
@@ -2700,7 +3124,9 @@ function restoreInlineRxFromPopout() {
   if (!document.body.classList.contains('rx-popped-out')) return;
   document.body.classList.remove('rx-popped-out');
   rxUserStopped = false;
-  startRxMonitor();
+  rxWant = true;
+  if (window.__rxLastCarrier) startRxMonitor();
+  else { setRxStandbyUi('waiting'); pollSdr(); }
 }
 window.addEventListener('message', (ev) => {
   if (ev && ev.data && ev.data.type === 'dvbt_rx_popout_closed') {
@@ -2983,32 +3409,47 @@ async function pollSdr() {
       if (prb) { prb.textContent = $('b-rx').textContent; prb.className = $('b-rx').className; }
       $('st-rx').textContent = locked ? 'LOCK' : 'NO LOCK';
       $('st-rate').textContent = mbps;
-      if (rxWant && !rxUserStopped && locked && !rxRecon) {
+      const wasCarrierOn = !!window.__rxLastCarrier;
+      window.__rxLastCarrier = locked;
+      if (rxWant && !rxUserStopped) {
         const rxRunning = !!(rxPlayer || rxWcAbort);
-        if (!rxRunning || (!window.__rxLastCarrier && locked)) {
+        if (!locked) {
+          window.__rxStall = 0;
+          if (rxRunning || rxRecon) {
+            stopRxMonitor(true, 'waiting');
+          } else {
+            setRxStandbyUi('waiting');
+          }
+        } else if (!rxRunning && !rxRecon) {
           window.__rxStall = 0;
           startRxMonitor();
-        } else if (rxUsingWc) {
-          if (rxWcFrames === (window.__rxLastWc ?? -1)) {
-            if (++window.__rxStall >= 3) { window.__rxStall = 0; startRxMonitor(); }
+        } else if (!wasCarrierOn && !rxRecon) {
+          window.__rxStall = 0;
+          startRxMonitor();
+        } else if (rxRunning && !rxRecon) {
+          if (rxUsingWc) {
+            if (rxWcFrames === (window.__rxLastWc ?? -1)) {
+              if (++window.__rxStall >= 3) { window.__rxStall = 0; startRxMonitor(); }
+            } else {
+              window.__rxLastWc = rxWcFrames;
+              window.__rxStall = 0;
+            }
           } else {
-            window.__rxLastWc = rxWcFrames;
-            window.__rxStall = 0;
+            const v = $('rx-vid');
+            const ct = v ? v.currentTime : 0;
+            if (!v || v.readyState < 2 || Math.abs(ct - (window.__rxLastCt ?? -1)) < 0.01) {
+              if (++window.__rxStall >= 5) { window.__rxStall = 0; startRxMonitor(); }
+            } else {
+              window.__rxLastCt = ct;
+              window.__rxStall = 0;
+            }
           }
         } else {
-          const v = $('rx-vid');
-          const ct = v ? v.currentTime : 0;
-          if (!v || v.readyState < 2 || Math.abs(ct - (window.__rxLastCt ?? -1)) < 0.01) {
-            if (++window.__rxStall >= 3) { window.__rxStall = 0; startRxMonitor(); }
-          } else {
-            window.__rxLastCt = ct;
-            window.__rxStall = 0;
-          }
+          window.__rxStall = 0;
         }
       } else {
         window.__rxStall = 0;
       }
-      window.__rxLastCarrier = locked;
     }
   } catch (e) {}
   if (IS_HTTPS && !SINGLE_PORT) {
@@ -3021,7 +3462,9 @@ async function pollSdr() {
     // Pop-out RX monitor: skip camera/TX setup & use lightweight RX status poll -> zero latency spikes
     camWantAuto = false;
     camManualReleased = true;
-    startRxMonitor();
+    rxWant = true;
+    rxUserStopped = false;
+    setRxStandbyUi('waiting');
     pollSdr();
     setInterval(pollSdr, 2200);
     return;
@@ -3029,7 +3472,9 @@ async function pollSdr() {
   await refreshDevices(savedWcamPrefs?.camId || null, savedWcamPrefs?.micId || null);
   // Auto-start local webcam preview (and auto-grab once unlocked if another browser holds it)
   tryAutoGrabCamera();
-  startRxMonitor();
+  rxWant = true;
+  rxUserStopped = false;
+  setRxStandbyUi('waiting');
   pollSdr();
   syncTxPresetsFromSdr();
   setInterval(pollSdr, 1200);
