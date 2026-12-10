@@ -56,7 +56,6 @@ VENDOR = [
 # Load order matters — same as the <script> tags in Tezuka Dashboard.html
 SOURCES = [
     ('js',  'paho-mqtt-min.js'),
-    ('jsx', 'tweaks-panel.jsx'),
     ('jsx', 'icons.jsx'),
     ('jsx', 'charts.jsx'),
     ('jsx', 'data.jsx'),

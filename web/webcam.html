@@ -131,7 +131,6 @@
   button.sm { padding: clamp(3px, 0.45vh, 5px) 8px; font-size: 0.73rem; }
 
   .mono { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.75rem; color: var(--muted); }
-  .warn-box { padding: 6px 9px; border-radius: var(--r-sm); font-size: 0.77rem; background: color-mix(in oklab, var(--accent) 14%, transparent); border: 1px solid color-mix(in oklab, var(--accent) 45%, transparent); color: var(--accent); margin-bottom: 7px; display: none; }
   .err-box { padding: 6px 9px; border-radius: var(--r-sm); font-size: 0.77rem; background: color-mix(in oklab, var(--red) 16%, transparent); border: 1px solid color-mix(in oklab, var(--red) 50%, transparent); color: var(--red); margin-bottom: 7px; display: none; }
   .stats-bar { display: flex; gap: 10px; flex-wrap: wrap; padding: 5px 9px; background: var(--inset); border: 1px solid var(--border-soft); border-radius: var(--r-sm); font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.73rem; color: var(--muted); }
   .stats-bar b { color: var(--text); }
@@ -242,7 +241,6 @@
   .btn-row button { padding: 5px 6px; font-size: 0.74rem; }
   .sw-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 0.78rem; color: var(--text); }
   .sw-row label { margin: 0; color: var(--text); cursor: pointer; font-size: 0.78rem; }
-  .cam-disabled { opacity: 0.45; pointer-events: none; }
 
   /* Standalone RX Monitor Pop-Out Window (?popout=rx) */
   body.popout-rx { height: 100vh; overflow: hidden; background: #000; display: flex; flex-direction: column; }
@@ -332,7 +330,6 @@
       </div>
       <div class="vid-box">
         <video id="rx-vid" controls autoplay playsinline style="display:none;"></video>
-        <canvas id="rx-canvas" style="display:none;width:100%;height:100%;object-fit:contain;background:#000;"></canvas>
         <div id="rx-ph" class="vid-placeholder rx-nosig-bg">
           <div id="rx-testcard-wrap" class="rx-testcard-wrap"></div>
         </div>
@@ -533,7 +530,6 @@
       </div>
 
       <div id="err-box" class="err-box"></div>
-      <div id="warn-box" class="warn-box"></div>
       <div id="sdr-auth-box" style="display:none;margin-bottom:10px;padding:10px;border-radius:8px;background:var(--inset);border:1px solid var(--accent);">
         <div style="font-size:0.78rem;font-weight:600;color:var(--accent);margin-bottom:6px;">LibreSDR Sign In Required (to arm TX &amp; monitor RX)</div>
         <form id="sdr-auth-form" autocomplete="on">
@@ -916,24 +912,15 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const IS_RX_POPOUT = new URLSearchParams(window.location.search).get('popout') === 'rx';
-let state = { cfg: {}, channels: {} };
+let state = { cfg: {} };
 let streamStartAt = 0;
 let safetyBannerMsg = '';
+let uiErrorMsg = '';
 let rxPlayer = null;
-let rxWs = null;
-let rxDecoder = null;
-let rxDecoderConfigured = false;
-let rxDecoderGotKey = false;
-let rxCanvasReady = false;
-let rxUsingWebCodecs = false;
-let rxWcFrames = 0;
-let rxWcLastErr = '';
-let rxWcLastCfg = null;
 let rxWantPlay = false;
 let rxUserStopped = false;
 let rxLastCarrierOn = false;
 let rxLastVideoTime = -1;
-let rxLastWcSeen = -1;
 let rxStallTicks = 0;
 let camUserStopped = false;
 let camManualReleased = false;
@@ -942,9 +929,22 @@ let sourceSwitchBusy = false;
 let txStarting = false;
 let serverBootId = null;
 let appExiting = false;
-const MY_CAM_ID = 'py_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
+let pollInFlight = false;
+let pollGen = 0;
+let pollTimer = null;
+let slideshowScanOk = false;
+const MY_CAM_ID = 'app_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
 let lastSeenCamClaim = '';
 let liveRestartTimer = null;
+
+function setUiError(msg) {
+  uiErrorMsg = msg ? String(msg) : '';
+  const eb = $('err-box');
+  if (!eb) return;
+  const shown = (state && state.error) || safetyBannerMsg || uiErrorMsg;
+  if (shown) { eb.textContent = shown; eb.style.display = 'block'; }
+  else { eb.style.display = 'none'; }
+}
 
 function claimCamera() {
   lastSeenCamClaim = MY_CAM_ID;
@@ -957,11 +957,16 @@ function scheduleLiveApply() {
     liveRestartTimer = setTimeout(async () => {
       if (state.mode !== 'streaming' || sourceSwitchBusy) return;
       sourceSwitchBusy = true;
+      txStarting = true;
       try {
         await stopBrowserPreview(150);
         const st = await apiPost('/api/stream/start', collectCfg()).catch(() => null);
-        if (st) applyStatus(st, false);
+        if (st) {
+          if (st.mode === 'streaming') streamStartAt = Date.now();
+          applyStatus(st, false);
+        }
       } finally {
+        txStarting = false;
         sourceSwitchBusy = false;
       }
     }, 300);
@@ -974,8 +979,6 @@ let iqgTimer = null;
 let iqgDirtyUntil = 0;
 let freqDirtyUntil = 0;
 let previewActive = false;
-let previewBusy = false;
-let previewObjUrl = null;
 let pingWaiting = false;
 let pingSentMs = 0;
 
@@ -1081,7 +1084,6 @@ function collectCfg() {
     arm_sdr_tx: $('f-arm-tx').checked,
     preview_pct: savedPreviewPct,
     latency_overlay: $('f-lat-ovl').checked,
-    rx_low_latency: false,
     debug_log: $('f-dbg-log').checked,
     debug_log_dir: getStoredLogDir(),
     input_mode: document.querySelector('.src-btn.active')?.dataset.src || 'camera',
@@ -1157,8 +1159,6 @@ function updateActiveButtons(cfg) {
   const modStr = cfg.modulation || 'QPSK';
   const muxrate = calcDvbtMuxBps(bwMhz, fecStr, giSel, modStr);
   $('lbl-mux').textContent = `${(muxrate / 1e6).toFixed(3)} Mbps mux`;
-  const wb = $('warn-box');
-  if (wb) { wb.textContent = ''; wb.style.display = 'none'; }
   $('lbl-mode-info').textContent = cfg.transport === 'tcp' ? 'TCP :9002' : 'UDP :5000';
 }
 
@@ -1182,7 +1182,7 @@ function applyStatus(st, firstLoad = false) {
   if (appExiting) return;
   if (st && st.boot_id) {
     if (serverBootId && serverBootId !== st.boot_id) {
-      // Server restarted (new dvbt_cam.py instance took over) — reload cleanly in this existing tab!
+      // Server restarted (new dvbt-cam instance took over) — reload cleanly in this existing tab!
       window.location.reload();
       return;
     }
@@ -1230,18 +1230,27 @@ function applyStatus(st, firstLoad = false) {
     populateSelect($('f-vdev'), st.devices.videos, cfg.video_dev);
     populateSelect($('f-adev'), st.devices.audios, cfg.audio_dev);
     updateActiveButtons(cfg);
-    if (cfg.slideshow_dir) scanSlideshowDir(cfg.slideshow_dir);
     setRxStandbyUi(cfg.sdr_ip ? 'waiting' : 'no-sdr');
-    syncCamControls();
-    // Auto-start local preview on page load when camera, slideshow, or testcard is ready
-    const canAutoPrev = (cfg.input_mode === 'slideshow')
-      ? !!cfg.slideshow_dir
-      : (cfg.input_mode === 'testcard'
-          ? true
-          : (cfg.input_mode === 'screen' ? false : !!(st.devices && st.devices.videos && st.devices.videos.length > 0)));
-    if (!IS_RX_POPOUT && st.mode === 'idle' && canAutoPrev) {
-      claimCamera();
-      startLocalPreview(cfg, true).catch(() => {});
+    if (!IS_RX_POPOUT) {
+      const vtOpt = $('f-enc')?.querySelector('option[value="videotoolbox"]');
+      if (vtOpt) { vtOpt.hidden = !st.vt_ok; vtOpt.disabled = !st.vt_ok; }
+      if (cfg.slideshow_dir) {
+        scanSlideshowDir(cfg.slideshow_dir).then((r) => {
+          if (state.mode === 'idle' && cfg.input_mode === 'slideshow' && r && r.ok && r.total > 0 && !camManualReleased) {
+            claimCamera();
+            startLocalPreview(cfg, true).catch(() => {});
+          }
+        }).catch(() => {});
+      }
+      syncCamControls();
+      // Auto-start local preview on page load when camera or testcard is ready (slideshow waits on scanSlideshowDir)
+      const canAutoPrev = (cfg.input_mode === 'testcard')
+        ? true
+        : (cfg.input_mode === 'camera' && !!(st.devices && st.devices.videos && st.devices.videos.length > 0));
+      if (st.mode === 'idle' && canAutoPrev) {
+        claimCamera();
+        startLocalPreview(cfg, true).catch(() => {});
+      }
     }
   }
   $('lbl-os-backend').textContent = (st.devices && st.devices.backend) ? st.devices.backend : '';
@@ -1324,8 +1333,8 @@ function applyStatus(st, firstLoad = false) {
   }
 
   const eb = $('err-box');
-  if (st.error) { eb.textContent = st.error; eb.style.display = 'block'; }
-  else if (safetyBannerMsg) { eb.textContent = safetyBannerMsg; eb.style.display = 'block'; }
+  const shownErr = st.error || safetyBannerMsg || uiErrorMsg;
+  if (shownErr) { eb.textContent = shownErr; eb.style.display = 'block'; }
   else { eb.style.display = 'none'; }
   $('lbl-ffstats').textContent = st.stats || (st.mode === 'idle' ? 'Encoder idle.' : 'Running...');
   const logBox = $('live-log-box');
@@ -1334,7 +1343,7 @@ function applyStatus(st, firstLoad = false) {
     const txt = st.live_log.join('\n');
     if (logBox.textContent !== txt) {
       const atBottom = (logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight) < 28;
-      logBox.textContent = txt || '(Live debug log ready — logs/dvbt_cam_live.log)';
+      logBox.textContent = txt || '(Live debug log ready)';
       if (atBottom) logBox.scrollTop = logBox.scrollHeight;
     }
   }
@@ -1343,10 +1352,15 @@ function applyStatus(st, firstLoad = false) {
 async function apiPost(path, body) {
   const r = await fetch(path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-DVBT-App': '1' },
     body: JSON.stringify(body || {}),
   });
-  return r.json();
+  const text = await r.text();
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    return { ok: false, error: text.trim() || `HTTP ${r.status}` };
+  }
 }
 
 // =========================================================================
@@ -1373,14 +1387,19 @@ function applyCamCtrlState(cs) {
   const errEl = $('camctrl-err');
   const card = $('camctrl-card');
   const grid = $('studio-grid');
-  const isObsbot = !!(cs && cs.ok && cs.is_obsbot);
-  const hasPtz = !!(cs && cs.ok && (cs.has_ptz || cs.v4l2_ok || (cs.visca && cs.visca.enabled)));
+  const isObsbot = !!(cs && cs.is_obsbot);
+  const hasPtz = !!(cs && (cs.has_ptz || cs.v4l2_ok || (cs.visca && cs.visca.enabled)));
   const showDock = isObsbot || hasPtz;
   card.style.display = showDock ? 'block' : 'none';
   grid.classList.toggle('has-obsbot', showDock);
   if (!showDock) return;
 
-  errEl.style.display = 'none';
+  if (cs && cs.ok === false && cs.error) {
+    errEl.textContent = cs.error;
+    errEl.style.display = 'block';
+  } else {
+    errEl.style.display = 'none';
+  }
   $('lbl-camctrl-tag').textContent = cs.ctrl_tag || (cs.v4l2_ok ? (isObsbot ? 'OBSBOT XU + V4L2' : 'UVC PTZ') : 'OBSBOT XU (Win)');
   document.querySelectorAll('.xu-only').forEach(el => {
     el.style.display = isObsbot ? '' : 'none';
@@ -1452,8 +1471,10 @@ async function syncCamControls() {
 }
 
 async function camAction(action, value = null) {
-  const cs = await apiPost('/api/camctrl/action', { video_dev: $('f-vdev').value, action, value });
-  applyCamCtrlState(cs);
+  try {
+    const cs = await apiPost('/api/camctrl/action', { video_dev: $('f-vdev').value, action, value });
+    applyCamCtrlState(cs);
+  } catch (e) {}
 }
 
 $('btn-cam-sync').addEventListener('click', syncCamControls);
@@ -1652,18 +1673,21 @@ async function scanSlideshowDir(dir) {
   const lbl = $('lbl-ss-files');
   if (!lbl) return null;
   const d = String(dir || '').trim();
-  if (!d) { lbl.textContent = 'No folder selected'; return null; }
+  if (!d) { slideshowScanOk = false; lbl.textContent = 'No folder selected'; return null; }
   lbl.textContent = 'Scanning...';
   const r = await apiPost('/api/slideshow/scan', { dir: d }).catch(() => null);
   if (r && r.ok) {
     if (r.total > 0) {
+      slideshowScanOk = true;
       lbl.textContent = `${r.total} files (${r.images} img, ${r.videos} vid)`;
       lbl.style.color = 'var(--green)';
     } else {
+      slideshowScanOk = false;
       lbl.textContent = '0 supported media files';
       lbl.style.color = 'var(--accent)';
     }
   } else {
+    slideshowScanOk = false;
     lbl.textContent = (r && r.error) ? r.error : 'Folder not found';
     lbl.style.color = 'var(--red)';
   }
@@ -1784,8 +1808,7 @@ function startScreenPump() {
 
 async function pickScreenShare(autoPreview = true) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-    $('err-box').textContent = 'Screen / Window sharing is not supported in this browser.';
-    $('err-box').style.display = 'block';
+    setUiError('Screen / Window sharing is not supported in this browser.');
     return false;
   }
   try {
@@ -1821,7 +1844,7 @@ async function pickScreenShare(autoPreview = true) {
       };
     }
     startScreenPump();
-    $('err-box').style.display = 'none';
+    setUiError('');
     if (autoPreview && state && state.mode !== 'streaming') {
       await new Promise(r => setTimeout(r, 80));
       camUserStopped = false;
@@ -1857,9 +1880,17 @@ async function applySourceOrSlideshowChange(forceRestartPreview = true) {
         camManualReleased = false;
         camUserStopped = false;
       }
-      await stopBrowserPreview(150);
-      const st = await apiPost('/api/stream/start', cfg).catch(() => null);
-      if (st) applyStatus(st, false);
+      txStarting = true;
+      try {
+        await stopBrowserPreview(150);
+        const st = await apiPost('/api/stream/start', cfg).catch(() => null);
+        if (st) {
+          if (st.mode === 'streaming') streamStartAt = Date.now();
+          applyStatus(st, false);
+        }
+      } finally {
+        txStarting = false;
+      }
     } else if (forceRestartPreview) {
       if (cfg.input_mode === 'camera') {
         camManualReleased = false;
@@ -1884,7 +1915,7 @@ async function applySourceOrSlideshowChange(forceRestartPreview = true) {
       } else if (cfg.input_mode === 'slideshow') {
         camManualReleased = false;
         camUserStopped = false;
-        if (cfg.slideshow_dir) {
+        if (cfg.slideshow_dir && slideshowScanOk) {
           await stopBrowserPreview(150);
           await startLocalPreview(cfg, false);
         } else {
@@ -2088,16 +2119,15 @@ $('btn-stream').addEventListener('click', async () => {
       applyStatus(st, false);
       if (st.mode === 'streaming' && cfg.sdr_ip && !document.body.classList.contains('rx-popped-out')) {
         rxUserStopped = false;
-        if (rxLastCarrierOn && !rxPlayer && !rxWs) {
+        if (rxLastCarrierOn && !rxPlayer) {
           startRxMonitor();
-        } else if (!rxPlayer && !rxWs) {
+        } else if (!rxPlayer) {
           setRxStandbyUi('waiting');
         }
       }
     }
   } catch (e) {
-    const eb = $('err-box');
-    if (eb) { eb.textContent = `Start TX failed: ${(e && e.message) ? e.message : e}`; eb.style.display = 'block'; }
+    if (!appExiting) setUiError(`Start TX failed: ${(e && e.message) ? e.message : e}`);
   } finally {
     txStarting = false;
     camAutoBusy = false;
@@ -2108,14 +2138,15 @@ $('btn-stop').addEventListener('click', async () => {
   if (sourceSwitchBusy) return;
   clearTimeout(liveRestartTimer);
   safetyBannerMsg = '';
+  setUiError('');
   sourceSwitchBusy = true;
   try {
     const cfg = collectCfg();
-    const st = await apiPost('/api/stop', { mute_sdr: $('f-arm-tx').checked, reason: 'stop_tx' });
-    state = st;
+    const st = await apiPost('/api/stop', { mute_sdr: $('f-arm-tx').checked, reason: 'stop_tx' }).catch(() => null);
+    if (st) state = st;
     // Keep local preview running after stopping TX (use "Release Cam" to turn off)
     const canPrev = (cfg.input_mode === 'slideshow')
-      ? !!cfg.slideshow_dir
+      ? (!!cfg.slideshow_dir && slideshowScanOk)
       : (cfg.input_mode === 'testcard' ? true : (cfg.input_mode === 'screen' ? !!screenStream : !!cfg.video_dev));
     if (!camManualReleased && canPrev) {
       camUserStopped = false;
@@ -2124,7 +2155,7 @@ $('btn-stop').addEventListener('click', async () => {
       await startLocalPreview(cfg, false);
       return;
     }
-    applyStatus(st, false);
+    if (st) applyStatus(st, false);
   } finally {
     sourceSwitchBusy = false;
   }
@@ -2294,19 +2325,19 @@ async function applyTxFreq(f) {
     rf_port: c.tx_rf_port,
   }).catch(() => null);
   if (r && r.error) {
-    $('err-box').textContent = `TX frequency change failed: ${r.error}`;
-    $('err-box').style.display = 'block';
+    setUiError(`TX frequency change failed: ${r.error}`);
+  } else {
+    setUiError('');
   }
 }
 $('f-tx-freq').addEventListener('change', () => applyTxFreq(parseFloat($('f-tx-freq').value)));
 $('btn-add-preset')?.addEventListener('click', () => {
   const f = parseFloat($('f-tx-freq')?.value);
   if (!isFinite(f) || f < 70 || f > 6000) {
-    $('err-box').textContent = 'Enter a valid TX frequency (70–6000 MHz) first.';
-    $('err-box').style.display = 'block';
+    setUiError('Enter a valid TX frequency (70–6000 MHz) first.');
     return;
   }
-  $('err-box').style.display = 'none';
+  setUiError('');
   const c = collectCfg();
   const nameInput = $('f-preset-name');
   const label = (nameInput?.value || '').trim() || `${f.toFixed(2)} MHz`;
@@ -3251,204 +3282,27 @@ function stopRxMonitor(keepWant = false, standbyMode = 'standby') {
     try { rxPlayer.pause(); rxPlayer.unload(); rxPlayer.detachMediaElement(); rxPlayer.destroy(); } catch (e) {}
     rxPlayer = null;
   }
-  if (rxWs) {
-    try { rxWs.onclose = null; rxWs.onerror = null; rxWs.onmessage = null; rxWs.close(); } catch (e) {}
-    rxWs = null;
-  }
-  if (rxDecoder) {
-    try { rxDecoder.close(); } catch (e) {}
-    rxDecoder = null;
-  }
-  rxDecoderConfigured = false;
-  rxDecoderGotKey = false;
-  rxCanvasReady = false;
-  rxUsingWebCodecs = false;
   if (!keepWant) {
     const v = $('rx-vid');
     if (v) {
       try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {}
       v.style.display = 'none';
     }
-    $('rx-canvas').style.display = 'none';
     setRxStandbyUi(standbyMode === 'standby' ? (rxUserStopped ? 'stopped' : 'waiting') : standbyMode);
   }
-}
-
-function b64ToU8(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-function startRxWebCodecs() {
-  if (!('VideoDecoder' in window) || !('EncodedVideoChunk' in window)) {
-    $('err-box').textContent = 'WebCodecs VideoDecoder is not supported in this browser (use Chrome/Edge/Brave on localhost). Falling back to mpegts.js.';
-    $('err-box').style.display = 'block';
-    return false;
-  }
-  const v = $('rx-vid');
-  const cvs = $('rx-canvas');
-  const ctx = cvs.getContext('2d', { alpha: false, desynchronized: true });
-  v.style.display = 'none';
-  cvs.style.display = 'block';
-  rxUsingWebCodecs = true;
-  rxCanvasReady = false;
-  rxDecoderConfigured = false;
-  rxDecoderGotKey = false;
-  rxWcFrames = 0;
-  rxWcLastErr = '';
-  rxWcLastCfg = null;
-
-  function makeDecoder() {
-    if (rxDecoder) {
-      try { rxDecoder.close(); } catch (e) {}
-    }
-    const dec = new VideoDecoder({
-      output: (frame) => {
-        try {
-          const fw = frame.displayWidth || frame.codedWidth || 1280;
-          const fh = frame.displayHeight || frame.codedHeight || 720;
-          if (cvs.width !== fw || cvs.height !== fh) {
-            cvs.width = fw;
-            cvs.height = fh;
-          }
-          ctx.drawImage(frame, 0, 0, fw, fh);
-          rxCanvasReady = true;
-          rxWcFrames++;
-          $('rx-pill').textContent = `SDR RX · ${fw}×${fh}`;
-          $('rx-pill').className = 'vid-pill live';
-        } finally {
-          frame.close();
-        }
-      },
-      error: (err) => {
-        rxWcLastErr = String(err && err.message ? err.message : err);
-        console.warn('[webcodecs] decoder error:', rxWcLastErr);
-        rxDecoderConfigured = false;
-        rxDecoderGotKey = false;
-        $('rx-pill').textContent = `RX DEC ERR: ${rxWcLastErr.slice(0, 40)}`;
-      },
-    });
-    rxDecoder = dec;
-    return dec;
-  }
-
-  function configureDecoder(codec, avccB64, preferSw = false) {
-    const desc = avccB64 ? b64ToU8(avccB64) : undefined;
-    rxWcLastCfg = { codec, avccB64 };
-    const cfgObj = {
-      codec,
-      optimizeForLatency: true,
-      hardwareAcceleration: preferSw ? 'prefer-software' : 'no-preference',
-    };
-    if (desc) cfgObj.description = desc;
-
-    try {
-      const dec = (!rxDecoder || rxDecoder.state === 'closed') ? makeDecoder() : rxDecoder;
-      dec.configure(cfgObj);
-      rxDecoderConfigured = true;
-      rxDecoderGotKey = false;
-      rxWcLastErr = '';
-      $('rx-pill').textContent = `SDR RX · (${codec})...`;
-    } catch (e) {
-      if (!preferSw) {
-        configureDecoder(codec, avccB64, true);
-        return;
-      }
-      rxWcLastErr = String(e && e.message ? e.message : e);
-      $('rx-pill').textContent = `RX CFG ERR: ${rxWcLastErr.slice(0, 40)}`;
-    }
-  }
-
-  makeDecoder();
-
-  const wsProto = (window.location.protocol === 'https:') ? 'wss://' : 'ws://';
-  const ws = new WebSocket(`${wsProto}${window.location.host}/ws/rx/h264?t=${Date.now()}`);
-  ws.binaryType = 'arraybuffer';
-  rxWs = ws;
-
-  ws.onmessage = (ev) => {
-    if (rxWs !== ws) return;
-    if (typeof ev.data === 'string') {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'config' && msg.codec) {
-          configureDecoder(msg.codec, msg.avcc_b64);
-        } else if (msg.type === 'error') {
-          rxWcLastErr = msg.error;
-          $('rx-pill').textContent = `SDR RX · ${msg.error}`;
-        }
-      } catch (e) {}
-      return;
-    }
-    const buf = ev.data;
-    if (!buf || buf.byteLength <= 9) return;
-    const dv = new DataView(buf);
-    const isKey = (dv.getUint8(0) & 1) !== 0;
-    const ptsUs = Number(dv.getBigUint64(1, false));
-    // Auto-recover if decoder previously closed on a corrupted RF packet
-    if ((!rxDecoder || rxDecoder.state === 'closed') && isKey && rxWcLastCfg) {
-      configureDecoder(rxWcLastCfg.codec, rxWcLastCfg.avccB64);
-      return;
-    }
-    if (!rxDecoderConfigured || !rxDecoder || rxDecoder.state !== 'configured') return;
-    if (!rxDecoderGotKey) {
-      if (!isKey) return;
-      rxDecoderGotKey = true;
-    }
-    if (!isKey && rxDecoder.decodeQueueSize > 6) {
-      rxDecoderGotKey = false;
-      return;
-    }
-    try {
-      rxDecoder.decode(new EncodedVideoChunk({
-        type: isKey ? 'key' : 'delta',
-        timestamp: ptsUs,
-        data: new Uint8Array(buf, 9),
-      }));
-    } catch (e) {
-      rxWcLastErr = String(e && e.message ? e.message : e);
-      rxDecoderGotKey = false;
-    }
-  };
-
-  const schedRecon = () => {
-    if (rxWs !== ws || !rxWantPlay || rxReconTimer) return;
-    if (!rxLastCarrierOn || rxUserStopped) {
-      stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
-      return;
-    }
-    $('rx-pill').textContent = 'SDR RX · RECONNECTING...';
-    rxReconTimer = setTimeout(() => {
-      rxReconTimer = null;
-      if (rxWantPlay && !rxUserStopped && rxLastCarrierOn) startRxMonitor();
-      else stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
-    }, 700);
-  };
-  ws.onclose = schedRecon;
-  ws.onerror = schedRecon;
-
-  $('rx-ph').style.display = 'none';
-  $('rx-pill').textContent = 'SDR RX · CONNECTING...';
-  $('rx-pill').className = 'vid-pill live';
-  return true;
 }
 
 async function startRxMonitor() {
   const cfg = IS_RX_POPOUT ? (state.cfg || {}) : collectCfg();
   if (!cfg.sdr_ip) {
-    if (!IS_RX_POPOUT) {
-      $('err-box').textContent = 'Enter your LibreSDR IP address first to watch SDR RX.';
-      $('err-box').style.display = 'block';
-    }
+    if (!IS_RX_POPOUT) setUiError('Enter your LibreSDR IP address first to watch SDR RX.');
     return;
   }
   if (!rxLastCarrierOn) {
     stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
     return;
   }
-  if (!IS_RX_POPOUT) await apiPost('/api/config', cfg);
+  if (!IS_RX_POPOUT) await apiPost('/api/config', cfg).catch(() => {});
   if (!rxLastCarrierOn || rxUserStopped) {
     stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
     return;
@@ -3456,21 +3310,19 @@ async function startRxMonitor() {
   rxWantPlay = true;
   stopRxMonitor(true);
   $('rx-vid').style.display = 'block';
-  $('rx-canvas').style.display = 'none';
   if (!window.mpegts || !mpegts.isSupported()) return;
   const v = $('rx-vid');
   const streamUrl = `${window.location.origin}/proxy/rx/stream.ts?t=${Date.now()}`;
-  const isWebKitGTK = /AppleWebKit/i.test(navigator.userAgent) && !/Chrome|Chromium|Edg/i.test(navigator.userAgent);
   const p = mpegts.createPlayer(
     { type: 'mpegts', isLive: true, url: streamUrl, hasAudio: true, hasVideo: true },
     {
       enableWorker: true,
       enableStashBuffer: true,
-      stashInitialSize: isWebKitGTK ? 128 * 1024 : 64 * 1024,
+      stashInitialSize: 64 * 1024,
       liveBufferLatencyChasing: true,
-      liveBufferLatencyMaxLatency: isWebKitGTK ? 1.8 : 1.1,
-      liveBufferLatencyMinRemain: isWebKitGTK ? 0.65 : 0.35,
-      liveSync: !isWebKitGTK,
+      liveBufferLatencyMaxLatency: 1.1,
+      liveBufferLatencyMinRemain: 0.35,
+      liveSync: true,
       liveSyncTargetLatency: 0.45,
       liveSyncMaxLatency: 1.0,
       liveSyncPlaybackRate: 1.04,
@@ -3524,19 +3376,18 @@ async function startRxMonitor() {
 }
 let rxPopoutWin = null;
 let rxPopoutChk = null;
-let rxPopoutFullscreen = false;
 let rxFsGraceUntil = 0;
 if (IS_RX_POPOUT) {
   document.body.classList.add('popout-rx');
   document.title = 'Tezuka · SDR RX Monitor';
   const notifyOpenerClosed = () => {
-    try { if (window.opener && !window.opener.closed) window.opener.postMessage({ type: 'dvbt_rx_popout_closed' }, '*'); } catch (e) {}
+    try { if (window.opener && !window.opener.closed) window.opener.postMessage({ type: 'dvbt_rx_popout_closed' }, window.location.origin); } catch (e) {}
   };
   const notifyOpenerFs = () => {
     const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
     rxFsGraceUntil = Date.now() + 3500;
     rxStallTicks = 0;
-    try { if (window.opener && !window.opener.closed) window.opener.postMessage({ type: 'dvbt_rx_popout_fs', fullscreen: isFs }, '*'); } catch (e) {}
+    try { if (window.opener && !window.opener.closed) window.opener.postMessage({ type: 'dvbt_rx_popout_fs', fullscreen: isFs }, window.location.origin); } catch (e) {}
   };
   document.addEventListener('fullscreenchange', notifyOpenerFs);
   document.addEventListener('webkitfullscreenchange', notifyOpenerFs);
@@ -3547,7 +3398,6 @@ if (IS_RX_POPOUT) {
 function restoreInlineRxFromPopout() {
   if (rxPopoutChk) { clearInterval(rxPopoutChk); rxPopoutChk = null; }
   rxPopoutWin = null;
-  rxPopoutFullscreen = false;
   if (!document.body.classList.contains('rx-popped-out')) return;
   document.body.classList.remove('rx-popped-out');
   rxUserStopped = false;
@@ -3560,22 +3410,19 @@ function restoreInlineRxFromPopout() {
 }
 
 window.addEventListener('message', (ev) => {
-  if (ev && ev.data && ev.data.type === 'dvbt_rx_popout_closed') {
+  if (!ev || ev.origin !== window.location.origin || !ev.data) return;
+  if (ev.data.type === 'dvbt_rx_popout_closed') {
     restoreInlineRxFromPopout();
-  } else if (ev && ev.data && ev.data.type === 'dvbt_rx_popout_fs') {
-    rxPopoutFullscreen = !!ev.data.fullscreen;
   }
 });
 
 $('btn-rx-play').addEventListener('click', () => {
   const cfg = IS_RX_POPOUT ? (state.cfg || {}) : collectCfg();
   if (!cfg.sdr_ip) {
-    if (!IS_RX_POPOUT) {
-      $('err-box').textContent = 'Enter your LibreSDR IP address first to watch SDR RX.';
-      $('err-box').style.display = 'block';
-    }
+    if (!IS_RX_POPOUT) setUiError('Enter your LibreSDR IP address first to watch SDR RX.');
     return;
   }
+  setUiError('');
   rxUserStopped = false;
   if (rxLastCarrierOn) {
     startRxMonitor();
@@ -3603,8 +3450,7 @@ $('btn-rx-popout')?.addEventListener('click', () => {
     'width=960,height=580,resizable=yes,menubar=no,toolbar=no,location=no,status=no'
   );
   if (!win) {
-    $('err-box').textContent = 'Pop-out blocked by browser popup blocker — allow pop-ups for this page.';
-    $('err-box').style.display = 'block';
+    setUiError('Pop-out blocked by browser popup blocker — allow pop-ups for this page.');
     return;
   }
   rxPopoutWin = win;
@@ -3774,13 +3620,6 @@ function stopPreviewLoop() {
 }
 
 function getActiveRxSource() {
-  if (rxUsingWebCodecs) {
-    const c = $('rx-canvas');
-    if (rxCanvasReady && c && c.width >= 160 && c.height >= 90) {
-      return { el: c, w: c.width, h: c.height };
-    }
-    return null;
-  }
   const v = $('rx-vid');
   if (v && v.readyState >= 2 && v.videoWidth >= 160 && v.videoHeight >= 90) {
     return { el: v, w: v.videoWidth, h: v.videoHeight };
@@ -3789,10 +3628,6 @@ function getActiveRxSource() {
 }
 
 function getRxBufferMs() {
-  if (rxUsingWebCodecs) {
-    if (!rxDecoder || !rxCanvasReady) return null;
-    return Math.round((rxDecoder.decodeQueueSize || 0) * 33.37);
-  }
   const v = $('rx-vid');
   if (!v || !v.buffered || v.buffered.length === 0) return null;
   const end = v.buffered.end(v.buffered.length - 1);
@@ -4019,22 +3854,22 @@ $('btn-ping').addEventListener('click', async () => {
   $('lbl-ping-status').textContent = `Sent green PING flash (server ts ${r.sent_ms}) — watching SDR RX video...`;
 });
 
-function promptLogFolder(forceAsk = false) {
+async function promptLogFolder(forceAsk = false) {
   const cur = getStoredLogDir();
   if (cur && !forceAsk) return cur;
-  const ans = window.prompt(
-    'Enter the local folder path where debug logs should be saved (stored in your browser config; leave blank to disable disk logging):',
-    cur
-  );
-  if (ans === null) return cur; // cancelled
-  const clean = ans.trim();
-  setStoredLogDir(clean);
-  return clean;
+  const r = await apiPost('/api/browse_dir', { initial: cur }).catch(() => null);
+  if (r && r.ok && r.path) {
+    const clean = String(r.path).trim();
+    setStoredLogDir(clean);
+    return clean;
+  }
+  if (r && r.cancelled) return cur;
+  return cur;
 }
 
 $('f-dbg-log').addEventListener('change', async () => {
   if ($('f-dbg-log').checked) {
-    const dir = promptLogFolder(false);
+    const dir = await promptLogFolder(false);
     if (!dir) {
       $('f-dbg-log').checked = false;
       $('lbl-ping-status').textContent = 'Continuous disk logging cancelled (no folder selected).';
@@ -4047,12 +3882,12 @@ $('f-dbg-log').addEventListener('change', async () => {
   apiPost('/api/debug/event', { cat: 'UI', msg: `Continuous debug log ${cfg.debug_log ? 'ENABLED' : 'DISABLED'}` }).catch(() => {});
 });
 $('btn-dbg-dir').addEventListener('click', async () => {
-  const dir = promptLogFolder(true);
+  const dir = await promptLogFolder(true);
   if (!dir) {
     $('f-dbg-log').checked = false;
-    $('lbl-ping-status').textContent = 'Cleared saved log folder (disk logging disabled).';
+    $('lbl-ping-status').textContent = 'No log folder selected (disk logging disabled).';
   } else {
-    $('lbl-ping-status').textContent = `Log folder saved in browser config: ${dir}`;
+    $('lbl-ping-status').textContent = `Log folder saved: ${dir}`;
   }
   await apiPost('/api/config', collectCfg()).catch(() => {});
 });
@@ -4144,14 +3979,12 @@ async function exportDebugReport(triggerBtn) {
     const saveDir = getStoredLogDir() || (state && state.cfg && state.cfg.debug_log_dir) || '';
     const r = await apiPost('/api/debug/save', {
       save_dir: saveDir,
-      rx_mode: rxUsingWebCodecs ? 'webcodecs' : 'mpegts',
+      rx_mode: 'mpegts',
       rx_buffer_ms: getRxBufferMs(),
-      rx_video_width: rxUsingWebCodecs ? $('rx-canvas').width : (v ? v.videoWidth : 0),
-      rx_video_height: rxUsingWebCodecs ? $('rx-canvas').height : (v ? v.videoHeight : 0),
+      rx_video_width: v ? v.videoWidth : 0,
+      rx_video_height: v ? v.videoHeight : 0,
       rx_dropped_frames: q.droppedVideoFrames ?? null,
-      rx_total_frames: rxUsingWebCodecs ? rxWcFrames : (q.totalVideoFrames ?? null),
-      rx_webcodecs_state: rxDecoder ? rxDecoder.state : null,
-      rx_webcodecs_error: rxWcLastErr || null,
+      rx_total_frames: q.totalVideoFrames ?? null,
       cam_preview_mode: browserCamStream ? 'getUserMedia' : (state.mode === 'idle' ? 'idle' : 'mjpeg'),
       cam_video_res: browserCamStream ? `${cv?.videoWidth || 0}x${cv?.videoHeight || 0}` : null,
       cam_video_fps: cts.frameRate ?? null,
@@ -4241,27 +4074,33 @@ async function submitSdrLogin(e) {
   if (e && e.preventDefault) e.preventDefault();
   const msg = $('sdr-auth-msg');
   msg.textContent = 'Signing in...';
-  const r = await apiPost('/api/sdr/login', {
-    sdr_ip: $('f-sdr-ip').value.trim(),
-    username: $('f-auth-u').value.trim(),
-    password: $('f-auth-p').value,
-    remember: $('f-auth-rem') ? !!$('f-auth-rem').checked : true,
-  });
-  if (r.ok) {
-    $('f-auth-p').value = '';
-    msg.textContent = '';
-    $('sdr-auth-box').style.display = 'none';
-    $('err-box').style.display = 'none';
-    rxLastCarrierOn = false;
-    setRxStandbyUi(collectCfg().sdr_ip ? 'waiting' : 'no-sdr');
-    pollLoop();
-    syncTxPresets();
-  } else {
-    msg.textContent = r.error || 'Sign in failed';
+  try {
+    const r = await apiPost('/api/sdr/login', {
+      sdr_ip: $('f-sdr-ip').value.trim(),
+      username: $('f-auth-u').value.trim(),
+      password: $('f-auth-p').value,
+      remember: $('f-auth-rem') ? !!$('f-auth-rem').checked : true,
+    });
+    if (r && r.ok) {
+      pollGen++;
+      $('f-auth-p').value = '';
+      msg.textContent = '';
+      $('sdr-auth-box').style.display = 'none';
+      setUiError('');
+      rxLastCarrierOn = false;
+      setRxStandbyUi(collectCfg().sdr_ip ? 'waiting' : 'no-sdr');
+      pollLoop();
+      syncTxPresets();
+    } else {
+      msg.textContent = (r && r.error) || 'Sign in failed';
+    }
+  } catch (ex) {
+    msg.textContent = `Sign in failed: ${(ex && ex.message) ? ex.message : ex}`;
   }
 }
 $('sdr-auth-form')?.addEventListener('submit', submitSdrLogin);
 $('btn-sdr-logout')?.addEventListener('click', async () => {
+  pollGen++;
   await apiPost('/api/sdr/logout', {}).catch(() => {});
   if ($('btn-sdr-logout')) $('btn-sdr-logout').style.display = 'none';
   if ($('f-auth-p')) $('f-auth-p').value = '';
@@ -4269,150 +4108,160 @@ $('btn-sdr-logout')?.addEventListener('click', async () => {
 });
 
 async function pollLoop() {
-  if (appExiting) return;
-  if (!IS_RX_POPOUT) {
-    try {
-      const st = await (await fetch('/api/status')).json();
-      applyStatus(st, false);
-    } catch (e) {}
-  }
+  if (appExiting || pollInFlight) return;
+  pollInFlight = true;
+  const myGen = pollGen;
   try {
-    const sdrPollAt = Date.now();
-    const sdr = await (await fetch('/proxy/sdr/status')).json();
-    if (sdr.auth_required) {
-      if (!IS_RX_POPOUT) {
-        $('lbl-sdr-conn').textContent = 'Sign In Required';
-        if ($('btn-sdr-logout')) $('btn-sdr-logout').style.display = 'none';
-        if (sdr.auth_user && $('f-auth-u') && !$('f-auth-u').value) $('f-auth-u').value = sdr.auth_user;
-        $('sdr-auth-box').style.display = 'block';
-      }
-      rxLastCarrierOn = false;
-      rxStallTicks = 0;
-      if (rxPlayer || rxWs || rxReconTimer || rxWantPlay) {
-        stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
-      }
-    } else if (sdr.ok) {
-      if (!IS_RX_POPOUT) {
-        $('sdr-auth-box').style.display = 'none';
-        $('lbl-sdr-conn').textContent = sdr.auth_user ? `Connected (${sdr.auth_user})` : 'Connected';
-        if ($('btn-sdr-logout')) $('btn-sdr-logout').style.display = sdr.auth_user ? '' : 'none';
-      }
-      if (sdr.tx && !IS_RX_POPOUT) {
-        const t = sdr.tx;
-        syncFpgaModSupport(!!(t.fpga && t.fpga.v5));
-        syncRfPortSelect('f-tx-port', 'TX', !!t.rf_port_select, t.rf_port);
-        const tb = $('b-tx');
-        const sf = t.safety || {};
-        const fmtLeft = (sec) => {
-          const n = Math.max(0, Math.round(Number(sec) || 0));
-          const m = Math.floor(n / 60), r = n % 60;
-          return m > 0 ? `${m}:${String(r).padStart(2, '0')}` : `${r}s`;
-        };
-        const totTag = (t.on_air && sf.max_tx_sec > 0 && sf.tot_rem_s >= 0) ? ` · ${fmtLeft(sf.tot_rem_s)}` : '';
-        if (t.on_air) { tb.textContent = `SDR TX: ON AIR ${t.freq_mhz.toFixed(2)} MHz${totTag}`; tb.className = 'badge err'; }
-        else if (t.armed) { tb.textContent = 'SDR TX: ARMED'; tb.className = 'badge warn'; }
-        else if (t.inhibit) { tb.textContent = 'SDR TX: INHIBITED'; tb.className = 'badge warn'; }
-        else { tb.textContent = 'SDR TX: MUTED'; tb.className = 'badge ok'; }
-        $('st-tx').textContent = t.on_air ? `ON AIR${totTag}` : (t.armed ? 'ARMED' : 'MUTED');
-        if (sf.tripped && state && state.mode === 'streaming' && !txStarting && sdrPollAt > streamStartAt + 1500) {
-          const why = sf.tripped === 1
-            ? `TX stopped: control session lost (>${sf.deadman_sec || 15}s deadman timeout).`
-            : `TX stopped: max TX time-out timer reached (${fmtLeft(sf.max_tx_sec)}).`;
-          safetyBannerMsg = why;
-          $('err-box').textContent = why;
-          $('err-box').style.display = 'block';
-          apiPost('/api/stop', { mute_sdr: false, reason: sf.tripped === 1 ? 'deadman' : 'tot' }).then(r => applyStatus(r, false)).catch(() => {});
+    if (!IS_RX_POPOUT) {
+      try {
+        const rs = await fetch('/api/status');
+        if (rs.ok && !appExiting) {
+          const st = await rs.json();
+          applyStatus(st, false);
         }
-        const rfFreqTxt = (t.freq_mhz >= 70 && t.freq_mhz <= 6000) ? `${t.freq_mhz.toFixed(2)}M` : 'Unset';
-        $('st-rf').textContent = `${rfFreqTxt} (${t.bw_mhz}M ${t.modulation || 'QPSK'} ${t.fec_rate}${t.gi_str ? ' ' + t.gi_str : ''})`;
-        const clips = t.fpga ? (t.fpga.clip_count || 0) : 0;
-        const und = t.fpga ? (t.fpga.underruns || 0) : 0;
-        const undEl = $('st-und');
-        undEl.textContent = t.fpga ? `${t.fpga.fifo_level} / ${und}${clips ? ' · ' + clips + 'c' : ''}` : '--';
-        undEl.style.color = und > 0 ? 'var(--red)' : (clips > 0 ? 'var(--accent)' : '');
-        const attRow = $('att-row');
-        const iqgRow = $('iqg-row');
-        const hideGain = (t.can_adjust_gain === false);
-        if (attRow) attRow.style.display = hideGain ? 'none' : '';
-        if (iqgRow) iqgRow.style.display = hideGain ? 'none' : '';
-        if (t.atten_db != null && isFinite(t.atten_db) && Date.now() > attDirtyUntil) {
-          $('f-att').value = String(t.atten_db);
-          $('lbl-att').textContent = `${Number(t.atten_db).toFixed(1)} dB`;
+      } catch (e) {}
+    } else {
+      // Keep pop-out RX window's sdr_ip & latency_overlay synced with main window config
+      try {
+        const rs = await fetch('/api/status');
+        if (rs.ok && !appExiting) {
+          const st = await rs.json();
+          if (st && st.cfg) state = st;
         }
-        if (t.iq_gain_db != null && isFinite(t.iq_gain_db) && Date.now() > iqgDirtyUntil) {
-          const ig = Number(t.iq_gain_db);
-          $('f-iqg').value = String(ig);
-          $('lbl-iqg').textContent = `${ig >= 0 ? '+' : ''}${ig.toFixed(1)} dB${clips > 0 ? ' · ' + clips + ' clips' : ''}`;
-          $('lbl-iqg').style.color = clips > 0 ? 'var(--accent)' : '';
+      } catch (e) {}
+    }
+    try {
+      const sdrPollAt = Date.now();
+      const resp = await fetch('/proxy/sdr/status');
+      if (!resp.ok || appExiting || myGen !== pollGen) return;
+      const sdr = await resp.json();
+      if (appExiting || myGen !== pollGen) return;
+      if (sdr.auth_required) {
+        if (!IS_RX_POPOUT) {
+          $('lbl-sdr-conn').textContent = 'Sign In Required';
+          if ($('btn-sdr-logout')) $('btn-sdr-logout').style.display = 'none';
+          if (sdr.auth_user && $('f-auth-u') && !$('f-auth-u').value) $('f-auth-u').value = sdr.auth_user;
+          $('sdr-auth-box').style.display = 'block';
         }
-        if (t.freq_mhz != null && isFinite(t.freq_mhz) && t.freq_mhz >= 70 && t.freq_mhz <= 6000 && Date.now() > freqDirtyUntil) {
-          const fm = Number(t.freq_mhz);
-          if (document.activeElement !== $('f-tx-freq')) {
-            $('f-tx-freq').value = fm.toFixed(3);
+        rxLastCarrierOn = false;
+        rxStallTicks = 0;
+        if (rxPlayer || rxReconTimer || rxWantPlay) {
+          stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
+        }
+      } else if (sdr.ok) {
+        if (!IS_RX_POPOUT) {
+          $('sdr-auth-box').style.display = 'none';
+          $('lbl-sdr-conn').textContent = sdr.auth_user ? `Connected (${sdr.auth_user})` : 'Connected';
+          if ($('btn-sdr-logout')) $('btn-sdr-logout').style.display = sdr.auth_user ? '' : 'none';
+        }
+        if (sdr.tx && !IS_RX_POPOUT) {
+          const t = sdr.tx;
+          syncFpgaModSupport(!!(t.fpga && t.fpga.v5));
+          syncRfPortSelect('f-tx-port', 'TX', !!t.rf_port_select, t.rf_port);
+          const tb = $('b-tx');
+          const sf = t.safety || {};
+          const fmtLeft = (sec) => {
+            const n = Math.max(0, Math.round(Number(sec) || 0));
+            const m = Math.floor(n / 60), r = n % 60;
+            return m > 0 ? `${m}:${String(r).padStart(2, '0')}` : `${r}s`;
+          };
+          const fmNum = Number(t.freq_mhz);
+          const validFm = isFinite(fmNum) && fmNum >= 70 && fmNum <= 6000;
+          const fmStr = validFm ? fmNum.toFixed(2) : '--';
+          const totTag = (t.on_air && sf.max_tx_sec > 0 && sf.tot_rem_s >= 0) ? ` · ${fmtLeft(sf.tot_rem_s)}` : '';
+          if (t.on_air) { tb.textContent = `SDR TX: ON AIR ${fmStr} MHz${totTag}`; tb.className = 'badge err'; }
+          else if (t.armed) { tb.textContent = 'SDR TX: ARMED'; tb.className = 'badge warn'; }
+          else if (t.inhibit) { tb.textContent = 'SDR TX: INHIBITED'; tb.className = 'badge warn'; }
+          else { tb.textContent = 'SDR TX: MUTED'; tb.className = 'badge ok'; }
+          $('st-tx').textContent = t.on_air ? `ON AIR${totTag}` : (t.armed ? 'ARMED' : 'MUTED');
+          if (sf.tripped && state && state.mode === 'streaming' && !txStarting && sdrPollAt > streamStartAt + 1500) {
+            const why = sf.tripped === 1
+              ? `TX stopped: control session lost (>${sf.deadman_sec || 15}s deadman timeout).`
+              : `TX stopped: max TX time-out timer reached (${fmtLeft(sf.max_tx_sec)}).`;
+            safetyBannerMsg = why;
+            setUiError('');
+            apiPost('/api/stop', { mute_sdr: false, reason: sf.tripped === 1 ? 'deadman' : 'tot' }).then(r => applyStatus(r, false)).catch(() => {});
           }
-          document.querySelectorAll('#tx-preset-bar .preset-chip').forEach(c => {
-            c.classList.toggle('active', Math.abs(parseFloat(c.dataset.freq) - fm) < 0.05);
-          });
-          $('lbl-tx-freq').textContent = `${fm.toFixed(3)} MHz`;
-          syncCalTargetFromFreq(fm);
-        }
-        // Cross-browser/app automatic camera handoff: release preview if a browser tab claimed the camera!
-        if (!IS_RX_POPOUT && t.cam_claim_id && t.cam_claim_id !== MY_CAM_ID && t.cam_claim_id !== lastSeenCamClaim) {
-          lastSeenCamClaim = t.cam_claim_id;
-          if (browserCamStream || state.mode === 'preview') {
-            camUserStopped = true;
-            stopBrowserPreview(0);
-            apiPost('/api/stop', { mute_sdr: false }).then(r => applyStatus(r, false)).catch(() => {});
+          const rfFreqTxt = validFm ? `${fmNum.toFixed(2)}M` : 'Unset';
+          $('st-rf').textContent = `${rfFreqTxt} (${t.bw_mhz || '--'}M ${t.modulation || 'QPSK'} ${t.fec_rate || ''}${t.gi_str ? ' ' + t.gi_str : ''})`;
+          const clips = t.fpga ? (t.fpga.clip_count || 0) : 0;
+          const und = t.fpga ? (t.fpga.underruns || 0) : 0;
+          const undEl = $('st-und');
+          undEl.textContent = t.fpga ? `${t.fpga.fifo_level} / ${und}${clips ? ' · ' + clips + 'c' : ''}` : '--';
+          undEl.style.color = und > 0 ? 'var(--red)' : (clips > 0 ? 'var(--accent)' : '');
+          const attRow = $('att-row');
+          const iqgRow = $('iqg-row');
+          const hideGain = (t.can_adjust_gain === false);
+          if (attRow) attRow.style.display = hideGain ? 'none' : '';
+          if (iqgRow) iqgRow.style.display = hideGain ? 'none' : '';
+          if (t.atten_db != null && isFinite(t.atten_db) && Date.now() > attDirtyUntil) {
+            $('f-att').value = String(t.atten_db);
+            $('lbl-att').textContent = `${Number(t.atten_db).toFixed(1)} dB`;
           }
-        }
-      }
-      if (sdr.rx) {
-        const r = sdr.rx;
-        syncRfPortSelect('f-rx-port', 'RX', !!r.rf_port_select, r.rf_port);
-        const rb = $('b-rx');
-        const fpgaPresent = !!(r.fpga && r.fpga.present);
-        const carrierOn = fpgaPresent ? !!(r.fpga.gi_locked && r.ts_locked) : !!(r.ts_locked || r.sync_lock || r.locked);
-        const mbps = (carrierOn && r.ts_mbps != null) ? `${Number(r.ts_mbps).toFixed(2)} Mbps` : (r.ts_mbps != null ? `${Number(r.ts_mbps).toFixed(2)} Mbps` : '--');
-        rb.textContent = carrierOn ? `SDR RX: LOCK ${mbps}` : 'SDR RX: UNLOCKED';
-        rb.className = carrierOn ? 'badge ok' : 'badge';
-        const prb = $('popout-rx-badge');
-        if (prb) { prb.textContent = rb.textContent; prb.className = rb.className; }
-        $('st-rx').textContent = carrierOn ? 'LOCKED' : 'NO LOCK';
-        $('st-mer').textContent = carrierOn ? mbps : '0.00 Mbps';
-
-        const wasCarrierOn = rxLastCarrierOn;
-        rxLastCarrierOn = carrierOn;
-
-        // Only connect & monitor RX stream when RX actually has a lock; stop cleanly on unlock
-        const sdrIpNow = IS_RX_POPOUT ? ((state.cfg && state.cfg.sdr_ip) || '') : collectCfg().sdr_ip;
-        if (!rxUserStopped && sdrIpNow) {
-          const rxRunning = !!(rxPlayer || rxWs);
-          if (!carrierOn) {
-            rxStallTicks = 0;
-            if (rxRunning || rxReconTimer || rxWantPlay) {
-              stopRxMonitor(false, 'waiting');
-            } else {
-              setRxStandbyUi('waiting');
+          if (t.iq_gain_db != null && isFinite(t.iq_gain_db) && Date.now() > iqgDirtyUntil) {
+            const ig = Number(t.iq_gain_db);
+            $('f-iqg').value = String(ig);
+            $('lbl-iqg').textContent = `${ig >= 0 ? '+' : ''}${ig.toFixed(1)} dB${clips > 0 ? ' · ' + clips + ' clips' : ''}`;
+            $('lbl-iqg').style.color = clips > 0 ? 'var(--accent)' : '';
+          }
+          if (validFm && Date.now() > freqDirtyUntil) {
+            if (document.activeElement !== $('f-tx-freq')) {
+              $('f-tx-freq').value = fmNum.toFixed(3);
             }
-          } else if (!rxRunning && !rxReconTimer) {
-            rxStallTicks = 0;
-            startRxMonitor();
-          } else if (!wasCarrierOn && !rxReconTimer) {
-            // Repeater just keyed up: cleanly reset MSE/WebCodecs so fresh PTS locks immediately
-            rxStallTicks = 0;
-            startRxMonitor();
-          } else if (rxRunning && !rxReconTimer) {
-            if (rxUsingWebCodecs) {
-              if (rxWcFrames === rxLastWcSeen) {
-                if (++rxStallTicks >= 3) { rxStallTicks = 0; startRxMonitor(); }
+            document.querySelectorAll('#tx-preset-bar .preset-chip').forEach(c => {
+              c.classList.toggle('active', Math.abs(parseFloat(c.dataset.freq) - fmNum) < 0.05);
+            });
+            $('lbl-tx-freq').textContent = `${fmNum.toFixed(3)} MHz`;
+            syncCalTargetFromFreq(fmNum);
+          }
+          // Cross-browser/app automatic camera handoff: release preview if another client claimed the camera
+          if (!IS_RX_POPOUT && t.cam_claim_id && t.cam_claim_id !== MY_CAM_ID && t.cam_claim_id !== lastSeenCamClaim) {
+            lastSeenCamClaim = t.cam_claim_id;
+            if (browserCamStream || state.mode === 'preview') {
+              camUserStopped = true;
+              stopBrowserPreview(0);
+              apiPost('/api/stop', { mute_sdr: false }).then(r => applyStatus(r, false)).catch(() => {});
+            }
+          }
+        }
+        if (sdr.rx) {
+          const r = sdr.rx;
+          syncRfPortSelect('f-rx-port', 'RX', !!r.rf_port_select, r.rf_port);
+          const rb = $('b-rx');
+          const fpgaPresent = !!(r.fpga && r.fpga.present);
+          const carrierOn = fpgaPresent ? !!(r.fpga.gi_locked && r.ts_locked) : !!(r.ts_locked || r.sync_lock || r.locked);
+          const mbps = (r.ts_mbps != null && isFinite(Number(r.ts_mbps))) ? `${Number(r.ts_mbps).toFixed(2)} Mbps` : '--';
+          rb.textContent = carrierOn ? `SDR RX: LOCK ${mbps}` : 'SDR RX: UNLOCKED';
+          rb.className = carrierOn ? 'badge ok' : 'badge';
+          const prb = $('popout-rx-badge');
+          if (prb) { prb.textContent = rb.textContent; prb.className = rb.className; }
+          $('st-rx').textContent = carrierOn ? 'LOCKED' : 'NO LOCK';
+          $('st-mer').textContent = carrierOn ? mbps : '0.00 Mbps';
+
+          const wasCarrierOn = rxLastCarrierOn;
+          rxLastCarrierOn = carrierOn;
+
+          // Only connect & monitor RX stream when RX actually has a lock; stop cleanly on unlock
+          const sdrIpNow = IS_RX_POPOUT ? ((state.cfg && state.cfg.sdr_ip) || '') : collectCfg().sdr_ip;
+          if (!rxUserStopped && sdrIpNow) {
+            const rxRunning = !!rxPlayer;
+            if (!carrierOn) {
+              rxStallTicks = 0;
+              if (rxRunning || rxReconTimer || rxWantPlay) {
+                stopRxMonitor(false, 'waiting');
               } else {
-                rxLastWcSeen = rxWcFrames;
-                rxStallTicks = 0;
+                setRxStandbyUi('waiting');
               }
-            } else {
+            } else if (!rxRunning && !rxReconTimer) {
+              rxStallTicks = 0;
+              startRxMonitor();
+            } else if (!wasCarrierOn && !rxReconTimer) {
+              rxStallTicks = 0;
+              startRxMonitor();
+            } else if (rxRunning && !rxReconTimer) {
               const v = $('rx-vid');
               const ct = v ? v.currentTime : 0;
-              if (Date.now() < rxFsGraceUntil) {
+              if (document.hidden || Date.now() < rxFsGraceUntil) {
                 rxLastVideoTime = ct;
                 rxStallTicks = 0;
               } else if (!v || v.readyState < 2 || Math.abs(ct - rxLastVideoTime) < 0.01) {
@@ -4421,42 +4270,58 @@ async function pollLoop() {
                 rxLastVideoTime = ct;
                 rxStallTicks = 0;
               }
+            } else {
+              rxStallTicks = 0;
             }
-          } else {
+          } else if (!sdrIpNow) {
             rxStallTicks = 0;
+            if (rxPlayer || rxReconTimer || rxWantPlay) {
+              stopRxMonitor(false, 'no-sdr');
+            } else {
+              setRxStandbyUi('no-sdr');
+            }
           }
-        } else if (!sdrIpNow) {
+        } else {
+          rxLastCarrierOn = false;
           rxStallTicks = 0;
-          if (rxPlayer || rxWs || rxReconTimer || rxWantPlay) {
-            stopRxMonitor(false, 'no-sdr');
-          } else {
-            setRxStandbyUi('no-sdr');
+          if (rxPlayer || rxReconTimer || rxWantPlay) {
+            stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
           }
         }
       } else {
+        const ipNow = IS_RX_POPOUT ? ((state.cfg && state.cfg.sdr_ip) || '') : collectCfg().sdr_ip;
+        if (!IS_RX_POPOUT) $('lbl-sdr-conn').textContent = ipNow ? 'Unreachable' : 'Enter SDR IP';
         rxLastCarrierOn = false;
         rxStallTicks = 0;
-        if (rxPlayer || rxWs || rxReconTimer || rxWantPlay) {
-          stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
+        if (rxPlayer || rxReconTimer || rxWantPlay) {
+          stopRxMonitor(false, rxUserStopped ? 'stopped' : (ipNow ? 'waiting' : 'no-sdr'));
+        } else if (!rxUserStopped) {
+          setRxStandbyUi(ipNow ? 'waiting' : 'no-sdr');
         }
       }
-    } else {
-      const ipNow = IS_RX_POPOUT ? ((state.cfg && state.cfg.sdr_ip) || '') : collectCfg().sdr_ip;
-      if (!IS_RX_POPOUT) $('lbl-sdr-conn').textContent = ipNow ? 'Unreachable' : 'Enter SDR IP';
-      rxLastCarrierOn = false;
-      rxStallTicks = 0;
-      if (rxPlayer || rxWs || rxReconTimer || rxWantPlay) {
-        stopRxMonitor(false, rxUserStopped ? 'stopped' : (ipNow ? 'waiting' : 'no-sdr'));
-      } else if (!rxUserStopped) {
-        setRxStandbyUi(ipNow ? 'waiting' : 'no-sdr');
-      }
-    }
-  } catch (e) {}
+    } catch (e) {}
+  } finally {
+    pollInFlight = false;
+  }
+}
+
+function scheduleNextPoll(ms) {
+  if (appExiting) return;
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(async () => {
+    await pollLoop();
+    scheduleNextPoll(ms);
+  }, ms);
 }
 
 (async () => {
-  const st = await (await fetch('/api/status')).json();
-  applyStatus(st, true);
+  try {
+    const r = await fetch('/api/status');
+    if (r.ok) {
+      const st = await r.json();
+      applyStatus(st, true);
+    }
+  } catch (e) {}
   if (IS_RX_POPOUT) {
     // Pop-out window: lightweight RX-only loop (zero local preview/DOM churn -> zero latency spikes)
     camUserStopped = true;
@@ -4464,28 +4329,28 @@ async function pollLoop() {
     stopPreviewLoop();
     rxUserStopped = false;
     rxLastCarrierOn = false;
-    setRxStandbyUi((st && st.cfg && st.cfg.sdr_ip) ? 'waiting' : 'no-sdr');
-    pollLoop();
-    setInterval(pollLoop, 2000);
+    setRxStandbyUi((state && state.cfg && state.cfg.sdr_ip) ? 'waiting' : 'no-sdr');
+    await pollLoop();
+    scheduleNextPoll(2000);
     return;
   }
-  pollLoop();
+  await pollLoop();
   syncTxPresets();
-  setInterval(pollLoop, 1200);
-  // Control-link deadman heartbeat every 3 s while streaming
-  setInterval(() => {
-    if (!state || state.mode !== 'streaming') return;
+  scheduleNextPoll(1200);
+  const hbTimer = setInterval(() => {
+    if (appExiting || !state || state.mode !== 'streaming') return;
     apiPost('/proxy/tx/heartbeat', {}).catch(() => {});
   }, 1500);
   // Auto-grab USB webcam preview once unlocked if another browser/app was holding it
   // (NEVER re-grab after the user explicitly clicked Release Cam or Stop!)
   let hideSleepTimer = null;
+  let focusGrabTimer = null;
   async function tryAutoGrabLocalCam() {
-    if (camUserStopped || camManualReleased || camAutoBusy || browserCamBusy || sourceSwitchBusy || document.hidden) return;
+    if (appExiting || camUserStopped || camManualReleased || camAutoBusy || browserCamBusy || sourceSwitchBusy || document.hidden) return;
     if (state.mode !== 'idle' || browserCamStream) return;
     const cfg = collectCfg();
     if (cfg.input_mode === 'slideshow') {
-      if (!cfg.slideshow_dir) return;
+      if (!cfg.slideshow_dir || !slideshowScanOk) return;
     } else if (cfg.input_mode === 'screen') {
       if (!screenStream) return;
     } else if (cfg.input_mode === 'testcard') {
@@ -4499,14 +4364,22 @@ async function pollLoop() {
     } catch (e) {}
     camAutoBusy = false;
   }
-  window.addEventListener('focus', () => {
+  const scheduleReturnGrab = () => {
     clearTimeout(hideSleepTimer);
-    if (!camManualReleased && state.mode === 'idle' && !browserCamStream) { camUserStopped = false; claimCamera(); setTimeout(tryAutoGrabLocalCam, 400); }
-  });
+    if (camManualReleased || state.mode !== 'idle' || browserCamStream) return;
+    const cfg = collectCfg();
+    if (cfg.input_mode === 'screen' && !screenStream) return;
+    if (cfg.input_mode === 'slideshow' && (!cfg.slideshow_dir || !slideshowScanOk)) return;
+    camUserStopped = false;
+    claimCamera();
+    clearTimeout(focusGrabTimer);
+    focusGrabTimer = setTimeout(tryAutoGrabLocalCam, 400);
+  };
+  window.addEventListener('focus', scheduleReturnGrab);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-      // If tab is backgrounded while only previewing (never while streaming!), release & sleep OBSBOT after 5 min
       clearTimeout(hideSleepTimer);
+      clearTimeout(focusGrabTimer);
       if ((browserCamStream || state.mode === 'preview') && !camManualReleased && !screenStream) {
         hideSleepTimer = setTimeout(async () => {
           if (document.hidden && (browserCamStream || state.mode === 'preview') && !screenStream) {
@@ -4517,27 +4390,45 @@ async function pollLoop() {
         }, 300000);
       }
     } else {
-      clearTimeout(hideSleepTimer);
-      if (!camManualReleased && state.mode === 'idle' && !browserCamStream) { camUserStopped = false; claimCamera(); setTimeout(tryAutoGrabLocalCam, 400); }
+      scheduleReturnGrab();
     }
   });
+  const autoGrabTimer = setInterval(tryAutoGrabLocalCam, 2500);
   // Flush pending config save + release preview camera on unload (never interrupts active TX)
   const releaseOnUnload = () => {
+    if (appExiting) return;
+    appExiting = true;
+    clearTimeout(pollTimer);
+    clearInterval(hbTimer);
+    clearInterval(autoGrabTimer);
     clearTimeout(hideSleepTimer);
+    clearTimeout(focusGrabTimer);
+    clearTimeout(liveRestartTimer);
     stopScreenShare(false);
     stopBrowserPreview(0);
-    if (cfgSaveTimer && navigator.sendBeacon) {
+    if (cfgSaveTimer) {
       clearTimeout(cfgSaveTimer);
       cfgSaveTimer = null;
-      navigator.sendBeacon('/api/config', new Blob([JSON.stringify(collectCfg())], { type: 'application/json' }));
+      try {
+        fetch('/api/config', {
+          method: 'POST', keepalive: true,
+          headers: { 'Content-Type': 'application/json', 'X-DVBT-App': '1' },
+          body: JSON.stringify(collectCfg()),
+        }).catch(() => {});
+      } catch (e) {}
     }
-    if (state.mode === 'preview' && navigator.sendBeacon) {
-      navigator.sendBeacon('/api/stop', new Blob(['{"mute_sdr":false,"sleep_cam":true}'], { type: 'application/json' }));
+    if (state.mode === 'preview') {
+      try {
+        fetch('/api/stop', {
+          method: 'POST', keepalive: true,
+          headers: { 'Content-Type': 'application/json', 'X-DVBT-App': '1' },
+          body: '{"mute_sdr":false,"sleep_cam":true}',
+        }).catch(() => {});
+      } catch (e) {}
     }
   };
   window.addEventListener('pagehide', releaseOnUnload);
   window.addEventListener('beforeunload', releaseOnUnload);
-  setInterval(tryAutoGrabLocalCam, 2500);
 })();
 </script>
 </body>

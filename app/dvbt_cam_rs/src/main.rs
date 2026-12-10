@@ -9,9 +9,8 @@ mod server;
 mod tiny_gunzip;
 
 use engine::{is_safe_host, load_saved_config, save_config, CamEngine};
-use server::{run_http_server, sdr_http_request, wake_http_server};
+use server::{run_http_server, sdr_http_request, skip_exit_mute, wake_http_server};
 use std::env;
-use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
@@ -35,32 +34,6 @@ extern "C" fn on_signal(_sig: i32) {
 #[link(name = "kernel32")]
 extern "system" {
     fn AttachConsole(dw_process_id: u32) -> i32;
-}
-
-#[allow(dead_code)]
-fn find_repo_subdir(sub: &str) -> String {
-    let mut bases: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = env::current_dir() {
-        bases.push(cwd);
-    }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(d1) = exe.parent() {
-            bases.push(d1.to_path_buf());
-            if let Some(d2) = d1.parent() {
-                bases.push(d2.to_path_buf());
-                if let Some(d3) = d2.parent() {
-                    bases.push(d3.to_path_buf());
-                }
-            }
-        }
-    }
-    for b in bases {
-        let cand = b.join(sub);
-        if cand.is_dir() {
-            return cand.to_string_lossy().to_string();
-        }
-    }
-    String::new()
 }
 
 fn main() -> ExitCode {
@@ -207,7 +180,7 @@ fn main() -> ExitCode {
 
     let mut ran_window = false;
     if !no_browser && !use_browser && !G_STOP.load(Ordering::Relaxed) {
-        ran_window = native_window::run_native_window(&url, "Tezuka · DVB-T Webcam (Rust)", 1440, 920, &G_STOP);
+        ran_window = native_window::run_native_window(&url, 1440, 920, &G_STOP);
     }
     if ran_window {
         G_STOP.store(true, Ordering::Relaxed);
@@ -243,7 +216,7 @@ fn main() -> ExitCode {
         )
     };
     engine.shutdown_bg();
-    if (was_streaming || arm_tx) && !sdr_ip.is_empty() && is_safe_host(&sdr_ip) {
+    if !skip_exit_mute() && (was_streaming || arm_tx) && !sdr_ip.is_empty() && is_safe_host(&sdr_ip) {
         sdr_http_request(&sdr_ip, 8089, "/api/tx/stop", "POST", "{}", 1500, &sdr_tok);
     }
     if ran_window {

@@ -9,7 +9,7 @@ HOST_CFLAGS  := -O3 -Wall -Wextra -Werror
 HOST_CXXFLAG := -O3 -march=native -Wall -Wextra -Werror
 ARM_CFLAGS   := -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -static -Wall -Wextra -Werror
 
-.PHONY: all build host arm verify verify-qam verify-rx-fec start stop deploy vivado-pkg clean help
+.PHONY: all build host arm verify verify-qam verify-rx-fec deploy vivado-pkg clean help
 
 all: build
 
@@ -21,8 +21,6 @@ help:
 	@echo "  make verify                    Run syntax checks + end-to-end 3x duplex TX->RX FEC 2/3 loopback test"
 	@echo "  make verify-qam                Run Verilator FPGA v5 TX simulation (QPSK, 16-QAM, 64-QAM + TPS BCH)"
 	@echo "  make verify-rx-fec             Run Verilator Phase 2 FPGA RX HW FEC verification (RS 0..9 + R1/2 + R2/3 + AXI)"
-	@echo "  make start [SDR_IP=...]        Start RX bridge (:8088) and TX control panel (:8089)"
-	@echo "  make stop                      Stop local RX bridge and TX control panel"
 	@echo "  make deploy [SDR_IP=...]       Deploy & persist ARM daemon, Web UI, and boot autostart to LibreSDR"
 	@echo "  make vivado-pkg                Rebuild vivado/libresdr_dvbt_vivado_pkg.tar.gz handoff archive"
 	@echo "  make clean                     Remove compiled binaries (keeps source and captures)"
@@ -62,7 +60,7 @@ sw/dvbt_ssdpd_arm: sw/dvbt_ssdpd.c
 
 verify: host
 	@echo "=== 1. Checking Python syntax ==="
-	python3 -m py_compile sw/dvbt_tx.py sw/dvbt_tx_web.py sim/analyze_dvbt_tps.py
+	python3 -m py_compile sw/dvbt_tx.py sim/analyze_dvbt_tps.py
 	@echo "=== 2. Running 3x Full-Duplex TX -> 3x RX FIR Decimator -> FEC 2/3 Loopback ==="
 	@rm -f "$(TMPDIR)/dvbt_make_verify.cs16"
 	HOME="$(TMPDIR)" python3 sw/dvbt_tx.py --clock-mode duplex6m --source motion --duration 1.5 --dry-run "$(TMPDIR)/dvbt_make_verify.cs16" 2>/dev/null
@@ -105,14 +103,6 @@ verify-rx-fec: host
 		$(CURDIR)/sim/tb_dvbt_rx_axi.cpp -o Vdvbt_rx_axi
 	"$(TMPDIR)/obj_rx_axi/Vdvbt_rx_axi" captures/repeater_6m_qpsk.cs16
 	@rm -rf "$(TMPDIR)/obj_rs204" "$(TMPDIR)/obj_rx_fec" "$(TMPDIR)/obj_rx_axi" "$(TMPDIR)/hw_r12.ts" "$(TMPDIR)/hw_r12_auto.ts"
-
-start: host
-	./sw/start_all.sh "$(SDR_IP)"
-
-stop:
-	pkill -f "dvbt_tx_web.py" 2>/dev/null || true
-	pkill -f "pl_demod_live" 2>/dev/null || true
-	@echo "Stopped local DVB-T RX bridge and TX web server."
 
 deploy: arm
 	./sw/deploy_to_libresdr.sh "$(SDR_IP)"

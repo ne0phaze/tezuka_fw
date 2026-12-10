@@ -26,7 +26,7 @@ const DOCS = {
               ['Camera & Audio', 'Select a camera and microphone, then choose resolution, frame rate, and channel bitrate. Settings are saved in your browser.'],
               ['Transmit & Monitor', 'Start streaming to key the transmitter automatically when armed, and watch the live repeater return video alongside your preview.'],
               ['Pop Out Window', 'Open the webcam page in its own window if you prefer a separate layout.'],
-              ['Browser Encoding Notes', 'Windows and macOS browsers use GPU H.264 + AAC encoding. On Linux PCs with NVIDIA GPUs, use the local Python companion (sw/dvbt_cam.py) for hardware NVENC single-slice encoding.'],
+              ['Browser Encoding Notes', 'Uses single-slice H.264 (WASM SIMD128 or GPU WebCodecs) with selectable AAC or WASM MPEG-2 (MP2) audio. For full desktop hardware NVENC, Slideshow, Screen Share PiP, and Auto-Calibrate, use the native dvbt-cam app (Linux / Windows).'],
             ],
           },
           {
@@ -45,7 +45,7 @@ const DOCS = {
               ['Auto-Key & Manual Key', 'Auto-Key stays muted in standby until a stream arrives, then unkeys shortly after the stream ends.'],
               ['Live Attenuation', 'Adjust TX attenuation (-89 to 0 dB) while on air.'],
               ['Callsign ID', 'Transmitted SDT callsign (PID 0x0011) is set to your verified account callsign.'],
-              ['OBS Settings (2 MHz)', '1920×1080 at 29.97 fps CFR, x264 CBR 1350 Kbps, 1 s keyframe, baseline profile, 192 Kbps 48 kHz AAC, x264 options: nal-hrd=cbr pic-struct=1 aud=1 slices=1 sliced-threads=0.'],
+              ['OBS Settings (2 MHz)', '1920×1080 at 29.97 fps CFR, x264 CBR 1250 Kbps (keep Video + Audio ≤ 1.50 Mbps total), 1 s keyframe, baseline profile, 192 Kbps 48 kHz AAC or MP2, x264 options: nal-hrd=cbr pic-struct=1 aud=1 slices=1 sliced-threads=0.'],
             ],
           },
           {
@@ -813,7 +813,7 @@ const DOCS = {
               ['Camera & Audio', 'Select a camera and microphone, then choose resolution, frame rate, and channel bitrate. Settings are saved in your browser.'],
               ['Transmit & Monitor', 'Start streaming to key the transmitter automatically when armed, and watch the live repeater return video alongside your preview.'],
               ['Pop Out Window', 'Open the webcam page in its own window if you prefer a separate layout.'],
-              ['Browser Encoding Notes', 'Windows and macOS browsers use GPU H.264 + AAC encoding. On Linux PCs with NVIDIA GPUs, use the local Python companion (sw/dvbt_cam.py) for hardware NVENC single-slice encoding.'],
+              ['Browser Encoding Notes', 'Uses single-slice H.264 (WASM SIMD128 or GPU WebCodecs) with selectable AAC or WASM MPEG-2 (MP2) audio. For full desktop hardware NVENC, Slideshow, Screen Share PiP, and Auto-Calibrate, use the native dvbt-cam app (Linux / Windows).'],
             ],
           },
           {
@@ -832,7 +832,7 @@ const DOCS = {
               ['Auto-Key & Manual Key', 'Auto-Key stays muted in standby until a stream arrives, then unkeys shortly after the stream ends.'],
               ['Live Attenuation', 'Adjust TX attenuation (-89 to 0 dB) while on air.'],
               ['Callsign ID', 'Transmitted SDT callsign (PID 0x0011) is set to your verified account callsign.'],
-              ['OBS Settings (2 MHz)', '1920×1080 at 29.97 fps CFR, x264 CBR 1350 Kbps, 1 s keyframe, baseline profile, 192 Kbps 48 kHz AAC, x264 options: nal-hrd=cbr pic-struct=1 aud=1 slices=1 sliced-threads=0.'],
+              ['OBS Settings (2 MHz)', '1920×1080 at 29.97 fps CFR, x264 CBR 1250 Kbps (keep Video + Audio ≤ 1.50 Mbps total), 1 s keyframe, baseline profile, 192 Kbps 48 kHz AAC or MP2, x264 options: nal-hrd=cbr pic-struct=1 aud=1 slices=1 sliced-threads=0.'],
             ],
           },
           {

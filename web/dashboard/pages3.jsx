@@ -241,7 +241,7 @@ function MaiaSdr() {
 function DvbtRxPage() {
   return (
     <div className="page">
-      <iframe src="/DVB-T/index.html?embed=1&v=6" title="DVB-T Receiver" className="dvbt-frame" />
+      <iframe src="/DVB-T/index.html?embed=1&v=9" title="DVB-T Receiver" className="dvbt-frame" />
     </div>
   );
 }
@@ -249,7 +249,7 @@ function DvbtRxPage() {
 function DvbtTxPage() {
   return (
     <div className="page">
-      <iframe src="/DVB-T/tx.html?embed=1&v=5" title="DVB-T Transmitter" className="dvbt-frame" />
+      <iframe src="/DVB-T/tx.html?embed=1&v=6" title="DVB-T Transmitter" className="dvbt-frame" />
     </div>
   );
 }
@@ -257,7 +257,7 @@ function DvbtTxPage() {
 function DvbtWebcamPage() {
   return (
     <div className="page">
-      <iframe src="/DVB-T/webcam.html?embed=1&v=4" title="DVB-T Webcam" className="dvbt-frame" allow="camera; microphone; autoplay" />
+      <iframe src="/DVB-T/webcam.html?embed=1&v=7" title="DVB-T Webcam" className="dvbt-frame" allow="camera; microphone; autoplay" />
     </div>
   );
 }

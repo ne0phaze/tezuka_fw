@@ -407,7 +407,6 @@ static void perf_scan_procs(PerfProcAgg* agg, double dt, long hz, long page_kb) 
 }
 
 // ---- the 1 Hz thread ----------------------------------------------------------------------------
-static size_t perf_append(char* out, size_t pos, size_t sz, const char* fmt, ...) __attribute__((format(printf, 4, 5)));
 static size_t perf_append(char* out, size_t pos, size_t sz, const char* fmt, ...) {
     if (pos >= sz) return pos;
     va_list ap;
@@ -748,11 +747,12 @@ static void perf_handle_get(int fd, const char* raw_path) {
     char hdr[384];
     int hl = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\n"
-                      "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
+                      "X-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\n"
+                      "Referrer-Policy: no-referrer\r\nCache-Control: no-store\r\n"
                       "Content-Length: %zu\r\nConnection: close\r\n\r\n", pos);
     struct timeval stv = {2, 0};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
-    if (perf_send_all(fd, hdr, (size_t)hl) == 0) (void)perf_send_all(fd, body, pos);
+    if (hl > 0 && (size_t)hl < sizeof(hdr) && perf_send_all(fd, hdr, (size_t)hl) == 0) (void)perf_send_all(fd, body, pos);
     free(body);
 }
 

@@ -38,7 +38,7 @@ cp -f "${RX_BIN}" "${STAGE}/dvbt_rx_daemon"
 cp -f "${TX_BIN}" "${STAGE}/dvbt_tx_daemon"
 if [ -n "${FF_BIN}" ]; then cp -f "${FF_BIN}" "${STAGE}/ffmpeg_remux"; fi
 
-for f in index.html tx_standalone.html webcam_browser.html mpegts.js h264_1slice_worker.js h264_1slice.js h264_1slice.wasm; do
+for f in index.html tx_standalone.html webcam_browser.html mpegts.js h264_1slice_worker.js h264_1slice.js h264_1slice.wasm mp2_enc.wasm; do
     if [ -f "${ROOT_DIR}/web/${f}" ]; then cp -f "${ROOT_DIR}/web/${f}" "${STAGE}/web/${f}"; fi
 done
 if [ -f "${ROOT_DIR}/web/tezuka_index.html" ]; then cp -f "${ROOT_DIR}/web/tezuka_index.html" "${STAGE}/tezuka_index.html"; fi

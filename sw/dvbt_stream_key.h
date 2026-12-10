@@ -740,14 +740,8 @@ DVBT_AUTH_FN int dvbt_stream_key_generate(char* out, size_t out_sz) {
         close(fd);
     }
     if (pos < want) {
-        struct timespec ts = {0, 0};
-        clock_gettime(CLOCK_REALTIME, &ts);
-        uint64_t seed = ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^ ((uint64_t)getpid() << 16);
-        while (pos < want) {
-            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
-            uint8_t b = (uint8_t)(seed >> 56);
-            if (b < limit) out[pos++] = ALPH[b % N];
-        }
+        out[0] = '\0';
+        return -1;
     }
     out[pos] = '\0';
     return 0;

@@ -167,6 +167,7 @@ static inline void mux_init(Mux* m) {
         MuxSource* s = &m->src[i];
         pthread_mutex_init(&s->lock, NULL);
         s->q = (MuxQPkt*)calloc(MUX_Q_PKTS, sizeof(MuxQPkt));
+        if (!s->q) { fprintf(stderr, "[mux] OOM allocating source %d queue\n", i); }
         s->in_pmt_ver = -1;
         s->sid = (uint16_t)(435 + i);
         s->lcn = (uint16_t)(1 + i);
@@ -935,7 +936,7 @@ static inline const char* mux_json_esc(const char* in, char* out, size_t n) {
 static inline int mux_status_json(Mux* m, char* out, size_t sz) {
     int64_t now = mux_now_ns();
     size_t pos = 0;
-#define MUXJ(...) do { int _n = snprintf(out + pos, pos < sz ? sz - pos : 0, __VA_ARGS__); if (_n > 0) pos += (size_t)_n; } while (0)
+#define MUXJ(...) do { if (pos + 1 < sz) { int _n = snprintf(out + pos, sz - pos, __VA_ARGS__); if (_n > 0) pos = (pos + (size_t)_n < sz) ? pos + (size_t)_n : sz - 1; } } while (0)
     pthread_mutex_lock(&m->lock);
     MUXJ("{\"enabled\":%s,\"tsid\":%u,\"muxrate_bps\":%d,\"default_service\":%u,\"out_pkts\":%llu,"
          "\"null_pkts\":%llu,\"si_pkts\":%llu,\"directory_pkts\":%llu,\"sources\":[",

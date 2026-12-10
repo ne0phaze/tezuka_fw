@@ -2237,14 +2237,14 @@ static int presets_parse_array(const char* body, const char* key, DvbtPreset* ds
         obuf[olen] = '\0';
 
         double fm = 0.0;
-        if (json_get_double(obuf, "freq_mhz", &fm) != 0 || fm < 70.0 || fm > 6000.0) continue;
+        if (json_get_double(obuf, "freq_mhz", &fm) != 0 || !isfinite(fm) || fm < 70.0 || fm > 6000.0) continue;
 
         DvbtPreset pr;
         memset(&pr, 0, sizeof(pr));
         pr.freq_mhz = fm;
 
         double bw = 2.0;
-        if (json_get_double(obuf, "bw_mhz", &bw) == 0 && bw >= 1.0 && bw <= 8.0) pr.bw_mhz = normalize_bw_mhz(bw);
+        if (json_get_double(obuf, "bw_mhz", &bw) == 0 && isfinite(bw) && bw >= 1.0 && bw <= 8.0) pr.bw_mhz = normalize_bw_mhz(bw);
         else pr.bw_mhz = (strcmp(key, "rx") == 0) ? 6.0 : 2.0;
 
         char fec_raw[16] = "";
@@ -2256,7 +2256,7 @@ static int presets_parse_array(const char* body, const char* key, DvbtPreset* ds
         }
 
         double gi_d = 0.0;
-        if (json_get_double(obuf, "gi_sel", &gi_d) == 0) pr.gi_sel = ((int)gi_d) & 3;
+        if (json_get_double(obuf, "gi_sel", &gi_d) == 0 && isfinite(gi_d)) pr.gi_sel = ((int)gi_d) & 3;
         else pr.gi_sel = 0;
 
         char mod_raw[16] = "";
@@ -2746,9 +2746,9 @@ static void* rtmp_remux_thread(void* arg) {
             int dn = open("/dev/null", O_RDONLY);
             if (dn >= 0) { dup2(dn, STDIN_FILENO); close(dn); }
             int dnw = open("/dev/null", O_WRONLY);
-            if (dnw >= 0) { dup2(dnw, STDOUT_FILENO); close(dnw); }
+            if (dnw >= 0) { dup2(dnw, STDOUT_FILENO); dup2(dnw, STDERR_FILENO); close(dnw); }
             execl(bin, "ffmpeg_remux",
-                  "-hide_banner", "-nostats", "-loglevel", "info",
+                  "-hide_banner", "-nostats", "-loglevel", "error",
                   "-listen", "1", "-fflags", "+nobuffer+genpts+discardcorrupt", "-flags", "low_delay",
                   "-probesize", "131072", "-analyzeduration", "200000",
                   "-i", rtmp_url,
@@ -2940,7 +2940,7 @@ static void mux_config_apply(Mux* m, const char* b) {
 
 static int mux_config_json(Mux* m, char* out, size_t sz) {
     size_t pos = 0;
-#define MJ(...) do { int _n = snprintf(out + pos, pos < sz ? sz - pos : 0, __VA_ARGS__); if (_n > 0) pos += (size_t)_n; } while (0)
+#define MJ(...) do { if (pos + 1 < sz) { int _n = snprintf(out + pos, sz - pos, __VA_ARGS__); if (_n > 0) pos = (pos + (size_t)_n < sz) ? pos + (size_t)_n : sz - 1; } } while (0)
     pthread_mutex_lock(&m->lock);
     char e0[200], e1[200], e2[200], e3[32], e4[64], e5[200], e6[400], e7[32];
     MJ("{\"enabled\":%s,\"default_service\":%d,\"default_audio\":%d,\"network_name\":\"%s\"",
@@ -2972,14 +2972,8 @@ static const char* mux_cfg_path(void) {
 static void mux_config_save(Mux* m) {
     char j[4096];
     int n = mux_config_json(m, j, sizeof(j));
-    const char* path = mux_cfg_path();
-    char tmp[96];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE* f = fopen(tmp, "w");
-    if (!f) return;
-    size_t w = fwrite(j, 1, (size_t)n, f);
-    fclose(f);
-    if (w == (size_t)n) (void)rename(tmp, path);
+    if (n <= 0 || (size_t)n >= sizeof(j)) return;
+    (void)dvbt_atomic_write_file(mux_cfg_path(), 0644, j, (size_t)n);
 }
 
 static void mux_config_load(Mux* m) {
@@ -3424,10 +3418,12 @@ static void serve_static_file(int fd, const char* path, const char* ctype, int i
                               DVBT_SEC_HDRS
                               "Content-Length: %zu\r\nCache-Control: no-store, no-cache, must-revalidate, private\r\nConnection: close\r\n\r\n",
                               ctype, nr + tag_len);
-            send_all(fd, hdr, (size_t)hl);
-            if (split > 0) send_all(fd, data, split);
-            send_all(fd, tag, tag_len);
-            if (nr > split) send_all(fd, data + split, nr - split);
+            if (hl > 0 && (size_t)hl < sizeof(hdr)) {
+                send_all(fd, hdr, (size_t)hl);
+                if (split > 0) send_all(fd, data, split);
+                send_all(fd, tag, tag_len);
+                if (nr > split) send_all(fd, data + split, nr - split);
+            }
             free(data);
             return;
         }
@@ -3440,6 +3436,7 @@ static void serve_static_file(int fd, const char* path, const char* ctype, int i
                       DVBT_SEC_HDRS
                       "Content-Length: %ld\r\nCache-Control: %s\r\nConnection: close\r\n\r\n",
                       ctype, sz, cc);
+    if (hl <= 0 || (size_t)hl >= sizeof(hdr)) { fclose(f); return; }
     send_all(fd, hdr, (size_t)hl);
     uint8_t buf[32768];
     size_t n;
@@ -3520,8 +3517,10 @@ static void serve_login_page(int fd, int allow_register) {
                       DVBT_SEC_HDRS
                       "Content-Length: %d\r\nCache-Control: no-store, no-cache, must-revalidate, private\r\n"
                       "Connection: close\r\n\r\n", n);
-    send_all(fd, hdr, (size_t)hl);
-    send_all(fd, html, (size_t)n);
+    if (hl > 0 && (size_t)hl < sizeof(hdr)) {
+        send_all(fd, hdr, (size_t)hl);
+        send_all(fd, html, (size_t)n);
+    }
 }
 
 static void serve_remote_locked_page(int fd) {
@@ -3560,8 +3559,10 @@ static void serve_remote_locked_page(int fd) {
                       DVBT_SEC_HDRS
                       "Content-Length: %zu\r\nCache-Control: no-store, no-cache, must-revalidate, private\r\n"
                       "Connection: close\r\n\r\n", sizeof(html) - 1);
-    send_all(fd, hdr, (size_t)hl);
-    send_all(fd, html, sizeof(html) - 1);
+    if (hl > 0 && (size_t)hl < sizeof(hdr)) {
+        send_all(fd, hdr, (size_t)hl);
+        send_all(fd, html, sizeof(html) - 1);
+    }
 }
 
 static const char* first_existing(const char* a, const char* b, const char* c) {
@@ -3665,19 +3666,13 @@ static void* rx_proxy_thread(void* arg) {
     setsockopt(ufd, SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof(sockbuf));
 
     uint8_t buf[32768];
-    int idle_ticks = 0;
     while (!g_stop) {
         struct pollfd pfds[2] = {
             {.fd = ufd, .events = POLLIN},
             {.fd = cfd, .events = POLLIN}
         };
         int pr = poll(pfds, 2, 1000);
-        if (pr == 0) {
-            // Reap idle Keep-Alive control proxy connections after 15 s (long-lived streams stay alive)
-            if (bidi == 2 && ++idle_ticks >= 15) break;
-            continue;
-        }
-        idle_ticks = 0;
+        if (pr == 0) continue;
         if (pr < 0) break;
         if (pfds[1].revents & (POLLHUP | POLLERR)) break;
         if (pfds[1].revents & POLLIN) {
@@ -3735,6 +3730,7 @@ static void copy_hdr_line(const char* req, const char* hdr_end, const char* name
 static int launch_rx_proxy(int cfd, TxDaemon* d, const char* method, const char* raw_path,
                            const char* req, const char* hdr_end, const char* body, size_t body_len,
                            const char* client_ip, int is_cf) {
+    if (!dvbt_path_is_safe(raw_path)) return 0;
     pthread_mutex_lock(&d->lock);
     if (d->rx_proxy_active >= 64) {
         pthread_mutex_unlock(&d->lock);
@@ -3744,8 +3740,15 @@ static int launch_rx_proxy(int cfd, TxDaemon* d, const char* method, const char*
     int rx_port = d->rx_port;
     pthread_mutex_unlock(&d->lock);
 
-    const char* sub_path = raw_path + 3; // strip "/rx"
-    if (!sub_path[0]) sub_path = "/";
+    const char* raw_sub = raw_path + 3; // strip "/rx"
+    char sub_buf[264];
+    const char* sub_path = "/";
+    if (raw_sub[0] == '/') {
+        sub_path = raw_sub;
+    } else if (raw_sub[0] == '?') {
+        snprintf(sub_buf, sizeof(sub_buf), "/%s", raw_sub);
+        sub_path = sub_buf;
+    }
     char auth_hdr[160] = "", ck_hdr[512] = "", ct_hdr[128] = "", ip_hdr[160] = "";
 
     char tok_fwd[65];
@@ -3811,8 +3814,9 @@ static int launch_rx_proxy(int cfd, TxDaemon* d, const char* method, const char*
     return 1;
 }
 
-static int launch_maia_proxy(int cfd, TxDaemon* d, const char* method, const char* raw_path,
-                             const char* req, const char* hdr_end, const char* body, size_t body_len) {
+static int launch_maia_proxy(int cfd, TxDaemon* d, const char* method, const char* path, const char* raw_path,
+                             const char* req, const char* hdr_end, const char* body, size_t body_len, int is_admin) {
+    if (!dvbt_path_is_safe(raw_path)) return 0;
     pthread_mutex_lock(&d->lock);
     if (d->rx_proxy_active >= 64) {
         pthread_mutex_unlock(&d->lock);
@@ -3831,7 +3835,7 @@ static int launch_maia_proxy(int cfd, TxDaemon* d, const char* method, const cha
     copy_hdr_line(req, hdr_end, "\r\nSec-WebSocket-Key:", wsk_hdr, sizeof(wsk_hdr));
     copy_hdr_line(req, hdr_end, "\r\nSec-WebSocket-Version:", wsv_hdr, sizeof(wsv_hdr));
     copy_hdr_line(req, hdr_end, "\r\nSec-WebSocket-Protocol:", wsp_hdr, sizeof(wsp_hdr));
-    int is_ws = (upg_hdr[0] && wsk_hdr[0]);
+    int is_ws = (upg_hdr[0] && wsk_hdr[0] && (is_admin || strcmp(path, "/waterfall") == 0));
     if (is_ws) snprintf(conn_hdr, sizeof(conn_hdr), "Connection: Upgrade\r\n");
     else snprintf(conn_hdr, sizeof(conn_hdr), "Connection: close\r\n");
 
@@ -3892,8 +3896,10 @@ static void send_json_ex(int fd, int code, const char* status, const char* extra
                       "%s"
                       "Content-Length: %zu\r\nCache-Control: no-store, no-cache, must-revalidate, private\r\nConnection: close\r\n\r\n",
                       code, status, extra_hdr ? extra_hdr : "", strlen(j));
-    send_all(fd, hdr, (size_t)hl);
-    send_all(fd, j, strlen(j));
+    if (hl > 0 && (size_t)hl < sizeof(hdr)) {
+        send_all(fd, hdr, (size_t)hl);
+        send_all(fd, j, strlen(j));
+    }
 }
 
 static void send_json(int fd, const char* j) {
@@ -3907,7 +3913,7 @@ static inline uint32_t sha1_rol(uint32_t v, int bits) { return (v << bits) | (v 
 
 static void sha1_digest(const uint8_t* msg, size_t len, uint8_t out[20]) {
     uint32_t h0 = 0x67452301U, h1 = 0xEFCDAB89U, h2 = 0x98BADCFEU, h3 = 0x10325476U, h4 = 0xC3D2E1F0U;
-    size_t bit_len = len * 8;
+    uint64_t bit_len = (uint64_t)len * 8ULL;
     size_t padded = ((len + 9 + 63) / 64) * 64;
     uint8_t* buf = (uint8_t*)calloc(padded, 1);
     if (!buf) return;
@@ -4076,7 +4082,6 @@ static void* ws_tx_ingest_thread(void* arg) {
 
     pthread_mutex_lock(&d->lock);
     d->ws_sessions++;
-    d->ws_active++;
     d->ws_remux_active = (remux_wfd >= 0) ? 1 : 0;
     d->ws_last_muxrate = cur_mux;
     pthread_mutex_unlock(&d->lock);
@@ -4245,6 +4250,7 @@ static int try_handle_ws_upgrade(int cfd, const char* req, TxDaemon* d) {
                         "Connection: Upgrade\r\n"
                         "Sec-WebSocket-Accept: %s\r\n\r\n",
                         accept_b64);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(resp)) return 0;
     send_all(cfd, resp, (size_t)rlen);
 
     // Clear short HTTP receive timeout for long-lived WebSocket stream
@@ -4409,6 +4415,7 @@ int main(int argc, char** argv) {
         size_t tot = 0;
         const char* hdr_end = NULL;
         size_t content_len = 0;
+        int bad_req = 0;
         while (tot < req_cap - 1) {
             ssize_t n = recv(cfd, req + tot, req_cap - 1 - tot, 0);
             if (n <= 0) break;
@@ -4417,8 +4424,19 @@ int main(int argc, char** argv) {
             if (!hdr_end) {
                 hdr_end = strstr(req, "\r\n\r\n");
                 if (hdr_end) {
-                    const char* cl = strcasestr(req, "Content-Length:");
-                    if (cl && cl < hdr_end) content_len = (size_t)strtoul(cl + 15, NULL, 10);
+                    size_t hdr_len = (size_t)((hdr_end + 4) - req);
+                    const char* cl = strcasestr(req, "\r\nContent-Length:");
+                    if (cl && cl < hdr_end) {
+                        const char* p = cl + 17;
+                        while (*p == ' ' || *p == '\t') p++;
+                        char* ep = NULL;
+                        unsigned long v = strtoul(p, &ep, 10);
+                        if (ep == p || v > (unsigned long)(req_cap - 1 - hdr_len)) {
+                            bad_req = 1;
+                            break;
+                        }
+                        content_len = (size_t)v;
+                    }
                 }
             }
             if (hdr_end) {
@@ -4426,7 +4444,11 @@ int main(int argc, char** argv) {
                 if (body_have >= content_len) break;
             }
         }
-        if (tot == 0) { close(cfd); continue; }
+        if (tot == 0 || bad_req) {
+            if (bad_req) send_json_ex(cfd, 413, "Payload Too Large", NULL, "{\"ok\":false,\"error\":\"Request body too large\"}");
+            close(cfd);
+            continue;
+        }
         req[tot] = '\0';
 
         char method[16] = {0}, raw_path[256] = {0}, path[256] = {0};
@@ -4457,6 +4479,16 @@ int main(int argc, char** argv) {
                 "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
             send_all(cfd, r204, strlen(r204));
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/favicon.ico") == 0) {
+            const char* r204 =
+                "HTTP/1.1 204 No Content\r\n"
+                "Cache-Control: public, max-age=86400\r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            send_all(cfd, r204, strlen(r204));
+        } else if ((strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0 || strcmp(method, "DELETE") == 0 || strcmp(method, "PATCH") == 0) &&
+                   !dvbt_origin_allowed(req)) {
+            dvbt_access_log(client_ip, "", "none", "CSRF_BLOCKED", path);
+            send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Cross-origin request rejected\"}");
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
             if (remote_locked) {
                 dvbt_access_log(client_ip, "", "none", "REMOTE_LOCKED", "Blocked remote access to / (password not configured)");
@@ -4495,7 +4527,7 @@ int main(int argc, char** argv) {
                 const char* rf = first_existing("/root/DVB-T/index.html", "/root/dvbt-web/index.html", "/boot/dvbt/web/index.html");
                 serve_static_file(cfd, rf, "text/html; charset=utf-8", inj_flags);
             }
-        } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/webcam.html") == 0 || strcmp(path, "/DVB-T/webcam_browser.html") == 0 || strcmp(path, "/webcam.html") == 0)) {
+        } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/webcam.html") == 0 || strcmp(path, "/DVB-T/webcam_browser.html") == 0 || strcmp(path, "/webcam.html") == 0 || strcmp(path, "/webcam_browser.html") == 0)) {
             int p_role = DVBT_ROLE_NONE;
             char p_user[32] = {0};
             if (remote_locked) {
@@ -4522,6 +4554,9 @@ int main(int argc, char** argv) {
             serve_static_file(cfd, jf, "application/javascript", 0);
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/h264_1slice.wasm") == 0 || strcmp(path, "/h264_1slice.wasm") == 0)) {
             const char* wm = first_existing("/root/DVB-T/h264_1slice.wasm", "/root/dvbt-web/h264_1slice.wasm", "/boot/dvbt/web/h264_1slice.wasm");
+            serve_static_file(cfd, wm, "application/wasm", 0);
+        } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/mp2_enc.wasm") == 0 || strcmp(path, "/mp2_enc.wasm") == 0)) {
+            const char* wm = first_existing("/root/DVB-T/mp2_enc.wasm", "/root/dvbt-web/mp2_enc.wasm", "/boot/dvbt/web/mp2_enc.wasm");
             serve_static_file(cfd, wm, "application/wasm", 0);
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/ca.crt") == 0) {
             serve_static_file(cfd, "/mnt/jffs2/maia-sdr-ca.crt", "application/x-x509-ca-cert", 0);
@@ -4689,7 +4724,9 @@ int main(int argc, char** argv) {
                     snprintf(nu.note, sizeof(nu.note), "%s", note_clean);
                     snprintf(nu.role, sizeof(nu.role), "viewer");
                     snprintf(nu.status, sizeof(nu.status), "pending");
-                    dvbt_rand_hex(16, nu.salt);
+                    if (dvbt_rand_hex(16, nu.salt) != 0) {
+                        send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"Entropy source unavailable\"}");
+                    } else {
                     dvbt_auth_hash_pw(nu.salt, pw_in, nu.hash);
                     nu.created = (long long)time(NULL);
                     users[ucnt++] = nu;
@@ -4706,6 +4743,7 @@ int main(int argc, char** argv) {
                                 nu.username, nu.callsign, client_ip);
                         send_json_ex(cfd, 201, "Created", NULL,
                                      "{\"ok\":true,\"status\":\"pending\",\"message\":\"Access request submitted — awaiting admin approval.\"}");
+                    }
                     }
                 }
             }
@@ -4732,6 +4770,9 @@ int main(int argc, char** argv) {
                 send_json_ex(cfd, 401, "Unauthorized", NULL, "{\"ok\":false,\"auth_required\":true,\"error\":\"Authentication required\"}");
             } else if (cur_en && cur_role < DVBT_ROLE_ADMIN) {
                 send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
+            } else if (cur_en && ac_cur.username[0] && strcasecmp(cur_user, ac_cur.username) != 0) {
+                dvbt_access_log(client_ip, cur_user, "admin", "FORBIDDEN", "Secondary admin blocked from modifying primary auth config");
+                send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Only the primary administrator can change authentication configuration\"}");
             } else {
                 int want_en = 1;
                 char u_in[64] = "", pw_in[136] = "", cur_pw[136] = "";
@@ -4766,6 +4807,7 @@ int main(int argc, char** argv) {
                     ac_cur.enabled = 0;
                     dvbt_auth_save(&ac_cur);
                     dvbt_auth_sessions_clear();
+                    dvbt_access_log(client_ip, cur_user, "admin", "AUTH_DISABLED", "Switched to open LAN mode (remote access remains locked)");
                     char ck[160];
                     snprintf(ck, sizeof(ck), "Set-Cookie: dvbt_auth=; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=0\r\n", sec_ck);
                     send_json_ex(cfd, 200, "OK", ck,
@@ -4777,11 +4819,16 @@ int main(int argc, char** argv) {
                     snprintf(j, sizeof(j), "{\"ok\":false,\"error\":\"%s\"}", pw_err);
                     send_json_ex(cfd, 400, "Bad Request", NULL, j);
                 } else {
+                    int tidx = (cur_idx >= 0) ? cur_idx : dvbt_users_find(users, ucnt, clean_u);
+                    int dup_idx = dvbt_users_find(users, ucnt, clean_u);
                     char salt[40], hash[65];
-                    dvbt_rand_hex(16, salt);
+                    if (dup_idx >= 0 && dup_idx != tidx) {
+                        send_json_ex(cfd, 409, "Conflict", NULL, "{\"ok\":false,\"error\":\"That username is already in use by another account\"}");
+                    } else if (dvbt_rand_hex(16, salt) != 0) {
+                        send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"Entropy source unavailable\"}");
+                    } else {
                     dvbt_auth_hash_pw(salt, pw_in, hash);
 
-                    int tidx = (cur_idx >= 0) ? cur_idx : dvbt_users_find(users, ucnt, clean_u);
                     if (tidx < 0 && ucnt < DVBT_AUTH_MAX_USERS) {
                         tidx = ucnt++;
                         memset(&users[tidx], 0, sizeof(users[tidx]));
@@ -4806,15 +4853,20 @@ int main(int argc, char** argv) {
                         dvbt_auth_sessions_clear();
                         char tok[65];
                         long ttl = 7L * 86400L;
-                        dvbt_auth_session_create(clean_u, "admin", ttl, tok);
-                        char ck[240], j[320];
-                        snprintf(ck, sizeof(ck),
-                                 "Set-Cookie: dvbt_auth=%s; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=%ld\r\n",
-                                 tok, sec_ck, ttl);
-                        snprintf(j, sizeof(j),
-                                 "{\"ok\":true,\"enabled\":true,\"authenticated\":true,\"token\":\"%s\",\"username\":\"%s\",\"role\":\"admin\"}",
-                                 tok, clean_u);
-                        send_json_ex(cfd, 200, "OK", ck, j);
+                        if (dvbt_auth_session_create(clean_u, "admin", ttl, tok) != 0) {
+                            send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"Failed to create session\"}");
+                        } else {
+                            dvbt_access_log(client_ip, clean_u, "admin", "AUTH_CONFIG", "Updated primary admin credentials");
+                            char ck[240], j[320];
+                            snprintf(ck, sizeof(ck),
+                                     "Set-Cookie: dvbt_auth=%s; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=%ld\r\n",
+                                     tok, sec_ck, ttl);
+                            snprintf(j, sizeof(j),
+                                     "{\"ok\":true,\"enabled\":true,\"authenticated\":true,\"token\":\"%s\",\"username\":\"%s\",\"role\":\"admin\"}",
+                                     tok, clean_u);
+                            send_json_ex(cfd, 200, "OK", ck, j);
+                        }
+                    }
                     }
                 }
             }
@@ -4967,9 +5019,9 @@ int main(int argc, char** argv) {
                             send_json(cfd, "{\"ok\":true,\"deleted\":true}");
                         }
                     } else if (strcmp(action, "disable") == 0) {
-                        if (is_last_admin || is_primary_admin || is_self) {
+                        if (is_admin_acct || is_last_admin || is_primary_admin || is_self) {
                             send_json_ex(cfd, 403, "Forbidden", NULL,
-                                         "{\"ok\":false,\"error\":\"Primary or current admin account cannot be disabled.\"}");
+                                         "{\"ok\":false,\"error\":\"Admin or current account cannot be disabled.\"}");
                         } else {
                             snprintf(users[idx].status, sizeof(users[idx].status), "disabled");
                             dvbt_users_save(users, ucnt);
@@ -5237,7 +5289,7 @@ int main(int argc, char** argv) {
                     char dt[96]; snprintf(dt, sizeof(dt), "Blocked read-only Maia write %s %s", method, path);
                     dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "MAIA_BLOCKED", dt);
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Maia SDR access is read-only for your role\"}");
-                } else if (launch_maia_proxy(cfd, &g_tx, method, raw_path, req, hdr_end, body, body_len)) {
+                } else if (launch_maia_proxy(cfd, &g_tx, method, path, raw_path, req, hdr_end, body, body_len, dvbt_role_is_admin(req_role))) {
                     continue; // cfd now owned by proxy thread
                 } else {
                     send_json_ex(cfd, 502, "Bad Gateway", NULL, "{\"ok\":false,\"error\":\"Maia SDR proxy busy or offline\"}");
@@ -5248,7 +5300,10 @@ int main(int argc, char** argv) {
                 }
                 send_json_ex(cfd, 502, "Bad Gateway", NULL, "{\"ok\":false,\"error\":\"RX proxy busy or offline\"}");
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/ws/tx") == 0) {
-                if (req_role < DVBT_ROLE_OPERATOR) {
+                if (!dvbt_origin_allowed(req)) {
+                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "CSWSH_BLOCKED", "Cross-origin /ws/tx upgrade rejected");
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Cross-origin WebSocket rejected\"}");
+                } else if (req_role < DVBT_ROLE_OPERATOR) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required to transmit\"}");
                 } else {
                     char verified_cs[24] = "";
@@ -5262,6 +5317,7 @@ int main(int argc, char** argv) {
                     int ws_disarmed = g_tx.sdr_disarmed;
                     int ws_busy = (g_tx.ws_active >= 2);
                     if (!ws_disarmed && !cs_missing && !ws_busy) {
+                        g_tx.ws_active++;
                         if (verified_cs[0]) snprintf(g_tx.active_tx_callsign, sizeof(g_tx.active_tx_callsign), "%.31s", verified_cs);
                         g_tx.last_ctrl_hb_ts = now_sec();
                         g_tx.ctrl_hb_required = 1;
@@ -5279,6 +5335,9 @@ int main(int argc, char** argv) {
                         dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "WS_TX_OPEN", "Browser webcam stream started");
                         continue; // cfd now owned by ws_tx_ingest_thread
                     } else {
+                        pthread_mutex_lock(&g_tx.lock);
+                        if (g_tx.ws_active > 0) g_tx.ws_active--;
+                        pthread_mutex_unlock(&g_tx.lock);
                         const char* r400 = "HTTP/1.1 400 Bad Request\r\n" DVBT_SEC_HDRS "Content-Length: 11\r\nConnection: close\r\n\r\nBad Upgrade";
                         send_all(cfd, r400, strlen(r400));
                     }
@@ -5466,7 +5525,12 @@ int main(int argc, char** argv) {
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/mux/status") == 0) {
                 static char mj[16384];
                 int n = snprintf(mj, sizeof(mj), "{\"ok\":true,\"mux\":");
-                n += mux_status_json(&g_mux, mj + n, sizeof(mj) - (size_t)n - 2);
+                if (n < 0 || (size_t)n >= sizeof(mj) - 2) n = 0;
+                int mn = mux_status_json(&g_mux, mj + n, sizeof(mj) - (size_t)n - 2);
+                if (mn > 0) {
+                    size_t tot_n = (size_t)n + (size_t)mn;
+                    n = (tot_n < sizeof(mj) - 2) ? (int)tot_n : (int)(sizeof(mj) - 2);
+                }
                 snprintf(mj + n, sizeof(mj) - (size_t)n, "}");
                 send_json(cfd, mj);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/mux/config") == 0) {
@@ -5477,20 +5541,34 @@ int main(int argc, char** argv) {
                 if (!dvbt_role_is_admin(req_role)) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
                 } else {
+                    pthread_mutex_lock(&g_mux.lock);
                     int was = g_mux.enabled;
+                    pthread_mutex_unlock(&g_mux.lock);
                     mux_config_apply(&g_mux, body);
                     mux_config_save(&g_mux);
+                    pthread_mutex_lock(&g_mux.lock);
+                    int now_en = g_mux.enabled;
+                    pthread_mutex_unlock(&g_mux.lock);
                     pthread_mutex_lock(&g_tx.lock);
-                    if (g_tx.on_air && was != g_mux.enabled) g_tx.restart_req = 1;   // re-key in the new mode
+                    if (g_tx.on_air && was != now_en) g_tx.restart_req = 1;   // re-key in the new mode
                     pthread_mutex_unlock(&g_tx.lock);
+                    dvbt_access_log(client_ip, req_user, "admin", "MUX_CONFIG", now_en ? "MPTS mux enabled/updated" : "MPTS mux disabled/updated");
                     char mj[4096];
                     mux_config_json(&g_mux, mj, sizeof(mj));
                     send_json(cfd, mj);
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/perf") == 0) {
-                perf_handle_get(cfd, raw_path);
+                if (!dvbt_role_is_admin(req_role)) {
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
+                } else {
+                    perf_handle_get(cfd, raw_path);
+                }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/perf/stream") == 0) {
-                if (perf_handle_stream(cfd, raw_path)) continue;  // cfd now owned by the perf stream thread
+                if (!dvbt_role_is_admin(req_role)) {
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
+                } else if (perf_handle_stream(cfd, raw_path)) {
+                    continue;  // cfd now owned by the perf stream thread
+                }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/status") == 0) {
                 char j[4096];
                 pthread_mutex_lock(&g_tx.lock);
@@ -5499,6 +5577,9 @@ int main(int argc, char** argv) {
                 build_tx_status_json_ex(&g_tx, j, sizeof(j), can_gain);
                 send_json(cfd, j);
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/cam/claim") == 0) {
+                if (!dvbt_role_can_tx(req_role)) {
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required\"}");
+                } else {
                 char cid[48] = "";
                 if (json_get_str(body, "id", cid, sizeof(cid)) == 0 && cid[0]) {
                     char clean[48] = "";
@@ -5522,6 +5603,7 @@ int main(int argc, char** argv) {
                 snprintf(j, sizeof(j), "{\"ok\":true,\"cam_claim_id\":\"%s\"}", g_tx.cam_claim_id);
                 pthread_mutex_unlock(&g_tx.lock);
                 send_json(cfd, j);
+                }
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tx/start") == 0) {
                 pthread_mutex_lock(&g_tx.lock);
                 int tx_disarmed = g_tx.sdr_disarmed;
@@ -5590,6 +5672,11 @@ int main(int argc, char** argv) {
                                     tx_rf_prefs_save(&g_tx);
                                 }
                             }
+                            if (!isfinite(f) || f < 70.0 || f > 6000.0) f = g_tx.freq_mhz;
+                            if (!isfinite(bw) || bw < 1.0 || bw > 8.0) bw = g_tx.bw_mhz;
+                            if (!isfinite(att)) att = g_tx.atten_db;
+                            if (!isfinite(iqg)) iqg = g_tx.iq_gain_db;
+                            if (!isfinite(gi_d)) gi_d = (double)g_tx.gi_sel;
                             if (att > 0.0) att = -att;
                             if (att < -89.0) att = -89.0;
                             if (iqg < -12.0) iqg = -12.0;
@@ -5679,18 +5766,18 @@ int main(int argc, char** argv) {
                         } else {
                             snprintf(g_tx.status_msg, sizeof(g_tx.status_msg), "TX INHIBITED — click Clear INHIBIT first");
                         }
+                        char tx_dt[128];
+                        snprintf(tx_dt, sizeof(tx_dt), "TX start %.3f MHz %.2g MHz %s %s GI %s TX%d call=%s",
+                                 g_tx.freq_mhz, g_tx.bw_mhz, mod_code_to_str(g_tx.mod_code),
+                                 fec_code_to_str(g_tx.fec_code), gi_sel_to_str(g_tx.gi_sel),
+                                 tx_rf_port_active(g_tx.fpga),
+                                 g_tx.active_tx_callsign[0] ? g_tx.active_tx_callsign : g_tx.callsign);
                         pthread_mutex_unlock(&g_tx.lock);
                         if (bad_freq) {
                             send_json_ex(cfd, 400, "Bad Request", NULL,
                                          "{\"ok\":false,\"error\":\"Enter a valid TX frequency (70–6000 MHz) first.\"}");
                         } else {
-                            char dt[128];
-                            snprintf(dt, sizeof(dt), "TX start %.3f MHz %.2g MHz %s %s GI %s TX%d call=%s",
-                                     g_tx.freq_mhz, g_tx.bw_mhz, mod_code_to_str(g_tx.mod_code),
-                                     fec_code_to_str(g_tx.fec_code), gi_sel_to_str(g_tx.gi_sel),
-                                     tx_rf_port_active(g_tx.fpga),
-                                     g_tx.active_tx_callsign[0] ? g_tx.active_tx_callsign : g_tx.callsign);
-                            dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "TX_START", dt);
+                            dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "TX_START", tx_dt);
                             char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                         }
                         }
@@ -5737,8 +5824,8 @@ int main(int argc, char** argv) {
                     dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Blocked remote /api/tx/iq_gain");
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Permission denied\"}");
                 } else {
-                    double iqg = g_tx.iq_gain_db;
-                    if (json_get_double(body, "iq_gain_db", &iqg) == 0) {
+                    double iqg = 0.0;
+                    if (json_get_double(body, "iq_gain_db", &iqg) == 0 && isfinite(iqg)) {
                         if (iqg < -12.0) iqg = -12.0;
                         if (iqg > 20.0)  iqg = 20.0;
                         uint16_t q12 = iq_gain_db_to_q12(iqg);
@@ -5761,8 +5848,8 @@ int main(int argc, char** argv) {
                     dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Blocked remote /api/tx/atten");
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Permission denied\"}");
                 } else {
-                    double att = g_tx.atten_db;
-                    if (json_get_double(body, "atten_db", &att) == 0) {
+                    double att = 0.0;
+                    if (json_get_double(body, "atten_db", &att) == 0 && isfinite(att)) {
                         if (att > 0.0) att = -att;
                         if (att < -89.0) att = -89.0;
                         pthread_mutex_lock(&g_tx.lock);

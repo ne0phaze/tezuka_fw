@@ -54,7 +54,7 @@
 #define DEV_TYPE  "urn:schemas-tezuka-dvbt:device:DvbtTransceiver:1"
 #define SVC_RX    "urn:schemas-tezuka-dvbt:service:DvbtRx:1"
 #define SVC_TX    "urn:schemas-tezuka-dvbt:service:DvbtTx:1"
-#define DVBT_SW_VERSION "1.4"
+#define DVBT_SW_VERSION "1.11.1"
 #define MAX_IF 16
 
 static volatile sig_atomic_t g_stop = 0;
@@ -328,7 +328,8 @@ static void send_notify(int sock, const Iface* f, const char* nt, int alive) {
     dst.sin_family = AF_INET;
     dst.sin_port = htons(SSDP_PORT);
     inet_pton(AF_INET, SSDP_ADDR, &dst.sin_addr);
-    (void)sendto(sock, msg, (size_t)n, 0, (struct sockaddr*)&dst, sizeof(dst));
+    if (n > 0 && (size_t)n < sizeof(msg))
+        (void)sendto(sock, msg, (size_t)n, 0, (struct sockaddr*)&dst, sizeof(dst));
 }
 
 static void notify_all(int sock, int alive) {
@@ -352,7 +353,8 @@ static void send_response(int sock, const struct sockaddr_in* to, const Iface* f
                      "X-DVBT-DEVICE-JSON: http://%s:%d/device.json\r\n\r\n",
                      O.max_age, date, inet_ntoa(f->addr), O.http_port, g_server, st, usn, g_bootid,
                      inet_ntoa(f->addr), O.http_port);
-    (void)sendto(sock, msg, (size_t)n, 0, (const struct sockaddr*)to, sizeof(*to));
+    if (n > 0 && (size_t)n < sizeof(msg))
+        (void)sendto(sock, msg, (size_t)n, 0, (const struct sockaddr*)to, sizeof(*to));
 }
 
 static int header_value(const char* msg, const char* name, char* out, size_t sz) {
@@ -380,7 +382,11 @@ static int urn_match(const char* req, const char* ours) {
     const char* rc = strrchr(req, ':');
     const char* oc = strrchr(ours, ':');
     if (!rc || !oc || (rc - req) != (oc - ours) || strncmp(req, ours, (size_t)(rc - req)) != 0) return 0;
-    return atoi(rc + 1) >= 1 && atoi(rc + 1) <= atoi(oc + 1);
+    char* ep = NULL;
+    long rv = strtol(rc + 1, &ep, 10);
+    if (!ep || ep == rc + 1 || *ep != '\0') return 0;
+    long ov = strtol(oc + 1, NULL, 10);
+    return rv >= 1 && rv <= ov;
 }
 
 static void handle_msearch(int sock, const char* msg, const struct sockaddr_in* from, struct in_addr local) {
@@ -412,10 +418,16 @@ static void handle_msearch(int sock, const char* msg, const struct sockaddr_in* 
     if (strcmp(st, "ssdp:all") == 0) {
         const char* all[] = {"upnp:rootdevice", uu, DEV_TYPE, SVC_RX, SVC_TX};
         for (size_t k = 0; k < sizeof(all) / sizeof(all[0]); ++k) send_response(sock, from, f, all[k]);
-    } else if (strcmp(st, "upnp:rootdevice") == 0 || strcasecmp(st, uu) == 0) {
-        send_response(sock, from, f, st);
-    } else if (urn_match(st, DEV_TYPE) || urn_match(st, SVC_RX) || urn_match(st, SVC_TX)) {
-        send_response(sock, from, f, st);
+    } else if (strcmp(st, "upnp:rootdevice") == 0) {
+        send_response(sock, from, f, "upnp:rootdevice");
+    } else if (strcasecmp(st, uu) == 0) {
+        send_response(sock, from, f, uu);
+    } else if (urn_match(st, DEV_TYPE)) {
+        send_response(sock, from, f, DEV_TYPE);
+    } else if (urn_match(st, SVC_RX)) {
+        send_response(sock, from, f, SVC_RX);
+    } else if (urn_match(st, SVC_TX)) {
+        send_response(sock, from, f, SVC_TX);
     }
 }
 
@@ -428,8 +440,10 @@ static void send_http(int fd, int code, const char* ctype, const char* body) {
                      "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
                      "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
                      code, code == 200 ? "OK" : "Not Found", ctype, strlen(body));
-    (void)send(fd, hdr, (size_t)n, MSG_NOSIGNAL);
-    (void)send(fd, body, strlen(body), MSG_NOSIGNAL);
+    if (n > 0 && (size_t)n < sizeof(hdr)) {
+        (void)send(fd, hdr, (size_t)n, MSG_NOSIGNAL);
+        (void)send(fd, body, strlen(body), MSG_NOSIGNAL);
+    }
 }
 
 static void build_description(char* out, size_t sz, const char* ip) {
@@ -522,6 +536,8 @@ static void handle_http(int cfd) {
     req[tot] = '\0';
     char method[8] = "", path[128] = "";
     if (sscanf(req, "%7s %127s", method, path) != 2) return;
+    char* qm = strchr(path, '?');
+    if (qm) *qm = '\0';
     struct sockaddr_in me;
     socklen_t ml = sizeof(me);
     getsockname(cfd, (struct sockaddr*)&me, &ml);

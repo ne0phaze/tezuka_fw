@@ -164,7 +164,7 @@ fn ensure_camera_permission_pref(profile_dir: &Path, url: &str) {
 /// Launch a frameless GPU-accelerated Chromium/Chrome/Brave/Edge `--app=` desktop window.
 /// Uses an isolated cache profile so closing the window exits the child process cleanly
 /// and triggers full hardware teardown (stop ffmpeg, mute SDR TX, stow OBSBOT).
-pub fn run_native_window(url: &str, _title: &str, width: i32, height: i32, stop_flag: &AtomicBool) -> bool {
+pub fn run_native_window(url: &str, width: i32, height: i32, stop_flag: &AtomicBool) -> bool {
     #[cfg(unix)]
     {
         let has_disp = env::var("DISPLAY").map(|s| !s.is_empty()).unwrap_or(false)

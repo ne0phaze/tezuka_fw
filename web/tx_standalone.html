@@ -301,7 +301,8 @@ if (IS_EMBED) {
 }
 const h = window.location.hostname;
 const IS_HTTPS = window.location.protocol === 'https:';
-const SINGLE_PORT = !!window.__DVBT_SINGLE_PORT__ || window.location.port === '8089' || window.location.port === '8489';
+const IS_PRIVATE_HOST = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/i.test(h);
+const SINGLE_PORT = !!window.__DVBT_SINGLE_PORT__ || window.location.port === '8089' || window.location.port === '8489' || !IS_PRIVATE_HOST;
 const TX_BASE = SINGLE_PORT
   ? ''
   : `${IS_HTTPS ? 'https' : 'http'}://${h}:${IS_HTTPS ? 8489 : 8089}`;
@@ -334,9 +335,12 @@ function setAuthToken(tok, maxAgeSec = 604800) {
     if (tok) localStorage.setItem('dvbt_auth_token', tok);
     else localStorage.removeItem('dvbt_auth_token');
   } catch (e) {}
-  document.cookie = tok
-    ? `dvbt_auth=${tok}; Path=/; SameSite=Lax; Max-Age=${maxAgeSec}`
-    : 'dvbt_auth=; Path=/; SameSite=Lax; Max-Age=0';
+  if (!SINGLE_PORT) {
+    const sec = IS_HTTPS ? '; Secure' : '';
+    document.cookie = tok
+      ? `dvbt_auth=${tok}; Path=/; SameSite=Lax${sec}; Max-Age=${maxAgeSec}`
+      : `dvbt_auth=; Path=/; SameSite=Lax${sec}; Max-Age=0`;
+  }
 }
 function authHeaders(extra = {}) {
   const t = getAuthToken();
@@ -421,8 +425,6 @@ function updateMuxLabel() {
   const gi = parseInt(document.getElementById('f-gi').value, 10) || 0;
   const mux = calcDvbtMuxBps(bw, fec, gi, mod);
   document.getElementById('lbl-mux-info').textContent = `${(mux / 1e6).toFixed(3)} Mbps`;
-  const clkEl = document.getElementById('lbl-clk-mode');
-  if (clkEl) clkEl.textContent = '';
   const hint = document.getElementById('lbl-mod-hint');
   if (hint) {
     const recKbps = Math.max(250, Math.floor(((mux / 1000) * 0.78 - 192) / 50) * 50);
@@ -473,11 +475,28 @@ if (savedTxPrefs) {
 updateMuxLabel();
 
 let callLocked = false;
+let txAuthChecked = false;
+let txUserIsAdmin = false;
+let bannerHoldUntil = 0;
+let pageUnloading = false;
+let pollFailStreak = 0;
+const pageAbort = new AbortController();
+
+function flashTxError(msg) {
+  const banner = document.getElementById('status-banner');
+  if (!banner) return;
+  bannerHoldUntil = Date.now() + 4500;
+  banner.className = 'banner armed';
+  banner.textContent = msg;
+}
+
 async function loadAuthRole() {
   try {
-    const r = await fetch(TX_BASE + '/api/auth/status', { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
+    const r = await fetch(TX_BASE + '/api/auth/status', { cache: 'no-store', credentials: 'same-origin', headers: authHeaders(), signal: pageAbort.signal });
     if (!r.ok) return;
     const a = await r.json();
+    txAuthChecked = true;
+    txUserIsAdmin = !!(a && a.ok && (!a.enabled || (a.authenticated && a.role === 'admin')));
     if (a && a.ok && a.enabled && a.authenticated && a.role !== 'admin') {
       callLocked = true;
       if (a.callsign) { callEl.value = a.callsign; callSynced = true; }
@@ -487,6 +506,7 @@ async function loadAuthRole() {
       const lbl = document.getElementById('lbl-call-mode');
       if (lbl) lbl.textContent = 'Locked to Verified Account Callsign';
     }
+    if (txUserIsAdmin && !safetyLoaded) loadSafetyAdmin();
   } catch (e) {}
 }
 loadAuthRole();
@@ -495,15 +515,19 @@ document.getElementById('btn-call').addEventListener('click', async () => {
   if (callLocked) return;
   const callVal = callEl.value.trim();
   if (!callVal) return;
-  const r = await fetch(TX_BASE + '/api/tx/callsign', {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ callsign: callVal })
-  });
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    document.getElementById('status-banner').textContent = j.error || ('Callsign update rejected (HTTP ' + r.status + ')');
+  try {
+    const r = await fetch(TX_BASE + '/api/tx/callsign', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ callsign: callVal })
+    });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      flashTxError(j.error || ('Callsign update rejected (HTTP ' + r.status + ')'));
+    }
+  } catch (e) {
+    if (!pageUnloading) flashTxError('Callsign update failed: ' + e.message);
   }
   poll();
 });
@@ -664,12 +688,14 @@ attEl.addEventListener('input', () => {
   saveTxPrefs();
   if (attTimer) clearTimeout(attTimer);
   attTimer = setTimeout(async () => {
-    await fetch(TX_BASE + '/api/tx/atten', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ atten_db: parseFloat(attEl.value) })
-    });
+    try {
+      await fetch(TX_BASE + '/api/tx/atten', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ atten_db: parseFloat(attEl.value) })
+      });
+    } catch (e) {}
   }, 120);
 });
 
@@ -680,96 +706,118 @@ iqgEl.addEventListener('input', () => {
   saveTxPrefs();
   if (iqgTimer) clearTimeout(iqgTimer);
   iqgTimer = setTimeout(async () => {
-    await fetch(TX_BASE + '/api/tx/iq_gain', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ iq_gain_db: v })
-    });
+    try {
+      await fetch(TX_BASE + '/api/tx/iq_gain', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ iq_gain_db: v })
+      });
+    } catch (e) {}
   }, 120);
 });
 
 startBtn.addEventListener('click', async () => {
   const freqVal = parseFloat(document.getElementById('f-freq').value);
   if (!isFinite(freqVal) || freqVal < 70 || freqVal > 6000) {
-    document.getElementById('status-banner').textContent = 'Enter a valid TX frequency (70–6000 MHz) first.';
+    flashTxError('Enter a valid TX frequency (70–6000 MHz) first.');
     return;
   }
   saveTxPrefs();
   const isNet = !srcEl.value.startsWith('file');
-  const r = await fetch(TX_BASE + '/api/tx/start', {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      freq_mhz: freqVal,
-      bw_mhz: parseFloat(document.getElementById('f-bw').value),
-      fec_rate: document.getElementById('f-fec').value,
-      gi_sel: parseInt(document.getElementById('f-gi').value, 10) || 0,
-      modulation: document.getElementById('f-mod').value || 'QPSK',
-      rf_port: parseInt(document.getElementById('f-tx-port')?.value, 10) || 1,
-      atten_db: parseFloat(attEl.value),
-      iq_gain_db: parseFloat(iqgEl.value),
-      callsign: callLocked ? '' : callEl.value.trim(),
-      source: srcEl.value,
-      auto_key: isNet && autoKeyEl.checked
-    })
-  });
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    document.getElementById('status-banner').textContent = j.error || ('TX start rejected (HTTP ' + r.status + ')');
+  try {
+    const r = await fetch(TX_BASE + '/api/tx/start', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        freq_mhz: freqVal,
+        bw_mhz: parseFloat(document.getElementById('f-bw').value),
+        fec_rate: document.getElementById('f-fec').value,
+        gi_sel: parseInt(document.getElementById('f-gi').value, 10) || 0,
+        modulation: document.getElementById('f-mod').value || 'QPSK',
+        rf_port: parseInt(document.getElementById('f-tx-port')?.value, 10) || 1,
+        atten_db: parseFloat(attEl.value),
+        iq_gain_db: parseFloat(iqgEl.value),
+        callsign: callLocked ? '' : callEl.value.trim(),
+        source: srcEl.value,
+        auto_key: isNet && autoKeyEl.checked
+      })
+    });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      flashTxError(j.error || ('TX start rejected (HTTP ' + r.status + ')'));
+      return;
+    }
+    bannerHoldUntil = 0;
+    fetch(TX_BASE + '/api/tx/heartbeat', {
+      method: 'POST', credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: '{}'
+    }).catch(() => {});
+  } catch (e) {
+    if (!pageUnloading) flashTxError('TX start failed: ' + e.message);
     return;
   }
-  fetch(TX_BASE + '/api/tx/heartbeat', {
-    method: 'POST', credentials: 'same-origin',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: '{}'
-  }).catch(() => {});
   poll();
 });
 
 document.getElementById('btn-stop').addEventListener('click', async () => {
-  await fetch(TX_BASE + '/api/tx/stop', { method: 'POST', credentials: 'same-origin', headers: authHeaders({ 'Content-Type': 'application/json' }), body: '{}' });
+  bannerHoldUntil = 0;
+  try {
+    await fetch(TX_BASE + '/api/tx/stop', { method: 'POST', credentials: 'same-origin', headers: authHeaders({ 'Content-Type': 'application/json' }), body: '{}' });
+  } catch (e) {}
   poll();
 });
 
 document.getElementById('btn-inh').addEventListener('click', async () => {
-  const r = await fetch(TX_BASE + '/api/tx/inhibit', {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ inhibit: !inhibitNow })
-  });
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    document.getElementById('status-banner').textContent = j.error || ('INHIBIT action rejected (HTTP ' + r.status + ')');
+  try {
+    const r = await fetch(TX_BASE + '/api/tx/inhibit', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ inhibit: !inhibitNow })
+    });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      flashTxError(j.error || ('INHIBIT action rejected (HTTP ' + r.status + ')'));
+      return;
+    }
+    bannerHoldUntil = 0;
+  } catch (e) {
+    if (!pageUnloading) flashTxError('INHIBIT action failed: ' + e.message);
     return;
   }
   poll();
 });
 
 async function poll() {
+  if (pageUnloading) return;
   try {
-    const r = await fetch(TX_BASE + '/api/tx/status', { headers: authHeaders() });
+    const r = await fetch(TX_BASE + '/api/tx/status', { credentials: 'same-origin', headers: authHeaders(), signal: pageAbort.signal });
+    if (pageUnloading) return;
     if (r.status === 401) { showAuthGate(true); return; }
+    if (!r.ok) return;
     showAuthGate(false);
+    pollFailStreak = 0;
     const s = await r.json();
     inhibitNow = !!s.inhibit;
     const bState = document.getElementById('b-state');
     const banner = document.getElementById('status-banner');
-    banner.textContent = s.summary || 'Ready';
+    const holdErr = Date.now() < bannerHoldUntil;
+    if (!holdErr) banner.textContent = s.summary || 'Ready';
     if (s.inhibit) {
       bState.textContent = 'INHIBITED'; bState.className = 'badge warn';
-      banner.className = 'banner armed';
+      if (!holdErr) banner.className = 'banner armed';
     } else if (s.on_air) {
       bState.textContent = 'ON AIR'; bState.className = 'badge err';
-      banner.className = 'banner live';
+      if (!holdErr) banner.className = 'banner live';
     } else if (s.armed) {
       bState.textContent = 'STANDBY (ARMED)'; bState.className = 'badge warn';
-      banner.className = 'banner armed';
+      if (!holdErr) banner.className = 'banner armed';
     } else {
       bState.textContent = 'IDLE (MUTED)'; bState.className = 'badge ok';
-      banner.className = 'banner';
+      if (!holdErr) banner.className = 'banner';
     }
     const bInh = document.getElementById('b-inh');
     bInh.textContent = s.inhibit ? 'INHIBIT: LOCKED' : 'INHIBIT: OFF';
@@ -852,7 +900,7 @@ async function poll() {
         : `${dmStr} · ${totStr}`;
       sfEl.style.color = (sf.tripped || (s.on_air && sf.tot_rem_s >= 0 && sf.tot_rem_s <= 15)) ? 'var(--red)' : '';
     }
-    if (!safetyLoaded && s.can_adjust_gain !== false) loadSafetyAdmin();
+    if (!safetyLoaded && txAuthChecked && txUserIsAdmin) loadSafetyAdmin();
     const ss = s.session || {};
     const ssEl = document.getElementById('s-session');
     if (!ss.valid) { ssEl.textContent = 'none yet'; ssEl.style.color = ''; }
@@ -869,10 +917,27 @@ async function poll() {
     document.getElementById('s-in').textContent = Number(s.in_pkts || 0).toLocaleString();
     document.getElementById('s-null').textContent = Number(s.null_pkts || 0).toLocaleString();
   } catch (e) {
-    if (IS_HTTPS) {
+    if (pageUnloading || (e && e.name === 'AbortError')) return;
+    if (IS_HTTPS && !SINGLE_PORT && ++pollFailStreak >= 2) {
       const banner = document.getElementById('status-banner');
-      banner.className = 'banner armed';
-      banner.innerHTML = `HTTPS API blocked by self-signed cert — <a href="${TX_BASE}/api/tx/status" target="_blank" style="color:var(--accent);">click here to accept cert on :8489</a> (or install <a href="/ca.crt" style="color:var(--accent);">/ca.crt</a>), then reload.`;
+      if (banner) {
+        banner.className = 'banner armed';
+        banner.textContent = 'HTTPS API blocked by self-signed cert — ';
+        const a1 = document.createElement('a');
+        a1.href = TX_BASE + '/api/tx/status';
+        a1.target = '_blank';
+        a1.rel = 'noopener noreferrer';
+        a1.style.color = 'var(--accent)';
+        a1.textContent = 'click here to accept cert on :8489';
+        banner.appendChild(a1);
+        banner.appendChild(document.createTextNode(' (or install '));
+        const a2 = document.createElement('a');
+        a2.href = '/ca.crt';
+        a2.style.color = 'var(--accent)';
+        a2.textContent = '/ca.crt';
+        banner.appendChild(a2);
+        banner.appendChild(document.createTextNode('), then reload.'));
+      }
     }
   }
 }
@@ -986,7 +1051,13 @@ function applyRtmpKeyInfo(j) {
     const wrap = document.getElementById('wk-newkey-wrap');
     const wkGen = document.getElementById('btn-wk-gen');
     if (title) { title.textContent = 'Weak Streaming Key Detected'; title.style.color = 'var(--red)'; }
-    if (desc) desc.innerHTML = 'Your configured OBS / RTMP stream key (<code>' + currentRtmpKey.replace(/[<>&]/g, '') + '</code>) is vulnerable to brute-force attacks:';
+    if (desc) {
+      desc.textContent = 'Your configured OBS / RTMP stream key (';
+      const code = document.createElement('code');
+      code.textContent = currentRtmpKey;
+      desc.appendChild(code);
+      desc.appendChild(document.createTextNode(') is vulnerable to brute-force attacks:'));
+    }
     if (reason) { reason.textContent = j.rtmp_key_reason || 'Matched common weak streaming key.'; reason.style.display = ''; }
     if (wrap) wrap.style.display = 'none';
     if (wkGen) wkGen.style.display = '';
@@ -1048,17 +1119,29 @@ document.getElementById('btn-wk-dismiss')?.addEventListener('click', () => {
 });
 
 // Control-link deadman heartbeat every 1.5 s while TX is active/armed
-setInterval(() => {
-  if (!txRunningNow) return;
+const hbTimer = setInterval(() => {
+  if (pageUnloading || !txRunningNow) return;
   fetch(TX_BASE + '/api/tx/heartbeat', {
     method: 'POST', credentials: 'same-origin',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: '{}'
+    body: '{}',
+    signal: pageAbort.signal
   }).catch(() => {});
 }, 1500);
 
 poll();
-setInterval(poll, 600);
+const pollTimer = setInterval(poll, 600);
+const cleanupTxPage = () => {
+  if (pageUnloading) return;
+  pageUnloading = true;
+  clearInterval(hbTimer);
+  clearInterval(pollTimer);
+  clearTimeout(attTimer);
+  clearTimeout(iqgTimer);
+  try { pageAbort.abort(); } catch (e) {}
+};
+window.addEventListener('pagehide', cleanupTxPage);
+window.addEventListener('beforeunload', cleanupTxPage);
 </script>
 </body>
 </html>
