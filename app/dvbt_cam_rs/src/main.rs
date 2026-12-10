@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod barcode_font;
 mod cam_ctrl;
 mod engine;
 mod json;

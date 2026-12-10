@@ -117,6 +117,8 @@ pub fn sdr_http_request(
     if !token.is_empty() {
         req.push_str("Authorization: Bearer ");
         req.push_str(token);
+        req.push_str("\r\nCookie: dvbt_auth=");
+        req.push_str(token);
         req.push_str("\r\n");
     }
     if !json_body.is_empty() {
@@ -328,7 +330,7 @@ fn proxy_rx_stream(client: &mut TcpStream, sdr_ip: &str, sdr_tok: &str, stop_fla
     let _ = client.set_nodelay(true);
     let mut req = format!("GET /stream.ts HTTP/1.1\r\nHost: {}:8088\r\nConnection: close\r\n", sdr_ip);
     if !sdr_tok.is_empty() {
-        req.push_str(&format!("Authorization: Bearer {}\r\n", sdr_tok));
+        req.push_str(&format!("Authorization: Bearer {}\r\nCookie: dvbt_auth={}\r\n", sdr_tok, sdr_tok));
     }
     req.push_str("\r\n");
     if up.write_all(req.as_bytes()).is_err() { return; }
@@ -550,23 +552,64 @@ fn handle_parsed_request(
                 return;
             }
             "/proxy/sdr/status" => {
-                let (ip, tok, user) = {
+                let (ip, mut tok, user, pass, failed_key) = {
                     let s = engine.state.lock().unwrap();
-                    (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone(), s.cfg.sdr_user.clone())
+                    (
+                        s.cfg.sdr_ip.clone(),
+                        s.cfg.sdr_token.clone(),
+                        s.cfg.sdr_user.clone(),
+                        s.cfg.sdr_pass.clone(),
+                        s.auto_login_failed_key.clone(),
+                    )
                 };
                 let mut out = Json::object();
                 out.set("ok", false);
                 out.set("auth_required", false);
-                out.set("auth_user", user);
+                out.set("auth_user", user.as_str());
                 out.set("rx", Json::Null);
                 out.set("tx", Json::Null);
                 if !ip.is_empty() && is_safe_host(&ip) {
-                    let rt = sdr_http_request(&ip, 8089, "/api/tx/status", "GET", "", 1500, &tok);
+                    let mut rt = sdr_http_request(&ip, 8089, "/api/tx/status", "GET", "", 1500, &tok);
+                    let mut rr = sdr_http_request(&ip, 8088, "/api/status", "GET", "", 1500, &tok);
+                    // If the SDR rebooted (wiping ramfs /tmp/dvbt_sessions.txt) or the 7-day token expired,
+                    // seamlessly re-authenticate once using the saved Remember-login credentials.
+                    if (rt.status == 401 || rr.status == 401) && !user.is_empty() && !pass.is_empty() {
+                        let attempt_key = format!("{}|{}|{}", ip, user, pass);
+                        if failed_key != attempt_key {
+                            let mut lb = Json::object();
+                            lb.set("username", user.as_str());
+                            lb.set("password", pass.as_str());
+                            lb.set("remember", true);
+                            let lr = sdr_http_request(&ip, 8089, "/api/auth/login", "POST", &lb.dump(), 2500, "");
+                            let mut renewed = false;
+                            if lr.status == 200 {
+                                if let Some(jr) = Json::parse(&lr.body) {
+                                    if jr.get("ok").as_bool(false) {
+                                        let new_tok = jr.get("token").as_str("");
+                                        if !new_tok.is_empty() {
+                                            tok = new_tok.clone();
+                                            let mut st = engine.state.lock().unwrap();
+                                            st.cfg.sdr_token = new_tok;
+                                            st.auto_login_failed_key.clear();
+                                            save_config(&st.cfg);
+                                            renewed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if renewed {
+                                rt = sdr_http_request(&ip, 8089, "/api/tx/status", "GET", "", 1500, &tok);
+                                rr = sdr_http_request(&ip, 8088, "/api/status", "GET", "", 1500, &tok);
+                            } else if lr.status == 401 || lr.status == 403 || lr.status == 429 {
+                                let mut st = engine.state.lock().unwrap();
+                                st.auto_login_failed_key = attempt_key;
+                            }
+                        }
+                    }
                     if rt.status == 401 { out.set("auth_required", true); }
                     else if rt.status == 200 {
                         if let Some(j) = Json::parse(&rt.body) { out.set("tx", j); out.set("ok", true); }
                     }
-                    let rr = sdr_http_request(&ip, 8088, "/api/status", "GET", "", 1500, &tok);
                     if rr.status == 401 { out.set("auth_required", true); }
                     else if rr.status == 200 {
                         if let Some(j) = Json::parse(&rr.body) { out.set("rx", j); out.set("ok", true); }
@@ -639,7 +682,11 @@ fn handle_parsed_request(
             "/api/config" => {
                 let (dl, dld) = {
                     let mut s = engine.state.lock().unwrap();
+                    let prev_ip = s.cfg.sdr_ip.clone();
                     s.cfg.merge_from(&jbody, false);
+                    if s.cfg.sdr_ip != prev_ip {
+                        s.auto_login_failed_key.clear();
+                    }
                     save_config(&s.cfg);
                     (s.cfg.debug_log, s.cfg.debug_log_dir.clone())
                 };
@@ -654,6 +701,7 @@ fn handle_parsed_request(
                 }
                 let user = jbody.get("username").as_str("").trim().to_string();
                 let pass = jbody.get("password").as_str("");
+                let remember = if jbody.has("remember") { jbody.get("remember").as_bool(true) } else { true };
                 if ip.is_empty() || !is_safe_host(&ip) {
                     let mut e = Json::object();
                     e.set("ok", false);
@@ -677,6 +725,12 @@ fn handle_parsed_request(
                                     st.cfg.sdr_ip = ip;
                                     st.cfg.sdr_token = jr.get("token").as_str("");
                                     st.cfg.sdr_user = u.clone();
+                                    if remember {
+                                        st.cfg.sdr_pass = pass.to_string();
+                                    } else {
+                                        st.cfg.sdr_pass.clear();
+                                    }
+                                    st.auto_login_failed_key.clear();
                                     save_config(&st.cfg);
                                 }
                                 let mut ok = Json::object();
@@ -700,11 +754,18 @@ fn handle_parsed_request(
                 }
             }
             "/api/sdr/logout" => {
-                {
+                let (ip, tok) = {
                     let mut s = engine.state.lock().unwrap();
+                    let prev = (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone());
                     s.cfg.sdr_token.clear();
                     s.cfg.sdr_user.clear();
+                    s.cfg.sdr_pass.clear();
+                    s.auto_login_failed_key.clear();
                     save_config(&s.cfg);
+                    prev
+                };
+                if !ip.is_empty() && !tok.is_empty() && is_safe_host(&ip) {
+                    let _ = sdr_http_request(&ip, 8089, "/api/auth/logout", "POST", "{}", 1500, &tok);
                 }
                 let mut ok = Json::object();
                 ok.set("ok", true);

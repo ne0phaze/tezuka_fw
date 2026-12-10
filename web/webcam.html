@@ -536,16 +536,22 @@
       <div id="warn-box" class="warn-box"></div>
       <div id="sdr-auth-box" style="display:none;margin-bottom:10px;padding:10px;border-radius:8px;background:var(--inset);border:1px solid var(--accent);">
         <div style="font-size:0.78rem;font-weight:600;color:var(--accent);margin-bottom:6px;">LibreSDR Sign In Required (to arm TX &amp; monitor RX)</div>
-        <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:6px;align-items:center;">
-          <input type="text" id="f-auth-u" placeholder="Username" autocomplete="username">
-          <input type="password" id="f-auth-p" placeholder="Password" autocomplete="current-password">
-          <button type="button" class="primary sm" id="btn-sdr-login">Sign In</button>
-        </div>
+        <form id="sdr-auth-form" autocomplete="on">
+          <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:6px;align-items:center;">
+            <input type="text" id="f-auth-u" name="username" placeholder="Username" autocomplete="username">
+            <input type="password" id="f-auth-p" name="password" placeholder="Password" autocomplete="current-password">
+            <button type="submit" class="primary sm" id="btn-sdr-login">Sign In</button>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:6px;margin-top:6px;font-size:0.72rem;color:var(--muted);cursor:pointer;">
+            <input type="checkbox" id="f-auth-rem" checked style="width:auto;margin:0;">
+            <span>Remember login (auto sign-in after SDR reboot)</span>
+          </label>
+        </form>
         <div id="sdr-auth-msg" class="mono" style="margin-top:5px;color:var(--red);"></div>
       </div>
 
       <div class="row">
-        <label><span>LibreSDR IP Address</span><span class="mono" id="lbl-sdr-conn">Not connected</span></label>
+        <label><span>LibreSDR IP Address</span><span style="display:inline-flex;align-items:center;gap:6px;"><span class="mono" id="lbl-sdr-conn">Not connected</span><button type="button" class="sm" id="btn-sdr-logout" style="display:none;padding:1px 6px;font-size:0.68rem;" title="Sign out and clear saved SDR credentials">Sign Out</button></span></label>
         <div style="display:flex;gap:6px;align-items:center;">
           <input type="text" id="f-sdr-ip" placeholder="e.g. 192.168.1.50 or 192.168.2.1" style="flex:1;">
           <button type="button" class="sm" id="btn-sdr-scan" title="Scan LAN for LibreSDR via SSDP">Scan LAN</button>
@@ -776,13 +782,19 @@
           <input type="range" id="f-vb" min="400" max="1500" step="50" value="1350">
         </div>
         <div class="row">
-          <label><span>Audio Bitrate (AAC 48 kHz)</span></label>
-          <select id="f-ab">
-            <option value="192" selected>192 Kbps</option>
-            <option value="128">128 Kbps</option>
-            <option value="96">96 Kbps</option>
-            <option value="64">64 Kbps</option>
-          </select>
+          <label><span>Audio Codec &amp; Bitrate (48 kHz)</span></label>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+            <select id="f-acodec" title="MPEG-TS audio codec (use MPEG-2 MP2 for hardware IRDs expecting MP2)">
+              <option value="aac" selected>AAC</option>
+              <option value="mp2">MPEG-2 (MP2)</option>
+            </select>
+            <select id="f-ab">
+              <option value="192" selected>192 Kbps</option>
+              <option value="128">128 Kbps</option>
+              <option value="96">96 Kbps</option>
+              <option value="64">64 Kbps</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -1063,6 +1075,7 @@ function collectCfg() {
     transport: $('f-tr').value,
     vbitrate_kbps: parseInt($('f-vb').value, 10) || 1350,
     abitrate_kbps: parseInt($('f-ab').value, 10) || 192,
+    audio_codec: ($('f-acodec')?.value === 'mp2') ? 'mp2' : 'aac',
     audio_denoise: !!($('f-aud-denoise') && $('f-aud-denoise').checked),
     audio_dynrange: !!($('f-aud-dynrange') && $('f-aud-dynrange').checked),
     arm_sdr_tx: $('f-arm-tx').checked,
@@ -1179,6 +1192,7 @@ function applyStatus(st, firstLoad = false) {
   const cfg = st.cfg;
   if (firstLoad) {
     $('f-sdr-ip').value = cfg.sdr_ip || '';
+    if (cfg.sdr_user && $('f-auth-u') && !$('f-auth-u').value) $('f-auth-u').value = cfg.sdr_user;
     const initF = Number(cfg.tx_freq_mhz || 0);
     $('f-tx-freq').value = (isFinite(initF) && initF >= 70 && initF <= 6000) ? initF.toFixed(3) : '';
     if (Array.isArray(cfg.tx_presets)) {
@@ -1194,6 +1208,7 @@ function applyStatus(st, firstLoad = false) {
     $('f-w').value = cfg.width || 1920;
     $('f-h').value = cfg.height || 1080;
     $('f-ab').value = String(cfg.abitrate_kbps || 192);
+    if ($('f-acodec')) $('f-acodec').value = (cfg.audio_codec === 'mp2') ? 'mp2' : 'aac';
     updateBitrateBounds(false);
     $('f-vb').value = cfg.vbitrate_kbps || 1350;
     $('f-enc').value = cfg.encoder || 'auto';
@@ -1595,7 +1610,7 @@ document.querySelectorAll('.prof-btn').forEach(b => b.addEventListener('click', 
   updateActiveButtons(collectCfg());
   scheduleLiveApply();
 }));
-['f-w', 'f-h', 'f-vb', 'f-ab', 'f-tr', 'f-enc'].forEach(id => {
+['f-w', 'f-h', 'f-vb', 'f-ab', 'f-acodec', 'f-tr', 'f-enc'].forEach(id => {
   const onEdit = () => {
     if (id === 'f-ab') updateBitrateBounds(false);
     updateActiveButtons(collectCfg());
@@ -4222,13 +4237,15 @@ $('f-rx-port')?.addEventListener('change', async () => {
   await apiPost('/proxy/rx/port', { rf_port: p }).catch(() => {});
 });
 
-$('btn-sdr-login').addEventListener('click', async () => {
+async function submitSdrLogin(e) {
+  if (e && e.preventDefault) e.preventDefault();
   const msg = $('sdr-auth-msg');
   msg.textContent = 'Signing in...';
   const r = await apiPost('/api/sdr/login', {
     sdr_ip: $('f-sdr-ip').value.trim(),
     username: $('f-auth-u').value.trim(),
     password: $('f-auth-p').value,
+    remember: $('f-auth-rem') ? !!$('f-auth-rem').checked : true,
   });
   if (r.ok) {
     $('f-auth-p').value = '';
@@ -4242,6 +4259,13 @@ $('btn-sdr-login').addEventListener('click', async () => {
   } else {
     msg.textContent = r.error || 'Sign in failed';
   }
+}
+$('sdr-auth-form')?.addEventListener('submit', submitSdrLogin);
+$('btn-sdr-logout')?.addEventListener('click', async () => {
+  await apiPost('/api/sdr/logout', {}).catch(() => {});
+  if ($('btn-sdr-logout')) $('btn-sdr-logout').style.display = 'none';
+  if ($('f-auth-p')) $('f-auth-p').value = '';
+  pollLoop();
 });
 
 async function pollLoop() {
@@ -4258,6 +4282,8 @@ async function pollLoop() {
     if (sdr.auth_required) {
       if (!IS_RX_POPOUT) {
         $('lbl-sdr-conn').textContent = 'Sign In Required';
+        if ($('btn-sdr-logout')) $('btn-sdr-logout').style.display = 'none';
+        if (sdr.auth_user && $('f-auth-u') && !$('f-auth-u').value) $('f-auth-u').value = sdr.auth_user;
         $('sdr-auth-box').style.display = 'block';
       }
       rxLastCarrierOn = false;
@@ -4269,6 +4295,7 @@ async function pollLoop() {
       if (!IS_RX_POPOUT) {
         $('sdr-auth-box').style.display = 'none';
         $('lbl-sdr-conn').textContent = sdr.auth_user ? `Connected (${sdr.auth_user})` : 'Connected';
+        if ($('btn-sdr-logout')) $('btn-sdr-logout').style.display = sdr.auth_user ? '' : 'none';
       }
       if (sdr.tx && !IS_RX_POPOUT) {
         const t = sdr.tx;
