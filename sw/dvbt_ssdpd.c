@@ -54,7 +54,7 @@
 #define DEV_TYPE  "urn:schemas-tezuka-dvbt:device:DvbtTransceiver:1"
 #define SVC_RX    "urn:schemas-tezuka-dvbt:service:DvbtRx:1"
 #define SVC_TX    "urn:schemas-tezuka-dvbt:service:DvbtTx:1"
-#define DVBT_SW_VERSION "1.11.1"
+#define DVBT_SW_VERSION "1.12.0"
 #define MAX_IF 16
 
 static volatile sig_atomic_t g_stop = 0;

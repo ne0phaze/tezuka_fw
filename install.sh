@@ -114,18 +114,15 @@ TX_CAP="$(echo "${BOARD_INFO}"   | awk '{print $5}')"
 HAS_S99="$(echo "${BOARD_INFO}"  | awk '{print $6}')"
 BOARD="$(echo "${BOARD_INFO}"    | awk '{print $7}')"
 
-# LibreSDR uses FPGA v8; PlutoSky R2 uses its dedicated FPGA v7 bitstream.
+# Both LibreSDR and PlutoSky R2 use FPGA v8 bitstreams (RX=0x0008000F, TX=0x0008007F).
 FPGA_UTIL="${REL_DIR}/fpga_util.json"
 EXP_RX_CAP="0x0008000F"
 EXP_TX_CAP="0x0008007F"
 FPGA_VER_LBL="v8"
 if [ "${BOARD}" = "plutoskyr2" ]; then
-    BITSTREAM="${REL_DIR}/system_top_v7_plutoskyr2.bin"
+    BITSTREAM="${REL_DIR}/system_top_v8_plutoskyr2.bin"
     FPGA_UTIL="${REL_DIR}/fpga_util_plutoskyr2.json"
-    EXP_RX_CAP="0x00060007"
-    EXP_TX_CAP="0x0006003F"
-    FPGA_VER_LBL="v7"
-    echo "Detected PlutoSky R2: installing its FPGA v7 bitstream ($(basename "${BITSTREAM}"))."
+    echo "Detected PlutoSky R2: installing its FPGA v8 bitstream ($(basename "${BITSTREAM}"))."
     echo "NOTE: on boards with the always-on PA, bench-test into a dummy load or attenuator."
     [ -f "${BITSTREAM}" ] || { echo "Error: ${BITSTREAM} not found" >&2; exit 1; }
 fi
