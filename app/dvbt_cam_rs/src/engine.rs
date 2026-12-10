@@ -394,6 +394,7 @@ pub struct AppConfig {
     pub transport: String,
     pub vbitrate_kbps: i32,
     pub abitrate_kbps: i32,
+    pub audio_codec: String,
     pub audio_denoise: bool,
     pub audio_dynrange: bool,
     pub arm_sdr_tx: bool,
@@ -438,6 +439,7 @@ impl Default for AppConfig {
             transport: "udp".to_string(),
             vbitrate_kbps: 1350,
             abitrate_kbps: 192,
+            audio_codec: "aac".to_string(),
             audio_denoise: false,
             audio_dynrange: false,
             arm_sdr_tx: true,
@@ -478,6 +480,8 @@ impl AppConfig {
         if self.rx_rf_port != 2 { self.rx_rf_port = 1; }
         if self.vbitrate_kbps < 250 || self.vbitrate_kbps > 24000 { self.vbitrate_kbps = 1350; }
         if self.abitrate_kbps < 32 || self.abitrate_kbps > 320 { self.abitrate_kbps = 192; }
+        let ac = self.audio_codec.trim().to_ascii_lowercase();
+        self.audio_codec = if ac == "mp2" || ac == "mpeg2" { "mp2".to_string() } else { "aac".to_string() };
         if self.preview_pct != 0 && (self.preview_pct < 15 || self.preview_pct > 72) { self.preview_pct = 0; }
         if self.input_mode != "slideshow" && self.input_mode != "screen" && self.input_mode != "testcard" {
             self.input_mode = "camera".to_string();
@@ -517,6 +521,7 @@ impl AppConfig {
         if j.has("transport") { self.transport = j.get("transport").as_str(&self.transport); }
         if j.has("vbitrate_kbps") { self.vbitrate_kbps = j.get("vbitrate_kbps").as_int(self.vbitrate_kbps as i64) as i32; }
         if j.has("abitrate_kbps") { self.abitrate_kbps = j.get("abitrate_kbps").as_int(self.abitrate_kbps as i64) as i32; }
+        if j.has("audio_codec") { self.audio_codec = j.get("audio_codec").as_str(&self.audio_codec); }
         if j.has("audio_denoise") { self.audio_denoise = j.get("audio_denoise").as_bool(self.audio_denoise); }
         if j.has("audio_dynrange") { self.audio_dynrange = j.get("audio_dynrange").as_bool(self.audio_dynrange); }
         if j.has("arm_sdr_tx") { self.arm_sdr_tx = j.get("arm_sdr_tx").as_bool(self.arm_sdr_tx); }
@@ -573,6 +578,7 @@ impl AppConfig {
         j.set("transport", self.transport.as_str());
         j.set("vbitrate_kbps", self.vbitrate_kbps);
         j.set("abitrate_kbps", self.abitrate_kbps);
+        j.set("audio_codec", self.audio_codec.as_str());
         j.set("audio_denoise", self.audio_denoise);
         j.set("audio_dynrange", self.audio_dynrange);
         j.set("arm_sdr_tx", self.arm_sdr_tx);
@@ -1858,7 +1864,7 @@ impl CamEngine {
 
         atomic_write(&eng.clock_file, "TX 0000-00-00 00:00:00.000", 26);
         atomic_write(&eng.bar_file, &encode_optical_bar(), 18);
-        atomic_write(&eng.ping_file, "    ", 4);
+        atomic_write(&eng.ping_file, "", 0);
 
         let bg = Arc::clone(&eng);
         thread::spawn(move || bg.overlay_clock_loop());
@@ -1958,14 +1964,14 @@ impl CamEngine {
                 atomic_write(&self.clock_file, &format!("TX {}", now_ymd_hms_ms()), 26);
                 atomic_write(&self.bar_file, &encode_optical_bar(), 18);
                 if ping_on != prev_ping {
-                    atomic_write(&self.ping_file, if ping_on { "PING" } else { "    " }, 4);
+                    atomic_write(&self.ping_file, if ping_on { "PING" } else { "" }, 0);
                     prev_ping = ping_on;
                 }
                 let g = self.overlay_wake.0.lock().unwrap();
                 drop(self.overlay_wake.1.wait_timeout(g, Duration::from_millis(30)));
             } else {
                 if prev_ping {
-                    atomic_write(&self.ping_file, "    ", 4);
+                    atomic_write(&self.ping_file, "", 0);
                     prev_ping = false;
                 }
                 // True event-driven sleep: 0 wakeups/sec when idle or overlay disabled
@@ -2872,8 +2878,9 @@ impl CamEngine {
                 c.push("-af".to_string());
                 c.push(af.join(","));
             }
+            let acodec = if s.cfg.audio_codec == "mp2" { "mp2" } else { "aac" };
             c.extend([
-                "-c:a".to_string(), "aac".to_string(), "-b:a".to_string(), format!("{}k", ab),
+                "-c:a".to_string(), acodec.to_string(), "-b:a".to_string(), format!("{}k", ab),
                 "-ar".to_string(), "48000".to_string(), "-ac".to_string(), "2".to_string(),
                 "-flush_packets".to_string(), "1".to_string(),
                 "-muxdelay".to_string(), "0.25".to_string(), "-muxpreload".to_string(), "0.25".to_string(),

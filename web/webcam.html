@@ -782,13 +782,19 @@
           <input type="range" id="f-vb" min="400" max="1500" step="50" value="1350">
         </div>
         <div class="row">
-          <label><span>Audio Bitrate (AAC 48 kHz)</span></label>
-          <select id="f-ab">
-            <option value="192" selected>192 Kbps</option>
-            <option value="128">128 Kbps</option>
-            <option value="96">96 Kbps</option>
-            <option value="64">64 Kbps</option>
-          </select>
+          <label><span>Audio Codec &amp; Bitrate (48 kHz)</span></label>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+            <select id="f-acodec" title="MPEG-TS audio codec (use MPEG-2 MP2 for hardware IRDs expecting MP2)">
+              <option value="aac" selected>AAC</option>
+              <option value="mp2">MPEG-2 (MP2)</option>
+            </select>
+            <select id="f-ab">
+              <option value="192" selected>192 Kbps</option>
+              <option value="128">128 Kbps</option>
+              <option value="96">96 Kbps</option>
+              <option value="64">64 Kbps</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -1069,6 +1075,7 @@ function collectCfg() {
     transport: $('f-tr').value,
     vbitrate_kbps: parseInt($('f-vb').value, 10) || 1350,
     abitrate_kbps: parseInt($('f-ab').value, 10) || 192,
+    audio_codec: ($('f-acodec')?.value === 'mp2') ? 'mp2' : 'aac',
     audio_denoise: !!($('f-aud-denoise') && $('f-aud-denoise').checked),
     audio_dynrange: !!($('f-aud-dynrange') && $('f-aud-dynrange').checked),
     arm_sdr_tx: $('f-arm-tx').checked,
@@ -1201,6 +1208,7 @@ function applyStatus(st, firstLoad = false) {
     $('f-w').value = cfg.width || 1920;
     $('f-h').value = cfg.height || 1080;
     $('f-ab').value = String(cfg.abitrate_kbps || 192);
+    if ($('f-acodec')) $('f-acodec').value = (cfg.audio_codec === 'mp2') ? 'mp2' : 'aac';
     updateBitrateBounds(false);
     $('f-vb').value = cfg.vbitrate_kbps || 1350;
     $('f-enc').value = cfg.encoder || 'auto';
@@ -1602,7 +1610,7 @@ document.querySelectorAll('.prof-btn').forEach(b => b.addEventListener('click', 
   updateActiveButtons(collectCfg());
   scheduleLiveApply();
 }));
-['f-w', 'f-h', 'f-vb', 'f-ab', 'f-tr', 'f-enc'].forEach(id => {
+['f-w', 'f-h', 'f-vb', 'f-ab', 'f-acodec', 'f-tr', 'f-enc'].forEach(id => {
   const onEdit = () => {
     if (id === 'f-ab') updateBitrateBounds(false);
     updateActiveButtons(collectCfg());
