@@ -16,7 +16,8 @@
 // ============================================================================
 
 module dvbt_rx_core #(
-    parameter integer ENABLE_HW_FEC = 1
+    parameter integer ENABLE_HW_FEC = 1,
+    parameter integer FFT_IN_BITREV = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -118,7 +119,9 @@ module dvbt_rx_core #(
     wire        eq_sym_odd;
     wire        eq_last;
 
-    pilot_eq u_pilot_eq (
+    pilot_eq #(
+        .FFT_IN_BITREV (FFT_IN_BITREV)
+    ) u_pilot_eq (
         .clk           (clk),
         .rst_n         (core_rst_n),
         .gi_locked     (gi_locked),

@@ -409,7 +409,7 @@ def main() -> int:
     out_zip = os.path.abspath(argv[1]) if len(argv) >= 2 else os.path.join(root_dir, default_zip)
     rel_dir = os.path.join(root_dir, "firmware")
 
-    bitstream_name = "system_top_v7_plutoskyr2.bin" if board == "plutoskyr2" else "system_top_v7.bin"
+    bitstream_name = "system_top_v7_plutoskyr2.bin" if board == "plutoskyr2" else "system_top_v8.bin"
     fpga_util_name = "fpga_util_plutoskyr2.json" if board == "plutoskyr2" else "fpga_util.json"
 
     for req in [
@@ -433,7 +433,7 @@ def main() -> int:
 
 
 def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, stage: str,
-                  bitstream_name: str = "system_top_v7.bin", fpga_util_name: str = "fpga_util.json",
+                  bitstream_name: str = "system_top_v8.bin", fpga_util_name: str = "fpga_util.json",
                   presets_file: str = None) -> int:
     pkg_name = os.path.splitext(os.path.basename(out_zip))[0]
     pkg_root = os.path.join(stage, pkg_name)

@@ -282,7 +282,7 @@ module dvbt_rx_rs204 (
     reg [7:0]  rd_pipe_idx;
     reg [14:0] prbs_st;
     reg [7:0]  pack_b0, pack_b1, pack_b2;
-    reg [3:0]  bad_streak;
+    reg [4:0]  bad_streak;
 
     // Port B memory control (decoder reads/writes cw_mem[{dec_bank, b_addr}])
     reg        b_we;
@@ -520,7 +520,7 @@ module dvbt_rx_rs204 (
             pack_b0      <= 8'd0;
             pack_b1      <= 8'd0;
             pack_b2      <= 8'd0;
-            bad_streak   <= 4'd0;
+            bad_streak   <= 5'd0;
             rs_lost_sync <= 1'b0;
             out_valid    <= 1'b0;
             out_i        <= 16'd0;
@@ -870,7 +870,7 @@ module dvbt_rx_rs204 (
                         if (rd_pipe_idx == 8'd187) begin
                             ok_pkts    <= ok_pkts + 32'd1;
                             rs_fixes   <= rs_fixes + {28'd0, n_err};
-                            bad_streak <= 4'd0;
+                            bad_streak <= 5'd0;
                             st         <= ST_IDLE;
                         end
                     end
@@ -878,11 +878,11 @@ module dvbt_rx_rs204 (
 
                 ST_BAD_PKT: begin
                     bad_pkts <= bad_pkts + 32'd1;
-                    if (bad_streak >= 4'd7) begin
-                        bad_streak   <= 4'd0;
+                    if (bad_streak >= 5'd15) begin
+                        bad_streak   <= 5'd0;
                         rs_lost_sync <= 1'b1;
                     end else begin
-                        bad_streak <= bad_streak + 4'd1;
+                        bad_streak <= bad_streak + 5'd1;
                     end
                     st <= ST_IDLE;
                 end

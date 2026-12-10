@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # ============================================================================
-# Interactive One-Command Installer for ne0phaze/tezuka_fw (DVB-T, FPGA v7)
+# Interactive One-Command Installer for ne0phaze/tezuka_fw (DVB-T, FPGA v8)
 # ============================================================================
 # Prompts for LibreSDR IP, SSH credentials, optional callsign, and installs
-# the prebuilt FPGA v7 bitstream (HW RX+TX FEC, RX pilot smoothing, 6 MHz TX),
-# fpga_util.json, hardened ARM daemons, Web UI (/DVB-T/ + Tezuka Dashboard +
-# Local 1-Slice WASM), SD test cards, and boot startup.
+# the prebuilt FPGA v8 bitstream (4-bit HW RX FEC, circular cp_backoff,
+# 20-DSP TX FIR, 1x full-rate 64-QAM 7/8), fpga_util.json, hardened ARM
+# daemons, Web UI (/DVB-T/ + Tezuka Dashboard + Local 1-Slice WASM), SD test
+# cards, and boot startup.
 #
 # Usage:
 #   ./install.sh
@@ -14,15 +15,15 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REL_DIR="${ROOT_DIR}/firmware"
-BITSTREAM="${REL_DIR}/system_top_v7.bin"
+BITSTREAM="${REL_DIR}/system_top_v8.bin"
 
 if [ ! -d "${REL_DIR}" ] || [ ! -f "${BITSTREAM}" ]; then
-    echo "Error: Release directory or system_top_v7.bin not found in ${REL_DIR}" >&2
+    echo "Error: Release directory or system_top_v8.bin not found in ${REL_DIR}" >&2
     exit 1
 fi
 
 echo "============================================================"
-echo "  Tezuka FW — DVB-T Installer (FPGA v7)"
+echo "  Tezuka FW — DVB-T Installer (FPGA v8)"
 echo "============================================================"
 echo ""
 echo "Prerequisite: LibreSDR booted from microSD (/boot mounted) with SSH."
@@ -113,35 +114,41 @@ TX_CAP="$(echo "${BOARD_INFO}"   | awk '{print $5}')"
 HAS_S99="$(echo "${BOARD_INFO}"  | awk '{print $6}')"
 BOARD="$(echo "${BOARD_INFO}"    | awk '{print $7}')"
 
-# Same FPGA v7 cores on both xc7z020 boards; each has its own bitstream.
+# LibreSDR uses FPGA v8; PlutoSky R2 uses its dedicated FPGA v7 bitstream.
 FPGA_UTIL="${REL_DIR}/fpga_util.json"
+EXP_RX_CAP="0x0008000F"
+EXP_TX_CAP="0x0008007F"
+FPGA_VER_LBL="v8"
 if [ "${BOARD}" = "plutoskyr2" ]; then
     BITSTREAM="${REL_DIR}/system_top_v7_plutoskyr2.bin"
     FPGA_UTIL="${REL_DIR}/fpga_util_plutoskyr2.json"
+    EXP_RX_CAP="0x00060007"
+    EXP_TX_CAP="0x0006003F"
+    FPGA_VER_LBL="v7"
     echo "Detected PlutoSky R2: installing its FPGA v7 bitstream ($(basename "${BITSTREAM}"))."
     echo "NOTE: on boards with the always-on PA, bench-test into a dummy load or attenuator."
     [ -f "${BITSTREAM}" ] || { echo "Error: ${BITSTREAM} not found" >&2; exit 1; }
 fi
 
-if [ "${RX_MAGIC}" = "0x44564254" ] && [ "${TX_MAGIC}" = "0x44565458" ] && [ "${TX_CAP}" = "0x0006003F" ] && [ "${RX_CAP}" = "0x00060007" ]; then
-    echo "Detected existing FPGA v7 bitstream (RX=${RX_CAP}, TX=${TX_CAP})."
-    read -r -p "Re-flash FPGA v7 bitstream (system_top_v7.bin)? [y/N]: " FLASH_ANS
+if [ "${RX_MAGIC}" = "0x44564254" ] && [ "${TX_MAGIC}" = "0x44565458" ] && [ "${TX_CAP}" = "${EXP_TX_CAP}" ] && [ "${RX_CAP}" = "${EXP_RX_CAP}" ]; then
+    echo "Detected existing FPGA ${FPGA_VER_LBL} bitstream (RX=${RX_CAP}, TX=${TX_CAP})."
+    read -r -p "Re-flash FPGA ${FPGA_VER_LBL} bitstream ($(basename "${BITSTREAM}"))? [y/N]: " FLASH_ANS
     FLASH_FPGA=0
     case "${FLASH_ANS}" in [yY]|[yY][eE][sS]) FLASH_FPGA=1 ;; esac
 elif [ "${RX_MAGIC}" = "0x44564254" ] && [ "${TX_MAGIC}" = "0x44565458" ]; then
     echo "Detected older FPGA bitstream (RX=${RX_CAP}, TX=${TX_CAP})."
-    read -r -p "Upgrade to FPGA v7 bitstream (HW RX+TX FEC + pilot smoothing + 6 MHz TX, system_top_v7.bin)? [Y/n]: " FLASH_ANS
+    read -r -p "Upgrade to FPGA ${FPGA_VER_LBL} bitstream ($(basename "${BITSTREAM}"))? [Y/n]: " FLASH_ANS
     FLASH_FPGA=1
     case "${FLASH_ANS}" in [nN]|[nN][oO]) FLASH_FPGA=0 ;; esac
 else
     echo "DVB-T FPGA cores not yet installed (RX=${RX_MAGIC}, TX=${TX_MAGIC})."
-    read -r -p "Flash DVB-T FPGA v7 bitstream (backs up stock to system_top.bin.orig)? [Y/n]: " FLASH_ANS
+    read -r -p "Flash DVB-T FPGA ${FPGA_VER_LBL} bitstream (backs up stock to system_top.bin.orig)? [Y/n]: " FLASH_ANS
     FLASH_FPGA=1
     case "${FLASH_ANS}" in [nN]|[nN][oO]) FLASH_FPGA=0 ;; esac
 fi
 
 if [ "${FLASH_FPGA}" -eq 1 ]; then
-    read -r -p "Reboot LibreSDR automatically to load FPGA v7? [Y/n]: " REBOOT_ANS
+    read -r -p "Reboot LibreSDR automatically to load FPGA ${FPGA_VER_LBL}? [Y/n]: " REBOOT_ANS
     DO_REBOOT=1
     case "${REBOOT_ANS}" in [nN]|[nN][oO]) DO_REBOOT=0 ;; esac
 else
@@ -151,7 +158,7 @@ else
 fi
 
 echo ""
-echo "=== 3/4 Staging & uploading ARM binaries, Web UI, test cards$([ "${FLASH_FPGA}" -eq 1 ] && echo ', and FPGA v7') ==="
+echo "=== 3/4 Staging & uploading ARM binaries, Web UI, test cards$([ "${FLASH_FPGA}" -eq 1 ] && echo ", and FPGA ${FPGA_VER_LBL}") ==="
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/.tezuka_stage.XXXXXX")"
 mkdir -p "${STAGE}/web" "${STAGE}/test_cards"
 cp -f "${REL_DIR}/bin/dvbt_rx_daemon_arm" "${STAGE}/dvbt_rx_daemon"
