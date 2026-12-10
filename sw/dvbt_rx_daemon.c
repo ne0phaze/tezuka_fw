@@ -1015,9 +1015,33 @@ static void* http_worker_fn(void* arg) {
         int send_rc = 0;
 
         if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
-            char fpath[512];
-            snprintf(fpath, sizeof(fpath), "%s/index.html", w->web_dir);
-            send_rc = serve_file(cfd, fpath, "text/html; charset=utf-8", keep_alive, "no-cache");
+            DvbtAuthConfig ac_rx;
+            dvbt_auth_load(&ac_rx);
+            if (!ac_rx.enabled && dvbt_req_is_remote(req, peer_ip)) {
+                static const char lock_html[] =
+                    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                    "<title>Tezuka DVB-T — Remote Access Locked</title>"
+                    "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;"
+                    "background:#111214;color:#f1f2f4;font-family:system-ui,-apple-system,sans-serif;}"
+                    ".box{max-width:440px;background:#1b1d20;border:1px solid #59352a;border-radius:12px;padding:24px;}"
+                    "h1{margin:0 0 8px;font-size:1.1rem;}p{margin:0;font-size:.86rem;line-height:1.5;color:#b8bec6;}</style>"
+                    "</head><body><div class=\"box\"><h1>Remote Access Locked</h1>"
+                    "<p>Password protection is not yet enabled on this LibreSDR. Enable password protection from the local network (LAN) under Operator &rarr; Access Control before exposing this device remotely.</p>"
+                    "</div></body></html>";
+                char hdr[384];
+                int hl = snprintf(hdr, sizeof(hdr),
+                                  "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\n"
+                                  "Cache-Control: no-store, no-cache, must-revalidate, private\r\n"
+                                  "Content-Length: %zu\r\nConnection: %s\r\n\r\n",
+                                  sizeof(lock_html) - 1, keep_alive ? "keep-alive" : "close");
+                send_rc = send_all_blocking(cfd, hdr, (size_t)hl);
+                if (send_rc == 0) send_rc = send_all_blocking(cfd, lock_html, sizeof(lock_html) - 1);
+            } else {
+                char fpath[512];
+                snprintf(fpath, sizeof(fpath), "%s/index.html", w->web_dir);
+                send_rc = serve_file(cfd, fpath, "text/html; charset=utf-8", keep_alive, "no-cache");
+            }
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/mpegts.js") == 0) {
             char fpath[512];
             snprintf(fpath, sizeof(fpath), "%s/mpegts.js", w->web_dir);
@@ -1046,14 +1070,21 @@ static void* http_worker_fn(void* arg) {
         } else {
             // Enforce shared session auth + RBAC (viewer/maia: status/stream/metrics; operator+: /api/config)
             int req_role = DVBT_ROLE_NONE;
+            int auth_en = 0;
             char req_user[32] = {0};
             char client_ip[48] = "local";
             dvbt_auth_client_ip(req, peer_ip, client_ip);
 
-            if (!dvbt_auth_check_request_role(req, raw_path, NULL, req_user, sizeof(req_user), &req_role)) {
-                send_rc = send_json_resp(cfd, 401, "Unauthorized",
-                                         "{\"ok\":false,\"auth_required\":true,\"error\":\"Authentication required\"}",
-                                         keep_alive, 1);
+            if (!dvbt_auth_check_request_role_ex(req, raw_path, peer_ip, &auth_en, req_user, sizeof(req_user), &req_role)) {
+                if (!auth_en) {
+                    send_rc = send_json_resp(cfd, 403, "Forbidden",
+                                             "{\"ok\":false,\"remote_locked\":true,\"error\":\"Remote access is locked until password protection is enabled from the local network (LAN).\"}",
+                                             keep_alive, 1);
+                } else {
+                    send_rc = send_json_resp(cfd, 401, "Unauthorized",
+                                             "{\"ok\":false,\"auth_required\":true,\"error\":\"Authentication required\"}",
+                                             keep_alive, 1);
+                }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/status") == 0) {
                 char jbuf[2048];
                 build_status_json(w, jbuf, sizeof(jbuf), 1, "");

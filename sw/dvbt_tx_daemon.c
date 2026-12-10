@@ -3496,6 +3496,46 @@ static void serve_login_page(int fd, int allow_register) {
     send_all(fd, html, (size_t)n);
 }
 
+static void serve_remote_locked_page(int fd) {
+    static const char html[] =
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<title>Tezuka DVB-T — Remote Access Locked</title>"
+        "<style>"
+        "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;"
+        "background:#111214;color:#f1f2f4;font-family:system-ui,-apple-system,sans-serif;}"
+        ".box{width:100%;max-width:440px;background:#1b1d20;border:1px solid #59352a;border-radius:12px;"
+        "padding:24px;box-shadow:0 12px 32px rgba(0,0,0,.45);}"
+        ".badge{display:inline-block;padding:3px 9px;border-radius:999px;font-size:.74rem;font-weight:700;"
+        "background:rgba(255,107,91,.16);color:#ff6b5b;border:1px solid rgba(255,107,91,.4);margin-bottom:10px;}"
+        "h1{margin:0 0 8px;font-size:1.12rem;}p{margin:0 0 12px;font-size:.86rem;line-height:1.5;color:#b8bec6;}"
+        "ol{margin:0 0 16px;padding-left:20px;font-size:.84rem;line-height:1.6;color:#d6dbe2;}"
+        "code{background:#121316;border:1px solid #30343a;border-radius:4px;padding:1px 5px;font-size:.8rem;color:#f5b301;}"
+        "button{width:100%;background:#F5B301;color:#1a1500;border:0;border-radius:8px;padding:10px 14px;"
+        "font-size:.9rem;font-weight:700;cursor:pointer;}"
+        "</style></head><body><div class=\"box\">"
+        "<div class=\"badge\">SECURITY LOCK</div>"
+        "<h1>Remote Access Locked</h1>"
+        "<p>Password protection is not yet enabled on this LibreSDR. To protect RF transmit and station controls, "
+        "remote access (Cloudflare Tunnel / reverse proxy / internet) is automatically blocked on fresh installs.</p>"
+        "<ol>"
+        "<li>Connect from your <b>local network (LAN)</b> using <code>http://&lt;sdr-ip&gt;/</code> or <code>http://&lt;sdr-ip&gt;:8089/</code>.</li>"
+        "<li>Open <b>Operator &rarr; Access Control &amp; Account Review</b>.</li>"
+        "<li>Create an admin username &amp; strong password and click <b>Enable Password Protection</b>.</li>"
+        "<li>Reload this page to sign in.</li>"
+        "</ol>"
+        "<button type=\"button\" onclick=\"location.reload()\">Reload</button>"
+        "</div></body></html>";
+    char hdr[512];
+    int hl = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\n"
+                      DVBT_SEC_HDRS
+                      "Content-Length: %zu\r\nCache-Control: no-store, no-cache, must-revalidate, private\r\n"
+                      "Connection: close\r\n\r\n", sizeof(html) - 1);
+    send_all(fd, hdr, (size_t)hl);
+    send_all(fd, html, sizeof(html) - 1);
+}
+
 static const char* first_existing(const char* a, const char* b, const char* c) {
     if (a && access(a, R_OK) == 0) return a;
     if (b && access(b, R_OK) == 0) return b;
@@ -3666,7 +3706,7 @@ static void copy_hdr_line(const char* req, const char* hdr_end, const char* name
 
 static int launch_rx_proxy(int cfd, TxDaemon* d, const char* method, const char* raw_path,
                            const char* req, const char* hdr_end, const char* body, size_t body_len,
-                           const char* client_ip) {
+                           const char* client_ip, int is_cf) {
     pthread_mutex_lock(&d->lock);
     if (d->rx_proxy_active >= 64) {
         pthread_mutex_unlock(&d->lock);
@@ -3678,7 +3718,7 @@ static int launch_rx_proxy(int cfd, TxDaemon* d, const char* method, const char*
 
     const char* sub_path = raw_path + 3; // strip "/rx"
     if (!sub_path[0]) sub_path = "/";
-    char auth_hdr[160] = "", ck_hdr[512] = "", ct_hdr[128] = "", ip_hdr[96] = "";
+    char auth_hdr[160] = "", ck_hdr[512] = "", ct_hdr[128] = "", ip_hdr[160] = "";
 
     char tok_fwd[65];
     if (dvbt_auth_extract_token(req, raw_path, tok_fwd)) {
@@ -3689,7 +3729,11 @@ static int launch_rx_proxy(int cfd, TxDaemon* d, const char* method, const char*
     copy_hdr_line(req, hdr_end, "\r\nCookie:", ck_hdr, sizeof(ck_hdr));
     copy_hdr_line(req, hdr_end, "\r\nContent-Type:", ct_hdr, sizeof(ct_hdr));
     if (client_ip && client_ip[0]) {
-        snprintf(ip_hdr, sizeof(ip_hdr), "CF-Connecting-IP: %.47s\r\n", client_ip);
+        if (is_cf) {
+            snprintf(ip_hdr, sizeof(ip_hdr), "CF-Connecting-IP: %.47s\r\nX-Real-IP: %.47s\r\n", client_ip, client_ip);
+        } else {
+            snprintf(ip_hdr, sizeof(ip_hdr), "X-Real-IP: %.47s\r\n", client_ip);
+        }
     }
 
     size_t cap = 1280 + body_len;
@@ -4372,7 +4416,9 @@ int main(int argc, char** argv) {
         DvbtAuthConfig ac_cur;
         dvbt_auth_load(&ac_cur);
 
-        int via_cf = dvbt_req_is_cloudflare(req);
+        int is_cf = dvbt_req_is_cloudflare(req);
+        int via_cf = dvbt_req_is_remote(req, peer_ip);
+        int remote_locked = (via_cf && !ac_cur.enabled);
         int inj_flags = via_cf ? 3 : 1;
 
         if (strcmp(method, "OPTIONS") == 0) {
@@ -4384,7 +4430,10 @@ int main(int argc, char** argv) {
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
             send_all(cfd, r204, strlen(r204));
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
-            if (!dvbt_auth_check_request(req, raw_path, NULL, NULL, 0)) {
+            if (remote_locked) {
+                dvbt_access_log(client_ip, "", "none", "REMOTE_LOCKED", "Blocked remote access to / (password not configured)");
+                serve_remote_locked_page(cfd);
+            } else if (!dvbt_auth_check_request_ex(req, raw_path, peer_ip, NULL, NULL, 0)) {
                 serve_login_page(cfd, ac_cur.allow_register);
             } else {
                 const char* dash = first_existing("/root/index.html", "/boot/dvbt/tezuka_index.html", html_path);
@@ -4393,7 +4442,10 @@ int main(int argc, char** argv) {
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/tx") == 0 || strcmp(path, "/tx.html") == 0 || strcmp(path, "/DVB-T/tx.html") == 0)) {
             int p_role = DVBT_ROLE_NONE;
             char p_user[32] = {0};
-            if (!dvbt_auth_check_request_role(req, raw_path, NULL, p_user, sizeof(p_user), &p_role)) {
+            if (remote_locked) {
+                dvbt_access_log(client_ip, "", "none", "REMOTE_LOCKED", "Blocked remote access to /DVB-T/tx.html (password not configured)");
+                serve_remote_locked_page(cfd);
+            } else if (!dvbt_auth_check_request_role_ex(req, raw_path, peer_ip, NULL, p_user, sizeof(p_user), &p_role)) {
                 serve_login_page(cfd, ac_cur.allow_register);
             } else if (!dvbt_role_can_tx(p_role)) {
                 dvbt_access_log(client_ip, p_user, dvbt_role_to_str(p_role), "FORBIDDEN", "Blocked access to /DVB-T/tx.html");
@@ -4406,7 +4458,10 @@ int main(int argc, char** argv) {
                 serve_static_file(cfd, tf, "text/html; charset=utf-8", inj_flags);
             }
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/") == 0 || strcmp(path, "/DVB-T/index.html") == 0)) {
-            if (!dvbt_auth_check_request(req, raw_path, NULL, NULL, 0)) {
+            if (remote_locked) {
+                dvbt_access_log(client_ip, "", "none", "REMOTE_LOCKED", "Blocked remote access to /DVB-T/ (password not configured)");
+                serve_remote_locked_page(cfd);
+            } else if (!dvbt_auth_check_request_ex(req, raw_path, peer_ip, NULL, NULL, 0)) {
                 serve_login_page(cfd, ac_cur.allow_register);
             } else {
                 const char* rf = first_existing("/root/DVB-T/index.html", "/root/dvbt-web/index.html", "/boot/dvbt/web/index.html");
@@ -4415,7 +4470,10 @@ int main(int argc, char** argv) {
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/webcam.html") == 0 || strcmp(path, "/DVB-T/webcam_browser.html") == 0 || strcmp(path, "/webcam.html") == 0)) {
             int p_role = DVBT_ROLE_NONE;
             char p_user[32] = {0};
-            if (!dvbt_auth_check_request_role(req, raw_path, NULL, p_user, sizeof(p_user), &p_role)) {
+            if (remote_locked) {
+                dvbt_access_log(client_ip, "", "none", "REMOTE_LOCKED", "Blocked remote access to /DVB-T/webcam.html (password not configured)");
+                serve_remote_locked_page(cfd);
+            } else if (!dvbt_auth_check_request_role_ex(req, raw_path, peer_ip, NULL, p_user, sizeof(p_user), &p_role)) {
                 serve_login_page(cfd, ac_cur.allow_register);
             } else if (!dvbt_role_can_tx(p_role)) {
                 dvbt_access_log(client_ip, p_user, dvbt_role_to_str(p_role), "FORBIDDEN", "Blocked access to /DVB-T/webcam.html");
@@ -4442,7 +4500,8 @@ int main(int argc, char** argv) {
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/auth/status") == 0) {
             int auth_en = 0, auth_role = DVBT_ROLE_NONE;
             char auth_user[32] = {0}, u_call[24] = {0}, u_pend_call[24] = {0};
-            int authed = dvbt_auth_check_request_role(req, raw_path, &auth_en, auth_user, sizeof(auth_user), &auth_role);
+            int authed = dvbt_auth_check_request_role_ex(req, raw_path, peer_ip, &auth_en, auth_user, sizeof(auth_user), &auth_role);
+            int st_remote_locked = (via_cf && !auth_en) ? 1 : 0;
             int pend = (auth_en && authed && auth_role >= DVBT_ROLE_ADMIN) ? dvbt_users_count_pending() : 0;
             if (auth_en && authed && auth_user[0]) {
                 (void)dvbt_users_get_callsign(auth_user, u_call, sizeof(u_call), u_pend_call, sizeof(u_pend_call));
@@ -4452,14 +4511,15 @@ int main(int argc, char** argv) {
                 snprintf(u_call, sizeof(u_call), "%.23s", g_tx.callsign);
                 pthread_mutex_unlock(&g_tx.lock);
             }
-            char j[448];
+            char j[512];
             snprintf(j, sizeof(j),
-                     "{\"ok\":true,\"enabled\":%s,\"allow_register\":%s,\"authenticated\":%s,\"via_cf\":%s,"
+                     "{\"ok\":true,\"enabled\":%s,\"allow_register\":%s,\"authenticated\":%s,\"via_cf\":%s,\"remote_locked\":%s,"
                      "\"username\":\"%s\",\"role\":\"%s\",\"callsign\":\"%s\",\"pending_callsign\":\"%s\",\"pending_count\":%d}",
                      auth_en ? "true" : "false",
                      ac_cur.allow_register ? "true" : "false",
                      authed ? "true" : "false",
                      via_cf ? "true" : "false",
+                     st_remote_locked ? "true" : "false",
                      (auth_en && authed) ? auth_user : "",
                      authed ? dvbt_role_to_str(auth_role) : "none",
                      u_call, u_pend_call, pend);
@@ -4473,6 +4533,10 @@ int main(int argc, char** argv) {
                 char j[160];
                 snprintf(j, sizeof(j), "{\"ok\":false,\"error\":\"Too many failed attempts — wait %ld s\"}", wait_s);
                 send_json_ex(cfd, 429, "Too Many Requests", NULL, j);
+            } else if (remote_locked) {
+                dvbt_access_log(client_ip, "", "none", "REMOTE_LOCKED", "Blocked remote /api/auth/login (password not configured)");
+                send_json_ex(cfd, 403, "Forbidden", NULL,
+                             "{\"ok\":false,\"remote_locked\":true,\"error\":\"Remote access is locked until password protection is enabled from the local network (LAN).\"}");
             } else if (!ac_cur.enabled) {
                 send_json(cfd, "{\"ok\":true,\"enabled\":false,\"authenticated\":true,\"role\":\"admin\",\"token\":\"\"}");
             } else {
@@ -4631,8 +4695,12 @@ int main(int argc, char** argv) {
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/config") == 0) {
             int cur_en = 0, cur_role = DVBT_ROLE_NONE;
             char cur_user[32] = {0};
-            int authed = dvbt_auth_check_request_role(req, raw_path, &cur_en, cur_user, sizeof(cur_user), &cur_role);
-            if (cur_en && !authed) {
+            int authed = dvbt_auth_check_request_role_ex(req, raw_path, peer_ip, &cur_en, cur_user, sizeof(cur_user), &cur_role);
+            if (via_cf && !cur_en) {
+                dvbt_access_log(client_ip, "", "none", "REMOTE_LOCKED", "Blocked remote unauthenticated /api/auth/config");
+                send_json_ex(cfd, 403, "Forbidden", NULL,
+                             "{\"ok\":false,\"remote_locked\":true,\"error\":\"Initial password setup must be completed from the local network (LAN).\"}");
+            } else if (cur_en && !authed) {
                 send_json_ex(cfd, 401, "Unauthorized", NULL, "{\"ok\":false,\"auth_required\":true,\"error\":\"Authentication required\"}");
             } else if (cur_en && cur_role < DVBT_ROLE_ADMIN) {
                 send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
@@ -4662,6 +4730,10 @@ int main(int argc, char** argv) {
 
                 if (!cur_pw_ok) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Current password is incorrect\"}");
+                } else if (!want_en && via_cf) {
+                    dvbt_access_log(client_ip, cur_user, "admin", "FORBIDDEN", "Blocked remote attempt to disable password protection");
+                    send_json_ex(cfd, 403, "Forbidden", NULL,
+                                 "{\"ok\":false,\"error\":\"Password protection cannot be disabled remotely — use the local network (LAN) to switch to open LAN mode.\"}");
                 } else if (!want_en) {
                     ac_cur.enabled = 0;
                     dvbt_auth_save(&ac_cur);
@@ -4722,7 +4794,10 @@ int main(int argc, char** argv) {
             // All remaining endpoints require authentication + role enforcement
             int req_role = DVBT_ROLE_NONE;
             char req_user[32] = {0};
-            if (!dvbt_auth_check_request_role(req, raw_path, NULL, req_user, sizeof(req_user), &req_role)) {
+            if (remote_locked) {
+                send_json_ex(cfd, 403, "Forbidden", NULL,
+                             "{\"ok\":false,\"remote_locked\":true,\"error\":\"Remote access is locked until password protection is enabled from the local network (LAN).\"}");
+            } else if (!dvbt_auth_check_request_role_ex(req, raw_path, peer_ip, NULL, req_user, sizeof(req_user), &req_role)) {
                 send_json_ex(cfd, 401, "Unauthorized", NULL, "{\"ok\":false,\"auth_required\":true,\"error\":\"Authentication required\"}");
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/auth/users") == 0) {
                 if (req_role < DVBT_ROLE_ADMIN) {
@@ -5105,7 +5180,7 @@ int main(int argc, char** argv) {
                     send_json_ex(cfd, 502, "Bad Gateway", NULL, "{\"ok\":false,\"error\":\"Maia SDR proxy busy or offline\"}");
                 }
             } else if (strncmp(path, "/rx/", 4) == 0 || strcmp(path, "/rx") == 0) {
-                if (launch_rx_proxy(cfd, &g_tx, method, raw_path, req, hdr_end, body, body_len, client_ip)) {
+                if (launch_rx_proxy(cfd, &g_tx, method, raw_path, req, hdr_end, body, body_len, client_ip, is_cf)) {
                     continue; // cfd now owned by rx_proxy_thread
                 }
                 send_json_ex(cfd, 502, "Bad Gateway", NULL, "{\"ok\":false,\"error\":\"RX proxy busy or offline\"}");

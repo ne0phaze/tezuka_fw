@@ -334,7 +334,7 @@ function App() {
     setStartupAppState(nextApp);
   };
   const [collapsed, setCollapsed] = useA(false);
-  const [auth, setAuth] = useA({ checked: false, enabled: false, allowRegister: true, authenticated: false, unreachable: false, viaCf: false, username: "", role: "admin", callsign: "", pendingCallsign: "", pendingCount: 0 });
+  const [auth, setAuth] = useA({ checked: false, enabled: false, allowRegister: true, authenticated: false, unreachable: false, remoteLocked: false, viaCf: false, username: "", role: "admin", callsign: "", pendingCallsign: "", pendingCount: 0 });
   const [devOp, setDevOp] = useA({ loaded: false, configured: true, name: "", callsign: "", locator: "" });
   const [weakKeyModal, setWeakKeyModal] = useA({ open: false, reason: "", code: "", key: "", generated: false, busy: false, copied: false, err: "" });
   const d = useLiveData(!singlePort);
@@ -361,33 +361,35 @@ function App() {
       .then((r) => (r.ok ? r.json() : null))
       .then((a) => {
         if (a && a.ok) {
+          const isRemoteLocked = !!a.remote_locked || (!a.enabled && (!a.authenticated || !!a.via_cf || !isPrivateHost));
           setAuth({
             checked: true,
             enabled: !!a.enabled,
             allowRegister: a.allow_register !== false,
-            authenticated: !!a.authenticated,
+            authenticated: isRemoteLocked ? false : !!a.authenticated,
             unreachable: false,
-            viaCf: !!a.via_cf,
+            remoteLocked: isRemoteLocked,
+            viaCf: !!a.via_cf || !isPrivateHost,
             username: a.username || "",
-            role: a.role || "admin",
-            callsign: a.callsign || "",
-            pendingCallsign: a.pending_callsign || "",
-            pendingCount: Number(a.pending_count || 0),
+            role: isRemoteLocked ? "none" : (a.role || "admin"),
+            callsign: isRemoteLocked ? "" : (a.callsign || ""),
+            pendingCallsign: isRemoteLocked ? "" : (a.pending_callsign || ""),
+            pendingCount: isRemoteLocked ? 0 : Number(a.pending_count || 0),
           });
-          if (a.authenticated) loadOperator();
+          if (!isRemoteLocked && a.authenticated) loadOperator();
         } else if (isPrivateHost) {
-          setAuth({ checked: true, enabled: false, allowRegister: true, authenticated: true, unreachable: false, viaCf: false, username: "", role: "admin", callsign: "", pendingCallsign: "", pendingCount: 0 });
+          setAuth({ checked: true, enabled: false, allowRegister: true, authenticated: true, unreachable: false, remoteLocked: false, viaCf: false, username: "", role: "admin", callsign: "", pendingCallsign: "", pendingCount: 0 });
           loadOperator();
         } else {
-          setAuth({ checked: true, enabled: true, allowRegister: true, authenticated: false, unreachable: true, viaCf: true, username: "", role: "none", callsign: "", pendingCallsign: "", pendingCount: 0 });
+          setAuth({ checked: true, enabled: true, allowRegister: true, authenticated: false, unreachable: true, remoteLocked: false, viaCf: true, username: "", role: "none", callsign: "", pendingCallsign: "", pendingCount: 0 });
         }
       })
       .catch(() => {
         if (isPrivateHost) {
-          setAuth({ checked: true, enabled: false, allowRegister: true, authenticated: true, unreachable: false, viaCf: false, username: "", role: "admin", callsign: "", pendingCallsign: "", pendingCount: 0 });
+          setAuth({ checked: true, enabled: false, allowRegister: true, authenticated: true, unreachable: false, remoteLocked: false, viaCf: false, username: "", role: "admin", callsign: "", pendingCallsign: "", pendingCount: 0 });
           loadOperator();
         } else {
-          setAuth({ checked: true, enabled: true, allowRegister: true, authenticated: false, unreachable: true, viaCf: true, username: "", role: "none", callsign: "", pendingCallsign: "", pendingCount: 0 });
+          setAuth({ checked: true, enabled: true, allowRegister: true, authenticated: false, unreachable: true, remoteLocked: false, viaCf: true, username: "", role: "none", callsign: "", pendingCallsign: "", pendingCount: 0 });
         }
       });
   };
@@ -647,6 +649,24 @@ function App() {
             Could not reach the station service. Verify the device is online and try again.
           </p>
           <button className="btn primary" onClick={() => location.reload()}>Retry</button>
+        </div>
+      </div>
+    );
+  }
+
+  if (auth.remoteLocked) {
+    return (
+      <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", padding: 20, background: "var(--bg)" }}>
+        <div style={{ width: "100%", maxWidth: 460, background: "var(--panel)", border: "1px solid rgba(255,90,90,0.45)", borderRadius: 12, padding: 24, boxShadow: "0 12px 32px rgba(0,0,0,0.45)" }}>
+          <div style={{ marginBottom: 10 }}><Pill tone="bad" dot>Remote Access Locked</Pill></div>
+          <h2 style={{ margin: "0 0 8px", fontSize: "1.05rem" }}>Password Setup Required on LAN</h2>
+          <p className="dim" style={{ margin: "0 0 12px", fontSize: "0.86rem", lineHeight: 1.5 }}>
+            Password protection is not yet enabled on this LibreSDR. Remote access (Cloudflare Tunnel / reverse proxy / internet) is automatically blocked on fresh installs.
+          </p>
+          <p className="dim" style={{ margin: "0 0 16px", fontSize: "0.84rem", lineHeight: 1.5 }}>
+            Connect from your <b>local network (LAN)</b>, open <b>Operator → Access Control &amp; Account Review</b>, enable password protection, and then reload this page.
+          </p>
+          <button className="btn primary" onClick={() => location.reload()}>Reload</button>
         </div>
       </div>
     );
