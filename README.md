@@ -81,7 +81,7 @@ Fresh builds ship with **no hardcoded regional or repeater frequencies** — add
 - **Dual persistence:** Pills are stored both on the SDR (`/boot/dvbt/presets.json` via `GET`/`POST /api/presets`) and locally in your browser (`localStorage`) / desktop app (`dvbt_cam.json`), syncing automatically across devices and surviving SD card reflashes.
 - **Optional SD build pre-seeding:** For personal SD builds, pass `--presets my_presets.json` to `scripts/build_sd_release.py` to bake `sdimg/dvbt/presets.json` directly onto the card.
 
-*(FPGA v7 executes **full Hardware RX FEC and Hardware TX FEC in the XC7Z020 PL** — freeing the Cortex-A9 cores to sustain **32 simultaneous viewers / 144.6 Mbps LAN HTTP & 139.2 Mbps Cloudflare TLS 1.3** — and adds **in-line RX scattered-pilot smoothing** plus **1× full-rate 3–8 MHz TX** alongside 1–8 MHz BW, FEC `1/2`–`7/8`, GI `1/32`–`1/4`, and **QPSK / 16-QAM / 64-QAM** TX.)*
+*(FPGA v8 executes **4-bit Hardware RX FEC and 1-clock SDP Hardware TX FEC in the XC7Z020 PL** — freeing the Cortex-A9 cores to sustain **32 simultaneous viewers / 144.6 Mbps LAN HTTP & 139.2 Mbps Cloudflare TLS 1.3** — and adds circular `cp_backoff` across GI `1/32`–`1/4`, **selectable in-line RX scattered-pilot smoothing (`Off / 3 / 5 / 7 taps`)**, **20-DSP folded TX FIR**, **1× full-rate 3–8 MHz 64-QAM 7/8 TX**, variable **0.5–16 MHz RX BW**, FEC `1/2`–`7/8`, and **QPSK / 16-QAM / 64-QAM** TX.)*
 
 ## Updating an Existing Tezuka Install
 
@@ -93,7 +93,7 @@ cd tezuka_fw
 ./install.sh
 ```
 
-Backs up `/boot/system_top.bin.orig`, verifies SHA-256 checksums, flashes the board's FPGA v7 bitstream (`system_top_v7.bin` or `system_top_v7_plutoskyr2.bin`), installs `fpga_util.json`, daemons, web UIs, and WASM 1-slice worker, and reboots with TX muted.
+Backs up `/boot/system_top.bin.orig`, verifies SHA-256 checksums, flashes the board's FPGA v8 bitstream (`system_top_v8.bin` or `system_top_v8_plutoskyr2.bin`), installs `fpga_util*.json`, daemons, web UIs, and WASM H.264/MP2 workers, and reboots with TX muted.
 
 ## Pluto+ (Transmit Only)
 
@@ -108,7 +108,7 @@ make arm
 
 ## PlutoSky R2 (Receive + Transmit)
 
-A **PlutoSky R2 (Zynq-7020 / AD9361)** running Tezuka from microSD gets the same FPGA v7 DVB-T **RX + TX** cores as the LibreSDR (the upstream DVB-S2 modulator is disabled to make room) and the full DVB-T feature set. `./install.sh` detects the board and installs its own bitstream (`firmware/system_top_v7_plutoskyr2.bin`, with `fpga_util_plutoskyr2.json`) together with the same daemons, dashboard, SSDP, and test cards as on the LibreSDR. The upstream 10 MHz reference controller (ADF4001) keeps working.
+A **PlutoSky R2 (Zynq-7020 / AD9361)** running Tezuka from microSD gets the same **FPGA v8** DVB-T **RX + TX** cores as the LibreSDR (the upstream DVB-S2 modulator is disabled to make room) and the full DVB-T feature set. `./install.sh` detects the board and installs its own bitstream (`firmware/system_top_v8_plutoskyr2.bin`, with `fpga_util_plutoskyr2.json`) together with the same daemons, dashboard, SSDP, and test cards as on the LibreSDR. The upstream 10 MHz reference controller (ADF4001) keeps working.
 
 To rebuild the bitstream: `BOARD=plutoskyr2 ./scripts/build_bitstream.sh ../maia-sdr` (output in `build/bitstream-plutoskyr2/`).
 
@@ -122,14 +122,13 @@ On boards fitted with the always-on PA, the boot hook mutes both TX ports (`-89 
 
 | Path | Description |
 |---|---|
-| `rtl/` | FPGA v7 2K DVB-T RX (`0x43C30000`, RX1/RX2 + **HW RX FEC** + pilot smoothing) and TX (`0x43C40000`, QPSK/16-QAM/64-QAM, TX1/TX2 + **HW TX FEC** + 1× full-rate 3–8 MHz TX) Verilog RTL |
+| `rtl/` | FPGA v8 2K DVB-T RX (`0x43C30000`, RX1/RX2 + **4-bit HW RX FEC** + circular `cp_backoff` + selectable pilot smoothing) and TX (`0x43C40000`, QPSK/16-QAM/64-QAM, TX1/TX2 + **1-clock SDP HW TX FEC** + 20-DSP TX FIR + 1× full-rate 3–8 MHz TX) Verilog RTL |
 | `vivado/` | Block-design Tcl hooks (`integrate_dvbt_rx.tcl`, `integrate_dvbt_tx.tcl`), CDC (`dvbt_cdc.xdc`), and multicycle timing (`dvbt_timing.xdc`) |
-| `sw/` | Static ARM NEON daemons (`dvbt_rx_daemon.c`, `dvbt_tx_daemon.c`, `dvbt_ssdpd.c`), repeater MPTS mux (`dvbt_mux.h`, `dvbt_si.h`), WASM 1-slice H.264 source (`sw/wasm_h264/`), `dvbt_cam.py`, and `deploy_to_libresdr.sh` |
+| `sw/` | Static ARM NEON daemons (`dvbt_rx_daemon.c`, `dvbt_tx_daemon.c`, `dvbt_ssdpd.c`), repeater MPTS mux (`dvbt_mux.h`, `dvbt_si.h`), WASM 1-slice H.264 (`sw/wasm_h264/`) & WASM MP2 (`sw/wasm_mp2/`) sources, `dvbt_cam.py`, and `deploy_to_libresdr.sh` |
 | `app/dvbt_cam_rs/` | Official pure-Rust standalone desktop webcam app (Linux x64 & Windows x64, zero external crates, GPU Chrome/Edge `--app=`, V4L2/DirectShow + OBSBOT XU) |
-| `app/dvbt_cam/` | Legacy C++20 desktop webcam app source (superseded by `app/dvbt_cam_rs/`) |
-| `web/` | On-board DVB-T RX/TX/Webcam UIs (`index.html`, `tx_standalone.html`, `webcam_browser.html`, `h264_1slice_worker.js`, `h264_1slice.wasm`, `webcam.html`) and DVB-T Tezuka Dashboard (`web/dashboard/`) |
+| `web/` | On-board DVB-T RX/TX/Webcam UIs (`index.html`, `tx_standalone.html`, `webcam_browser.html`, `h264_1slice_worker.js`, `h264_1slice.wasm`, `mp2_enc.wasm`, `webcam.html`) and DVB-T Tezuka Dashboard (`web/dashboard/`) |
 | `scripts/` | Host setup, Vivado bitstream builder (`build_bitstream.sh`), PL utilization JSON generator (`fpga_util_json.py`), CI/bench tooling (`scripts/ci/`), and SD card zip packager (`build_sd_release.py`) |
-| `firmware/` | Prebuilt LibreSDR & PlutoSky R2 deployment artifacts (`system_top_v7.bin`, `system_top_v7_plutoskyr2.bin`, `fpga_util*.json`, ARM daemons, SD test cards, `SHA256SUMS.txt`) used by `install.sh` & `build_sd_release.py` |
+| `firmware/` | Prebuilt LibreSDR & PlutoSky R2 deployment artifacts (`system_top_v8.bin`, `system_top_v8_plutoskyr2.bin`, `fpga_util*.json`, ARM daemons, SD test cards, `SHA256SUMS.txt`) used by `install.sh` & `build_sd_release.py` |
 | `sim/` | Verilator RX/TX/FEC/QAM testbenches (`tb_dvbt_rx_axi.cpp`, `tb_dvbt_rx_fec.cpp`, `tb_dvbt_rx_rs204.cpp`, `tb_dvbt_tx_fec.cpp`, `tb_dvbt_tx_qam.cpp`, `tb_mux.c`) and multi-viewer load simulator (`load_sim.py`) |
 | `tools/` | On-board hardware tester (`board_test.py`), link/latency/IQ/SI measurement tools, repeater color calibration scripts, SSDP discovery (`dvbt_discover.py`), plus upstream Tezuka utilities |
 | `docs/` | [API Reference](docs/API.md), [Repeater Mux](docs/mux.md), [CI & Bench](docs/ci.md), [Perf Baseline](docs/perf_baseline.md), [Vivado Build Guide](docs/vivado_integration.md), [HDL Map](docs/tezuka_hdl_map.md), [Architecture](docs/ARCHITECTURE.md) |

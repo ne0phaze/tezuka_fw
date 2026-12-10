@@ -411,7 +411,7 @@ def main() -> int:
     out_zip = os.path.abspath(argv[1]) if len(argv) >= 2 else os.path.join(root_dir, default_zip)
     rel_dir = os.path.join(root_dir, "firmware")
 
-    bitstream_name = "system_top_v7_plutoskyr2.bin" if board == "plutoskyr2" else "system_top_v8.bin"
+    bitstream_name = "system_top_v8_plutoskyr2.bin" if board == "plutoskyr2" else "system_top_v8.bin"
     fpga_util_name = "fpga_util_plutoskyr2.json" if board == "plutoskyr2" else "fpga_util.json"
 
     for req in [
