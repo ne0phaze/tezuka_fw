@@ -112,7 +112,7 @@ module dvbt_tx_axi #(
 
     localparam [31:0] CORE_MAGIC = 32'h4456_5458; // "DVTX"
     // bit5 = 1x full rate (bit-reversed IFFT + 4-symbol pipeline): 3..8 MHz channels
-    localparam [31:0] CAP_VER    = ((ENABLE_HW_FEC != 0) ? 32'h0006_001F : 32'h0005_000F) | 32'h0000_0020;
+    localparam [31:0] CAP_VER    = ((ENABLE_HW_FEC != 0) ? 32'h0008_005F : 32'h0008_000F) | 32'h0000_0020;
 
     // ------------------------------------------------------------------------
     // AXI4-Lite Control Registers (s_axi_aclk domain)

@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 
 // ============================================================================
-// DVB-T RX FEC Stage 2: Compact K=7 64-State 3-bit Soft-Decision Viterbi
+// DVB-T RX FEC Stage 2: Compact K=7 64-State 4-bit Soft-Decision Viterbi
 // ============================================================================
 // Polynomials (ETSI EN 300 744 Section 4.3.3):
 //   G1 = 171_oct (7'h79, X)
@@ -9,13 +9,15 @@
 //
 // Features:
 //   - 1 mother rate-1/2 pair per clock sustained (0%..100% duty cycle)
+//   - 4-bit soft decisions [0..15] (+0.25-0.6 dB gain over 3-bit, esp. multipath)
 //   - Unbiased erasure support (in_ex == 1 -> X contributes 0 to both 0 and 1)
-//   - Overflow/underflow-free 8-bit path metric normalization: subtracts 64
-//     from all 64 states whenever all pm[s] >= 64 (max spread <= 6*14 = 84,
-//     so pm[s] stays strictly in [0..161], zero global min-tree needed!)
+//   - Overflow/underflow-free 9-bit path metric normalization: subtracts 128
+//     from all 64 states whenever all pm[s] >= 128 (max spread <= 6*30 = 180,
+//     so pm[s] stays strictly in [0..337] < 512, zero global min-tree needed!)
+//   - argmax_s(pm[s]) traceback start evaluated on blk_done_r (adds ~12-15
+//     effective steps of convergence depth on Rate 2/3 deep fades)
 //   - Zero-stall 2-BRAM pipelined traceback (TB=64 warmup + BLK=64 decode)
 //     using 2 x RAMB36E1 (512 x 64 SDP) + 2 x 64-bit ping-pong output LIFOs
-//   - Zero DSP48 slices, ~1,600 LUTs total
 // ============================================================================
 
 module dvbt_rx_viterbi (
@@ -24,8 +26,8 @@ module dvbt_rx_viterbi (
     input  wire       flush,
 
     input  wire       in_valid,
-    input  wire [2:0] in_ux,
-    input  wire [2:0] in_uy,
+    input  wire [3:0] in_ux,
+    input  wire [3:0] in_uy,
     input  wire       in_ex,
 
     output reg        out_valid,
@@ -33,17 +35,17 @@ module dvbt_rx_viterbi (
 );
 
     // ------------------------------------------------------------------------
-    // 1. Shared 4-Entry Branch Metric Unit (maximizing metric, range 0..14)
+    // 1. Shared 4-Entry Branch Metric Unit (maximizing metric, range 0..30)
     // ------------------------------------------------------------------------
-    wire [3:0] mx0 = in_ex ? 4'd0 : {1'b0, in_ux};
-    wire [3:0] mx1 = in_ex ? 4'd0 : {1'b0, (in_ux ^ 3'd7)};
-    wire [3:0] my0 = {1'b0, in_uy};
-    wire [3:0] my1 = {1'b0, (in_uy ^ 3'd7)};
+    wire [4:0] mx0 = in_ex ? 5'd0 : {1'b0, in_ux};
+    wire [4:0] mx1 = in_ex ? 5'd0 : {1'b0, (in_ux ^ 4'd15)};
+    wire [4:0] my0 = {1'b0, in_uy};
+    wire [4:0] my1 = {1'b0, (in_uy ^ 4'd15)};
 
-    wire [3:0] bm0 = mx0 + my0; // ox=0, oy=0
-    wire [3:0] bm1 = mx1 + my0; // ox=1, oy=0
-    wire [3:0] bm2 = mx0 + my1; // ox=0, oy=1
-    wire [3:0] bm3 = mx1 + my1; // ox=1, oy=1
+    wire [4:0] bm0 = mx0 + my0; // ox=0, oy=0
+    wire [4:0] bm1 = mx1 + my0; // ox=1, oy=0
+    wire [4:0] bm2 = mx0 + my1; // ox=0, oy=1
+    wire [4:0] bm3 = mx1 + my1; // ox=1, oy=1
 
     // Precomputed (oy<<1)|ox for even transition reg = 2*j (j = 0..31)
     // Matches sw/dvbt_rx_daemon.c viterbi_init_tables() identically:
@@ -61,51 +63,89 @@ module dvbt_rx_viterbi (
     endfunction
 
     // ------------------------------------------------------------------------
-    // 2. 64-State Path Metrics & 32 Radix-2 Butterflies
+    // 2. 64-State Path Metrics & 32 Radix-2 Butterflies (9-bit, range 0..337)
     // ------------------------------------------------------------------------
-    reg  [7:0] pm [0:63];
-    wire [7:0] next_pm [0:63];
+    reg  [8:0] pm [0:63];
+    wire [8:0] next_pm [0:63];
     wire [63:0] surv_word;
 
-    // Overflow-free normalization: subtract 64 whenever ALL 64 states >= 64
-    wire [63:0] ge64_vec;
+    // Overflow-free normalization: subtract 128 whenever ALL 64 states >= 128
+    wire [63:0] ge128_vec;
     genvar gs;
     generate
-        for (gs = 0; gs < 64; gs = gs + 1) begin : gen_ge64
-            assign ge64_vec[gs] = pm[gs][7] | pm[gs][6];
+        for (gs = 0; gs < 64; gs = gs + 1) begin : gen_ge128
+            assign ge128_vec[gs] = pm[gs][8] | pm[gs][7];
         end
     endgenerate
-    wire norm_sub64 = &ge64_vec;
+    wire norm_sub128 = &ge128_vec;
 
     genvar gj;
     generate
         for (gj = 0; gj < 32; gj = gj + 1) begin : gen_bfly
             localparam [1:0] IDX = bm_idx_fn(gj[4:0]);
-            wire [3:0] bp = (IDX == 2'd0) ? bm0 :
+            wire [4:0] bp = (IDX == 2'd0) ? bm0 :
                             (IDX == 2'd1) ? bm1 :
                             (IDX == 2'd2) ? bm2 : bm3;
-            wire [3:0] bn = (IDX == 2'd0) ? bm3 :
+            wire [4:0] bn = (IDX == 2'd0) ? bm3 :
                             (IDX == 2'd1) ? bm2 :
                             (IDX == 2'd2) ? bm1 : bm0;
 
-            wire [7:0] pe_raw = pm[2 * gj];
-            wire [7:0] po_raw = pm[2 * gj + 1];
-            wire [7:0] pe = norm_sub64 ? {pe_raw[7:6] - 2'b01, pe_raw[5:0]} : pe_raw;
-            wire [7:0] po = norm_sub64 ? {po_raw[7:6] - 2'b01, po_raw[5:0]} : po_raw;
+            wire [8:0] pe_raw = pm[2 * gj];
+            wire [8:0] po_raw = pm[2 * gj + 1];
+            wire [8:0] pe = norm_sub128 ? {pe_raw[8:7] - 2'b01, pe_raw[6:0]} : pe_raw;
+            wire [8:0] po = norm_sub128 ? {po_raw[8:7] - 2'b01, po_raw[6:0]} : po_raw;
 
-            wire [7:0] m0 = pe + {4'd0, bp};
-            wire [7:0] m1 = po + {4'd0, bn};
+            wire [8:0] m0 = pe + {4'd0, bp};
+            wire [8:0] m1 = po + {4'd0, bn};
             wire       s0 = (m1 > m0);
             assign next_pm[gj]      = s0 ? m1 : m0;
             assign surv_word[gj]    = s0;
 
-            wire [7:0] m2 = pe + {4'd0, bn};
-            wire [7:0] m3 = po + {4'd0, bp};
+            wire [8:0] m2 = pe + {4'd0, bn};
+            wire [8:0] m3 = po + {4'd0, bp};
             wire       s1 = (m3 > m2);
             assign next_pm[gj + 32]   = s1 ? m3 : m2;
             assign surv_word[gj + 32] = s1;
         end
     endgenerate
+
+    // Explicit 6-level balanced binary tree for argmax_s(pm[s]) (~7 ns, NOT a 63-stage chain!)
+    wire [8:0] am_v1 [0:31]; wire [5:0] am_i1 [0:31];
+    wire [8:0] am_v2 [0:15]; wire [5:0] am_i2 [0:15];
+    wire [8:0] am_v3 [0:7];  wire [5:0] am_i3 [0:7];
+    wire [8:0] am_v4 [0:3];  wire [5:0] am_i4 [0:3];
+    wire [8:0] am_v5 [0:1];  wire [5:0] am_i5 [0:1];
+    genvar ga;
+    generate
+        for (ga = 0; ga < 32; ga = ga + 1) begin : gen_am1
+            localparam [5:0] IA = 2 * ga;
+            localparam [5:0] IB = 2 * ga + 1;
+            wire gt = (pm[2 * ga + 1] > pm[2 * ga]);
+            assign am_v1[ga] = gt ? pm[2 * ga + 1] : pm[2 * ga];
+            assign am_i1[ga] = gt ? IB : IA;
+        end
+        for (ga = 0; ga < 16; ga = ga + 1) begin : gen_am2
+            wire gt = (am_v1[2 * ga + 1] > am_v1[2 * ga]);
+            assign am_v2[ga] = gt ? am_v1[2 * ga + 1] : am_v1[2 * ga];
+            assign am_i2[ga] = gt ? am_i1[2 * ga + 1] : am_i1[2 * ga];
+        end
+        for (ga = 0; ga < 8; ga = ga + 1) begin : gen_am3
+            wire gt = (am_v2[2 * ga + 1] > am_v2[2 * ga]);
+            assign am_v3[ga] = gt ? am_v2[2 * ga + 1] : am_v2[2 * ga];
+            assign am_i3[ga] = gt ? am_i2[2 * ga + 1] : am_i2[2 * ga];
+        end
+        for (ga = 0; ga < 4; ga = ga + 1) begin : gen_am4
+            wire gt = (am_v3[2 * ga + 1] > am_v3[2 * ga]);
+            assign am_v4[ga] = gt ? am_v3[2 * ga + 1] : am_v3[2 * ga];
+            assign am_i4[ga] = gt ? am_i3[2 * ga + 1] : am_i3[2 * ga];
+        end
+        for (ga = 0; ga < 2; ga = ga + 1) begin : gen_am5
+            wire gt = (am_v4[2 * ga + 1] > am_v4[2 * ga]);
+            assign am_v5[ga] = gt ? am_v4[2 * ga + 1] : am_v4[2 * ga];
+            assign am_i5[ga] = gt ? am_i4[2 * ga + 1] : am_i4[2 * ga];
+        end
+    endgenerate
+    wire [5:0] best_pm_state = (am_v5[1] > am_v5[0]) ? am_i5[1] : am_i5[0];
 
     // ------------------------------------------------------------------------
     // 3. Dual 512x64 Survivor BRAMs (2 x RAMB36E1) for Concurrent TB & Decode
@@ -126,6 +166,7 @@ module dvbt_rx_viterbi (
     reg [5:0]  tb_data_cnt;
     reg        tb_data_can_dec;
     reg [8:0]  tb_data_end_addr;
+    reg [5:0]  tb_start_state;
     reg [5:0]  tb_state;
     reg [63:0] tb_q;
 
@@ -151,8 +192,8 @@ module dvbt_rx_viterbi (
     wire       tb_rd_en     = tb_start_now || tb_cont_now;
     wire [8:0] tb_rd_addr   = tb_start_now ? blk_end_addr_r : tb_issue_addr;
 
-    // TB combinational step from current BRAM output word
-    wire [5:0] tb_cur_s     = (tb_data_cnt == 6'd0) ? 6'd0 : tb_state;
+    // TB combinational step from current BRAM output word (starts at argmax pm[s])
+    wire [5:0] tb_cur_s     = (tb_data_cnt == 6'd0) ? tb_start_state : tb_state;
     wire [5:0] tb_next_s    = {tb_cur_s[4:0], tb_q[tb_cur_s]};
     wire       tb_finishing = tb_data_v && (tb_data_cnt == 6'd63);
 
@@ -185,7 +226,7 @@ module dvbt_rx_viterbi (
     always @(posedge clk) begin
         if (!rst_n || flush) begin
             for (si = 0; si < 64; si = si + 1) begin
-                pm[si] <= 8'd0;
+                pm[si] <= 9'd0;
             end
             wr_ptr           <= 9'd0;
             blk_done_r       <= 1'b0;
@@ -199,6 +240,7 @@ module dvbt_rx_viterbi (
             tb_data_cnt      <= 6'd0;
             tb_data_can_dec  <= 1'b0;
             tb_data_end_addr <= 9'd0;
+            tb_start_state   <= 6'd0;
             tb_state         <= 6'd0;
 
             dec_active       <= 1'b0;
@@ -240,6 +282,7 @@ module dvbt_rx_viterbi (
                 tb_data_cnt      <= 6'd0;
                 tb_data_can_dec  <= (blk_cnt >= 2'd2);
                 tb_data_end_addr <= blk_end_addr_r;
+                tb_start_state   <= best_pm_state;
             end else if (tb_cont_now) begin
                 tb_issue_cnt  <= tb_issue_cnt + 6'd1;
                 tb_issue_addr <= tb_issue_addr - 9'd1;

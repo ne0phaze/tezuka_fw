@@ -52,7 +52,7 @@ module dvbt_rx_fec (
     reg [15:0] search_pair_cnt;
 
     wire       dep_valid;
-    wire [2:0] dep_ux, dep_uy;
+    wire [3:0] dep_ux, dep_uy;
     wire       dep_ex;
 
     wire       vit_valid;

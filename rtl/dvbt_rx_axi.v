@@ -46,7 +46,8 @@
 module dvbt_rx_axi #(
     parameter integer C_S_AXI_ADDR_WIDTH = 6,
     parameter integer C_S_AXI_DATA_WIDTH = 32,
-    parameter integer ENABLE_HW_FEC      = 1
+    parameter integer ENABLE_HW_FEC      = 1,
+    parameter integer FFT_IN_BITREV      = 0
 ) (
     // AXI4-Lite Slave Interface (100 MHz FCLK_CLK0 domain)
     input  wire                          s_axi_aclk,
@@ -104,7 +105,7 @@ module dvbt_rx_axi #(
 );
 
     localparam [31:0] CORE_MAGIC = 32'h4456_4254; // "DVBT"
-    localparam [31:0] CAP_VER    = (ENABLE_HW_FEC != 0) ? 32'h0006_0007 : 32'h0004_0003;
+    localparam [31:0] CAP_VER    = (ENABLE_HW_FEC != 0) ? 32'h0008_000F : 32'h0008_000B;
 
     // ------------------------------------------------------------------------
     // AXI4-Lite Control Registers (s_axi_aclk domain)
@@ -383,7 +384,8 @@ module dvbt_rx_axi #(
     wire signed [15:0] core_im_in = sel2 ? im2_in : im_in;
 
     dvbt_rx_core #(
-        .ENABLE_HW_FEC(ENABLE_HW_FEC)
+        .ENABLE_HW_FEC (ENABLE_HW_FEC),
+        .FFT_IN_BITREV (FFT_IN_BITREV)
     ) u_dvbt_rx_core (
         .clk               (iq_clk),
         .rst_n             (iq_rst_n && !iq_soft_rst),

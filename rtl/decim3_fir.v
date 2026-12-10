@@ -7,8 +7,8 @@
 // 2.285714 MSPS (2 MHz DVB-T channel) in hardware so RX BW switching NEVER
 // touches the shared AD9363A BBPLL sampling_frequency during full-duplex TX!
 //
-// Passband [0 .. 0.952 MHz] (1705 active 2K carriers): +/- 0.065 dB ripple
-// Stopband [1.334 .. 3.429 MHz] (alias band)         : -42.5 dB attenuation
+// Passband [0 .. 0.952 MHz] (1705 active 2K carriers): +0.00 / +0.36 dB ripple
+// Stopband [1.334 .. 3.429 MHz] (alias band)         : -51.3 dB attenuation
 // Architecture: 3-phase folded symmetric MAC (7 DSP48E1 I + 7 DSP48E1 Q = 14)
 //   - decim3_en == 0: zero-latency combinational bypass (1x @ 6.857 MSPS)
 //   - decim3_en == 1: 41-tap symmetric FIR, emits 1 sample per 3 in_valid
@@ -28,28 +28,28 @@ module decim3_fir (
     output wire signed [15:0] out_q
 );
 
-    // 21 unique Q15 symmetric coefficients (sum of all 41 taps == 32768 exact)
-    localparam signed [15:0] C0  =  16'sd102;
-    localparam signed [15:0] C1  =  16'sd194;
-    localparam signed [15:0] C2  = -16'sd42;
-    localparam signed [15:0] C3  = -16'sd172;
-    localparam signed [15:0] C4  = -16'sd237;
-    localparam signed [15:0] C5  =  16'sd11;
-    localparam signed [15:0] C6  =  16'sd331;
-    localparam signed [15:0] C7  =  16'sd390;
-    localparam signed [15:0] C8  = -16'sd9;
-    localparam signed [15:0] C9  = -16'sd554;
-    localparam signed [15:0] C10 = -16'sd645;
-    localparam signed [15:0] C11 =  16'sd10;
-    localparam signed [15:0] C12 =  16'sd920;
-    localparam signed [15:0] C13 =  16'sd1092;
-    localparam signed [15:0] C14 = -16'sd11;
-    localparam signed [15:0] C15 = -16'sd1664;
-    localparam signed [15:0] C16 = -16'sd2127;
-    localparam signed [15:0] C17 =  16'sd12;
-    localparam signed [15:0] C18 =  16'sd4434;
-    localparam signed [15:0] C19 =  16'sd8933;
-    localparam signed [15:0] C20 =  16'sd10832;
+    // 21 unique Q15 symmetric coefficients (sum of all 41 taps == 32768 exact, -51.3 dB SB)
+    localparam signed [15:0] C0  =  16'sd48;
+    localparam signed [15:0] C1  = -16'sd46;
+    localparam signed [15:0] C2  = -16'sd182;
+    localparam signed [15:0] C3  = -16'sd272;
+    localparam signed [15:0] C4  = -16'sd171;
+    localparam signed [15:0] C5  =  16'sd121;
+    localparam signed [15:0] C6  =  16'sd372;
+    localparam signed [15:0] C7  =  16'sd287;
+    localparam signed [15:0] C8  = -16'sd170;
+    localparam signed [15:0] C9  = -16'sd619;
+    localparam signed [15:0] C10 = -16'sd535;
+    localparam signed [15:0] C11 =  16'sd206;
+    localparam signed [15:0] C12 =  16'sd1017;
+    localparam signed [15:0] C13 =  16'sd987;
+    localparam signed [15:0] C14 = -16'sd234;
+    localparam signed [15:0] C15 = -16'sd1804;
+    localparam signed [15:0] C16 = -16'sd2052;
+    localparam signed [15:0] C17 =  16'sd252;
+    localparam signed [15:0] C18 =  16'sd4672;
+    localparam signed [15:0] C19 =  16'sd9060;
+    localparam signed [15:0] C20 =  16'sd10894;
 
     // 41-sample I/Q shift registers
     reg signed [15:0] sr_i [0:40];
@@ -69,7 +69,13 @@ module decim3_fir (
     reg signed [32:0] prod_i [0:6];
     reg signed [32:0] prod_q [0:6];
 
-    // Stage 3: partial sum + 3-phase accumulator + round/saturate
+    // Stage 3: registered 7-product partial sum (breaks DSP->adder->acc critical path!)
+    reg               st3_valid;
+    reg [1:0]         st3_ph;
+    reg signed [36:0] psum_i_r;
+    reg signed [36:0] psum_q_r;
+
+    // Stage 4: 3-phase accumulator + round/saturate
     reg signed [36:0] acc_i;
     reg signed [36:0] acc_q;
     reg               fir_valid;
@@ -96,8 +102,8 @@ module decim3_fir (
         $signed({{4{prod_q[6][32]}}, prod_q[6]});
 
     /* verilator lint_off UNUSEDSIGNAL */
-    wire signed [36:0] tot_i_rnd = acc_i + psum_i + 37'sd16384;
-    wire signed [36:0] tot_q_rnd = acc_q + psum_q + 37'sd16384;
+    wire signed [36:0] tot_i_rnd = acc_i + psum_i_r + 37'sd16384;
+    wire signed [36:0] tot_q_rnd = acc_q + psum_q_r + 37'sd16384;
     /* verilator lint_on UNUSEDSIGNAL */
     wire signed [21:0] scaled_i  = tot_i_rnd[36:15];
     wire signed [21:0] scaled_q  = tot_q_rnd[36:15];
@@ -122,6 +128,10 @@ module decim3_fir (
             st1_ph    <= 2'd0;
             st2_valid <= 1'b0;
             st2_ph    <= 2'd0;
+            st3_valid <= 1'b0;
+            st3_ph    <= 2'd0;
+            psum_i_r  <= 37'sd0;
+            psum_q_r  <= 37'sd0;
             acc_i     <= 37'sd0;
             acc_q     <= 37'sd0;
             fir_valid <= 1'b0;
@@ -229,15 +239,23 @@ module decim3_fir (
                 end
             end
 
-            // Stage 3: Accumulate 3 phases & emit decimated IQ sample on phase 2
-            fir_valid <= 1'b0;
+            // Stage 3: Pipeline 7-product sum before accumulator
+            st3_valid <= st2_valid;
+            st3_ph    <= st2_ph;
             if (st2_valid) begin
-                if (st2_ph == 2'd0) begin
-                    acc_i <= psum_i;
-                    acc_q <= psum_q;
-                end else if (st2_ph == 2'd1) begin
-                    acc_i <= acc_i + psum_i;
-                    acc_q <= acc_q + psum_q;
+                psum_i_r <= psum_i;
+                psum_q_r <= psum_q;
+            end
+
+            // Stage 4: Accumulate 3 phases & emit decimated IQ sample on phase 2
+            fir_valid <= 1'b0;
+            if (st3_valid) begin
+                if (st3_ph == 2'd0) begin
+                    acc_i <= psum_i_r;
+                    acc_q <= psum_q_r;
+                end else if (st3_ph == 2'd1) begin
+                    acc_i <= acc_i + psum_i_r;
+                    acc_q <= acc_q + psum_q_r;
                 end else begin
                     fir_i     <= sat16(scaled_i);
                     fir_q     <= sat16(scaled_q);

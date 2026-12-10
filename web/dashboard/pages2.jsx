@@ -2457,6 +2457,9 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
           hw_rx_fir: Number(j.hw_rx_fir ?? -1),
           hw_tx_fir: Number(j.hw_tx_fir ?? -1),
           hw_clock_ok: j.hw_clock_ok !== false,
+          rf_mode_live: j.rf_mode_live || "",
+          rf_mode_uboot: j.rf_mode_uboot || "",
+          rf_mode_reboot_pending: !!j.rf_mode_reboot_pending,
           summary: j.summary || "",
         });
       }
@@ -2496,11 +2499,49 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
           hw_rx_fir: Number(j.hw_rx_fir ?? -1),
           hw_tx_fir: Number(j.hw_tx_fir ?? -1),
           hw_clock_ok: j.hw_clock_ok !== false,
+          rf_mode_live: j.rf_mode_live || "",
+          rf_mode_uboot: j.rf_mode_uboot || "",
+          rf_mode_reboot_pending: !!j.rf_mode_reboot_pending,
           summary: j.summary || "",
         });
         setSdrMsg(wantArmed
           ? "DVB-T RX & TX services re-armed and restored (6.857143 MSPS full-duplex)."
           : "DVB-T RX & TX disarmed and FPGA cores set to raw IQ bypass (0x43C30000=0, 0x43C40000=0). Ready for OnAir / external SDR software.");
+        loadAccessLog();
+      }
+    } catch (e) {
+      setSdrErr("Could not reach SDR admin service on :8089 / :8489.");
+    } finally {
+      setSdrBusy(false);
+    }
+  };
+  const setRfChannelMode = async (mode, rebootNow) => {
+    if (!hasApi || !canAdminSdr) return;
+    if (rebootNow && !window.confirm(`Switch U-Boot RF mode to ${mode.toUpperCase()} and reboot the LibreSDR now?`)) return;
+    setSdrBusy(true); setSdrMsg(""); setSdrErr("");
+    try {
+      const payload = mode ? { rf_mode: mode, reboot: !!rebootNow } : { reboot: true };
+      const r = await fetch(apiBase + "/api/admin/sdr_mode", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: authHdrs(),
+        body: JSON.stringify(payload),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) {
+        setSdrErr(j.error || `HTTP ${r.status}`);
+      } else {
+        if (j.rebooting || rebootNow) {
+          setSdrMsg("LibreSDR is rebooting... wait ~30 seconds and refresh.");
+        } else {
+          setSdrMode(prev => ({
+            ...prev,
+            rf_mode_live: j.rf_mode_live || prev.rf_mode_live,
+            rf_mode_uboot: j.rf_mode_uboot || mode,
+            rf_mode_reboot_pending: !!j.rf_mode_reboot_pending,
+          }));
+          setSdrMsg(`U-Boot mode set to ${mode.toUpperCase()}. Reboot the SDR for the new RF channel mode to take effect.`);
+        }
         loadAccessLog();
       }
     } catch (e) {
@@ -3534,6 +3575,31 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
                 )}
                 {!sdrMode.disarmed && sdrMode.hw_tx_fs_hz > 0 && (
                   <span>AD9363A Clock: <b style={{ color: sdrMode.hw_clock_ok ? "var(--ok)" : "var(--bad)" }}>RX {(sdrMode.hw_rx_fs_hz / 1e6).toFixed(3)} / TX {(sdrMode.hw_tx_fs_hz / 1e6).toFixed(3)} MSPS · FIR {sdrMode.hw_rx_fir > 0 || sdrMode.hw_tx_fir > 0 ? "ON" : "Off"}</b></span>
+                )}
+              </div>
+            )}
+            {sdrMode.loaded && (sdrMode.rf_mode_live || sdrMode.rf_mode_uboot) && (
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+                <span className="dim" style={{ fontSize: "0.82rem" }}>AD9363A RF Channels:</span>
+                <Pill tone={sdrMode.rf_mode_live === "2r2t" ? "ok" : "warn"} dot>
+                  Live: {(sdrMode.rf_mode_live || "?").toUpperCase()}
+                </Pill>
+                {sdrMode.rf_mode_reboot_pending && (
+                  <Pill tone="warn">U-Boot: {(sdrMode.rf_mode_uboot || "").toUpperCase()} (reboot pending)</Pill>
+                )}
+                {(sdrMode.rf_mode_uboot || sdrMode.rf_mode_live) !== "2r2t" ? (
+                  <button type="button" className="btn ghost sm" disabled={sdrBusy} onClick={() => setRfChannelMode("2r2t", true)}>
+                    Enable 2R2T (RX2/TX2) &amp; Reboot
+                  </button>
+                ) : (
+                  <button type="button" className="btn ghost sm" disabled={sdrBusy} onClick={() => setRfChannelMode("1r1t", true)}>
+                    Switch to 1R1T &amp; Reboot
+                  </button>
+                )}
+                {sdrMode.rf_mode_reboot_pending && (
+                  <button type="button" className="btn primary sm" disabled={sdrBusy} onClick={() => setRfChannelMode("", true)}>
+                    Reboot Now
+                  </button>
                 )}
               </div>
             )}

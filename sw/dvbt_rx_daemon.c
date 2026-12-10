@@ -261,13 +261,29 @@ static double g_cached_gain_db = 50.0;
 static volatile int g_cfg_seq = 0;
 static int g_rx_direct_dma = 0;
 
-static int ad9361_configure(double freq_mhz, int bw_mhz, const char* gain_mode, int gain_db) {
-    long fs_hz = 6857143L;
-    long bw_hz = 6500000L;
-    if (bw_mhz == 2)      { fs_hz = 2285714L; bw_hz = 2500000L; }
-    else if (bw_mhz == 4) { fs_hz = 4571429L; bw_hz = 4500000L; }
-    else if (bw_mhz == 7) { fs_hz = 8000000L; bw_hz = 7500000L; }
-    else if (bw_mhz == 8) { fs_hz = 9142857L; bw_hz = 8500000L; }
+static int sysfs_has_rx2(void) {
+    char sbuf[32];
+    if (sysfs_read_str("in_voltage0_rssi", sbuf, sizeof(sbuf)) != 0) return 1; // offline/remote: don't block
+    return (sysfs_read_str("in_voltage1_rssi", sbuf, sizeof(sbuf)) == 0) ? 1 : 0;
+}
+
+static int rx_bw_uses_decim3(double bw_mhz) {
+    return (bw_mhz <= 2.1) ? 1 : 0;
+}
+
+static int rx_bw_is_duplex(double bw_mhz) {
+    return (fabs(bw_mhz - 2.0) < 0.05 || fabs(bw_mhz - 6.0) < 0.05) ? 1 : 0;
+}
+
+static int ad9361_configure(double freq_mhz, double bw_mhz, const char* gain_mode, int gain_db) {
+    if (!(bw_mhz >= 0.5 && bw_mhz <= 16.0)) bw_mhz = 6.0;
+    int decim3 = rx_bw_uses_decim3(bw_mhz);
+    long fs_hz = rx_bw_is_duplex(bw_mhz)
+        ? 6857143L
+        : (long)(bw_mhz * (8000000.0 / 7.0) * (decim3 ? 3.0 : 1.0) + 0.5);
+    long bw_hz = (long)(bw_mhz * 1000000.0 + 500000.0);
+    if (bw_hz < 1000000L) bw_hz = 1000000L;
+    if (bw_hz > 18000000L) bw_hz = 18000000L;
 
     if (freq_mhz >= 70.0 && freq_mhz <= 6000.0) {
         long long freq_hz = (long long)(freq_mhz * 1e6 + 0.5);
@@ -289,7 +305,7 @@ static int ad9361_configure(double freq_mhz, int bw_mhz, const char* gain_mode, 
         // For 2 MHz and 6 MHz BW, keep shared AD9363A BBPLL sampling_frequency
         // PERMANENTLY LOCKED at 6.857143 MSPS and use FPGA CTRL[4] (3x Remez FIR
         // decimator) for 2 MHz so changing RX BW NEVER disturbs active TX!
-        long target_fs = (bw_mhz == 2 || bw_mhz == 6) ? 6857143L : fs_hz;
+        long target_fs = rx_bw_is_duplex(bw_mhz) ? 6857143L : fs_hz;
         g_cached_fs_hz = target_fs;
         long cur_fs = strtol(buf, NULL, 10);
         char fbuf[32];
@@ -359,8 +375,8 @@ static int ad9361_configure(double freq_mhz, int bw_mhz, const char* gain_mode, 
                 return -1;
             }
         }
-        int use_fixed_clk = (bw_mhz == 2 || bw_mhz == 6);
-        int decim = (bw_mhz == 2) ? 3 : 1;
+        int use_fixed_clk = rx_bw_is_duplex(bw_mhz);
+        int decim = decim3 ? 3 : 1;
         if (use_fixed_clk) {
             g_cached_fs_hz = 6857143L;
             snprintf(cmd, sizeof(cmd),
@@ -622,7 +638,8 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
     sysfs_cache_get(w, &freq_hz, &bw_hz, &fs_hz, gain_mode, sizeof(gain_mode),
                     &gain_db, &rssi_db, &net_lock_active);
     int rf_port = (g_rf_port == 2) ? 2 : 1;
-    int port_sel_ok = (w->fpga && w->fpga->regs && w->fpga->chan_sel_ok) ? 1 : 0;
+    int rx2_hw_ok = sysfs_has_rx2();
+    int port_sel_ok = (w->fpga && w->fpga->regs && w->fpga->chan_sel_ok && rx2_hw_ok) ? 1 : 0;
     int smooth_ok = (w->fpga && w->fpga->regs && w->fpga->smooth_ok) ? 1 : 0;
     // Pre-Viterbi BER over the window since the previous status call (>= 0.5 s), and the
     // QPSK SNR that gives it: BER = Q(sqrt(Es/N0)) -> Es/N0 by bisection on erfc.
@@ -713,14 +730,17 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
     const char* arch = hw_fec ? "FPGA-HW-FEC" : "Scalar-DualCore";
 #endif
 
+    double eff_fs_out = decim3 ? ((double)fs_hz / 3.0) : (double)fs_hz;
+    double cur_bw_mhz = eff_fs_out * 7.0 / 8000000.0;
+
     snprintf(out, out_sz,
              "{\"ok\":%s,\"error\":\"%s\",\"arch\":\"%s\",\"dma_mode\":\"%s\",\"net_lock\":%s,"
              "\"ts_locked\":%s,\"ok_pkts\":%llu,\"bad_pkts\":%llu,\"rs_fixes\":%llu,"
              "\"ts_mbps\":%.3f,\"fec_mbps\":%.2f,\"http_clients\":%d,"
              "\"stream_drops\":%llu,\"proc_cpu_pct\":%.1f,\"pipe_used\":%d,\"pipe_max\":%d,\"pipe_stalls\":%llu,"
-             "\"freq_hz\":%lld,\"bw_hz\":%ld,\"fs_hz\":%ld,\"fec_rate\":\"%s\","
+             "\"freq_hz\":%lld,\"bw_hz\":%ld,\"bw_mhz\":%.2f,\"fs_hz\":%ld,\"fec_rate\":\"%s\","
              "\"gain_mode\":\"%s\",\"gain_db\":%.2f,\"rssi_db\":%.2f,\"gi_sel\":%d,"
-             "\"rf_port\":%d,\"rf_port_select\":%s,\"pilot_smooth\":%d,\"pilot_smooth_select\":%s,"
+             "\"rf_port\":%d,\"rf_port_select\":%s,\"rx2_hw\":%s,\"pilot_smooth\":%d,\"pilot_smooth_select\":%s,"
              "\"soft_target\":%d,\"soft_gain\":%.3f,\"soft_mean\":%.1f,\"vit_bits\":%d,"
              "\"pre_vit_ber\":%.3e,\"snr_est_db\":%.1f,"
              "\"cpu\":{\"total_pct\":%.0f,\"main_pct\":%.0f,\"viterbi_pct\":%.0f,\"ber_pct\":%.0f,\"stage2_pct\":%.0f,\"ber_every\":%d},"
@@ -733,9 +753,9 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              (unsigned long long)okp, (unsigned long long)badp, (unsigned long long)rsf,
              ts_r, fec_r, ncli,
              (unsigned long long)drops_tot, cpu_p, p_used, p_max, (unsigned long long)p_st,
-             freq_hz, bw_hz, fs_hz, g_fec_rate_23 ? "2/3" : "1/2",
+             freq_hz, bw_hz, cur_bw_mhz, fs_hz, g_fec_rate_23 ? "2/3" : "1/2",
              gain_mode, gain_db, rssi_db, gi_s,
-             rf_port, port_sel_ok ? "true" : "false",
+             rf_port, port_sel_ok ? "true" : "false", rx2_hw_ok ? "true" : "false",
              smooth_taps, smooth_ok ? "true" : "false",
              g_soft_target, soft_gain_snap / 8.0, soft_mean_snap, g_vit_bits,
              ts_l ? cur_pv_ber : -1.0, ts_l ? snr_est : -99.0,
@@ -1124,12 +1144,12 @@ static void* http_worker_fn(void* arg) {
                     (void)parse_json_double(body, "gi_sel", &gi_d);
                     (void)parse_json_double(body, "gain_db", &gain_d);
                     (void)parse_json_str(body, "gain_mode", gmode, sizeof(gmode));
-                    int bw_i = (int)bw_d;
+                    if (!(bw_d >= 0.5 && bw_d <= 16.0)) bw_d = 6.0;
                     if (has_freq && (freq_mhz < 70.0 || freq_mhz > 6000.0)) {
                         send_rc = send_json_resp(cfd, 400, "Bad Request",
                                                  "{\"ok\":false,\"error\":\"Enter a valid RX frequency (70–6000 MHz).\"}",
                                                  keep_alive, 1);
-                    } else if (bw_i != 2 && bw_i != 6 && tx_lo_is_active()) {
+                    } else if (!rx_bw_is_duplex(bw_d) && tx_lo_is_active()) {
                         send_rc = send_json_resp(cfd, 409, "Conflict",
                                                  "{\"ok\":false,\"error\":\"Cannot change RX bandwidth away from 2/6 MHz while TX is active (shared 6.857143 MSPS clock).\"}",
                                                  keep_alive, 1);
@@ -1140,13 +1160,14 @@ static void* http_worker_fn(void* arg) {
                         double port_d = 0.0;
                         if (parse_json_double(body, "rf_port", &port_d) == 0 && (port_d == 1.0 || port_d == 2.0)) {
                             int want2 = (port_d == 2.0) ? 1 : 0;
-                            if (want2 && !(w->fpga && w->fpga->chan_sel_ok)) want2 = 0; // old bitstream: stay on RX1
+                            if (want2 && !(w->fpga && w->fpga->chan_sel_ok && sysfs_has_rx2())) want2 = 0; // old bitstream or 1r1t: stay on RX1
                             g_rf_port = want2 ? 2 : 1;
                             if (w->fpga) w->fpga->chan2 = want2;
                         }
                         double taps_d = 0.0;
                         if (parse_json_double(body, "pilot_smooth", &taps_d) == 0) {
                             int taps = (int)taps_d;
+                            if (taps == 0) taps = 1; // accept 0 or 1 for "off"
                             if (taps == 1 || taps == 3 || taps == 5 || taps == 7) {
                                 g_pilot_taps = taps;
                                 if (w->fpga && w->fpga->smooth_ok) w->fpga->sp_smooth = pilot_taps_to_sel(taps);
@@ -1164,13 +1185,13 @@ static void* http_worker_fn(void* arg) {
                             pthread_mutex_unlock(&g_soft_mtx);
                         }
                         int gi_sel = ((int)gi_d) & 3;
-                        int decim3 = (bw_i == 2) ? 1 : 0;
+                        int decim3 = rx_bw_uses_decim3(bw_d);
                         pthread_mutex_lock(&w->stats_lock);
                         w->gi_sel = gi_sel;
                         pthread_mutex_unlock(&w->stats_lock);
 
                         rx_park_for_reacquire(w->fpga, 0);
-                        int rc = ad9361_configure(freq_mhz, bw_i, gmode, (int)gain_d);
+                        int rc = ad9361_configure(freq_mhz, bw_d, gmode, (int)gain_d);
                         if (w->fpga && w->fpga->regs) {
                             fpga_apply_ctrl(w->fpga, gi_sel, decim3);
                         }
@@ -1181,7 +1202,7 @@ static void* http_worker_fn(void* arg) {
                         g_cfg_seq++;
                         {
                             char dt[96];
-                            snprintf(dt, sizeof(dt), "Tuned %.3f MHz (BW %d MHz, FEC %s)", freq_mhz, (int)bw_d, g_fec_rate_23 ? "2/3" : "1/2");
+                            snprintf(dt, sizeof(dt), "Tuned %.3f MHz (BW %.2f MHz, FEC %s)", freq_mhz, bw_d, g_fec_rate_23 ? "2/3" : "1/2");
                             dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "RX_TUNE", dt);
                         }
                         char jbuf[2048];

@@ -200,13 +200,17 @@ module dvbt_tx_fec (
     reg [7:0]  rs_rem [0:15];
 
     // Forney Interleaver: branch j=0 bypass; branches j=1..11 length j*17 (total 1122 B in 1 RAMB18E1)
+    // 1-clock Simple Dual-Port (SDP) BRAM: read branch b while writing delayed branch b-1
+    // (strictly disjoint address ranges -> zero collision, sustained 1.0 clk/byte for 1x 64-QAM 7/8!)
     (* ram_style = "block" *) reg [7:0] forney_mem [0:2047];
     reg [7:0]  f_ptr [1:11];
     reg [3:0]  f_branch; // 0..11
-    reg        f_phase;  // 0 = read/bypass, 1 = write + emit
+    reg        f_wr_en;
     reg [10:0] f_wr_addr;
     reg [7:0]  f_wr_data;
-    reg        f_was_prewarm;
+    reg        f_out_v;
+    reg        f_out_b0;
+    reg [7:0]  f_out_b0_d;
     reg [7:0]  f_rd_q;
 
     function [10:0] f_branch_base;
@@ -285,15 +289,15 @@ module dvbt_tx_fec (
     wire [7:0] rs_n15 = rs_rem[14] ^ gf_mul(rs_fb, 8'h3b);
 
     // ------------------------------------------------------------------------
-    // 3. Convolutional Encoder + Puncturer + 32-bit Coded Bit Queue
+    // 3. Convolutional Encoder + Puncturer + 48-bit Coded Bit Queue
     // ------------------------------------------------------------------------
-    reg        ibyte_v;
-    reg [7:0]  ibyte_d;
+    wire       ibyte_v = f_out_v;
+    wire [7:0] ibyte_d = f_out_b0 ? f_out_b0_d : f_rd_q;
     reg [5:0]  conv_st;
     reg [2:0]  punc_idx;
 
-    reg [31:0] bit_q;
-    reg [5:0]  bit_q_cnt; // 0..32
+    reg [47:0] bit_q;
+    reg [5:0]  bit_q_cnt; // 0..48
 
     wire [2:0] v_bits = (mod_sel == 2'b01) ? 3'd4 :
                         (mod_sel == 2'b10) ? 3'd6 : 3'd2;
@@ -339,11 +343,11 @@ module dvbt_tx_fec (
         endcase
     end
 
-    // Gate upstream byte step so bit_q never overflows 32 bits (max +16 bits per byte)
+    // Gate upstream byte step so 48-bit bit_q never overflows (up to +16 in-flight +16 next <= 48)
     wire       need_ts_byte = (pkt_pos < 8'd188);
     wire       src_ready    = prewarming || !need_ts_byte || have_in_byte;
-    wire       dst_ready    = prewarming || (bit_q_cnt <= 6'd16 && !ibyte_v);
-    wire       byte_step    = (f_phase == 1'b0) && src_ready && dst_ready;
+    wire       dst_ready    = prewarming || (bit_q_cnt <= 6'd16);
+    wire       byte_step    = src_ready && dst_ready;
 
     // Resync scan if misaligned on non-prewarm TS byte
     wire       need_resync  = !prewarming && need_ts_byte && have_in_byte && !ts_aligned && (next_in_byte != 8'h47);
@@ -351,11 +355,12 @@ module dvbt_tx_fec (
 
     wire       forney_do_rd = real_step && (f_branch != 4'd0);
 
-    // Reset-free Forney Single-Port BRAM (cycle 0 = read, cycle 1 = write)
+    // Reset-free Forney Simple Dual-Port BRAM (concurrent write branch b-1, read branch b)
     always @(posedge clk) begin
-        if (f_phase == 1'b1) begin
+        if (rst_n && f_wr_en) begin
             forney_mem[f_wr_addr] <= f_wr_data;
-        end else if (forney_do_rd) begin
+        end
+        if (forney_do_rd) begin
             f_rd_q <= forney_mem[cur_f_addr];
         end
     end
@@ -456,11 +461,11 @@ module dvbt_tx_fec (
     reg [4:0]  pack_bit_pos; // 0..30
     wire [5:0] pack_limit = (mod_sel == 2'b10) ? 6'd30 : 6'd32; // 64-QAM: 5x6=30b; QPSK/16-QAM: 32b
 
-    // Combinational next bit_q update
-    wire [31:0] bit_q_shifted = pop_carrier ? (bit_q >> v_bits) : bit_q;
+    // Combinational next 48-bit bit_q update
+    wire [47:0] bit_q_shifted = pop_carrier ? (bit_q >> v_bits) : bit_q;
     wire [5:0]  bit_q_after   = bit_q_cnt - (pop_carrier ? {3'd0, v_bits} : 6'd0);
-    wire [31:0] punc_shifted  = {16'd0, punc_out[15:0]} << bit_q_after[4:0];
-    wire [31:0] bit_q_next    = ibyte_v ? (bit_q_shifted | punc_shifted) : bit_q_shifted;
+    wire [47:0] punc_shifted  = {32'd0, punc_out[15:0]} << bit_q_after;
+    wire [47:0] bit_q_next    = ibyte_v ? (bit_q_shifted | punc_shifted) : bit_q_shifted;
     wire [5:0]  bit_q_cnt_nxt = bit_q_after + (ibyte_v ? {1'b0, punc_out[20:16]} : 6'd0);
 
     // Combinational byte-unpacker consume decision
@@ -491,16 +496,16 @@ module dvbt_tx_fec (
 
             for (i = 1; i <= 11; i = i + 1) f_ptr[i] <= 8'd0;
             f_branch        <= 4'd0;
-            f_phase         <= 1'b0;
+            f_wr_en         <= 1'b0;
             f_wr_addr       <= 11'd0;
             f_wr_data       <= 8'd0;
-            f_was_prewarm   <= 1'b1;
+            f_out_v         <= 1'b0;
+            f_out_b0        <= 1'b0;
+            f_out_b0_d      <= 8'd0;
 
-            ibyte_v         <= 1'b0;
-            ibyte_d         <= 8'd0;
             conv_st         <= 6'd0;
             punc_idx        <= 3'd0;
-            bit_q           <= 32'd0;
+            bit_q           <= 48'd0;
             bit_q_cnt       <= 6'd0;
 
             wr_bank         <= 1'b0;
@@ -546,13 +551,10 @@ module dvbt_tx_fec (
                 end
             end
 
-            // 2. PRBS + RS(204,188) + Forney Interleaver
-            ibyte_v <= 1'b0;
-            if (f_phase == 1'b1) begin
-                f_phase <= 1'b0;
-                ibyte_v <= !f_was_prewarm;
-                ibyte_d <= f_rd_q;
-            end else if (real_step) begin
+            // 2. PRBS + RS(204,188) + 1-Clock SDP Forney Interleaver
+            f_wr_en <= 1'b0;
+            f_out_v <= 1'b0;
+            if (real_step) begin
                 if (!prewarming && pkt_pos == 8'd0) begin
                     if (next_in_byte == 8'h47) ts_aligned <= 1'b1;
                 end
@@ -599,16 +601,17 @@ module dvbt_tx_fec (
                     end
                 end
 
-                // Forney step
+                // 1-clock pipelined SDP Forney step
+                f_out_v <= !prewarming;
                 if (f_branch == 4'd0) begin
-                    ibyte_v  <= !prewarming;
-                    ibyte_d  <= cw_byte;
-                    f_branch <= 4'd1;
+                    f_out_b0   <= 1'b1;
+                    f_out_b0_d <= cw_byte;
+                    f_branch   <= 4'd1;
                 end else begin
-                    f_wr_addr     <= cur_f_addr;
-                    f_wr_data     <= cw_byte;
-                    f_was_prewarm <= prewarming;
-                    f_phase       <= 1'b1;
+                    f_out_b0  <= 1'b0;
+                    f_wr_en   <= 1'b1;
+                    f_wr_addr <= cur_f_addr;
+                    f_wr_data <= cw_byte;
                     if (f_ptr[f_branch] == f_branch_last(f_branch))
                         f_ptr[f_branch] <= 8'd0;
                     else

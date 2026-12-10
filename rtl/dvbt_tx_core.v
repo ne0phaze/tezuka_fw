@@ -146,17 +146,17 @@ module dvbt_tx_core #(
     endfunction
 
     // ------------------------------------------------------------------------
-    // Stage 1: 512 x 32-bit Input Word FIFO (1x RAMB18E1; holds full 64-QAM sym)
+    // Stage 1: 1024 x 32-bit Input Word FIFO (1x RAMB36E1; holds >3 full 64-QAM syms)
     // ------------------------------------------------------------------------
-    (* ram_style = "block" *) reg [31:0] in_fifo [0:511];
-    reg [8:0]  fifo_wr_ptr;
-    reg [8:0]  fifo_rd_ptr;
-    reg [9:0]  fifo_cnt;
+    (* ram_style = "block" *) reg [31:0] in_fifo [0:1023];
+    reg [9:0]  fifo_wr_ptr;
+    reg [9:0]  fifo_rd_ptr;
+    reg [10:0] fifo_cnt;
     reg [31:0] fifo_rd_data;
 
     integer init_i;
     initial begin
-        for (init_i = 0; init_i < 512; init_i = init_i + 1)
+        for (init_i = 0; init_i < 1024; init_i = init_i + 1)
             in_fifo[init_i] = 32'd0;
     end
 
@@ -178,7 +178,7 @@ module dvbt_tx_core #(
                 .upack_rd_valid (upack_rd_valid),
                 .upack_i_in     (upack_i_in),
                 .upack_q_in     (upack_q_in),
-                .out_ready      (fifo_cnt < 10'd192), // 320 words headroom > max 304w 64-QAM sym
+                .out_ready      (fifo_cnt < 11'd640), // 384w headroom > 304w 64-QAM sym; holds 2 full 64-QAM syms concurrently!
                 .out_valid      (fec_word_valid),
                 .out_word       (fec_word_data)
             );
@@ -193,16 +193,16 @@ module dvbt_tx_core #(
         end
     endgenerate
 
-    wire        fifo_push    = core_rst_n && (use_hw_fec ? fec_word_valid : upack_rd_valid) && (fifo_cnt < 10'd511);
+    wire        fifo_push    = core_rst_n && (use_hw_fec ? fec_word_valid : upack_rd_valid) && (fifo_cnt < 11'd1023);
     wire [31:0] fifo_wr_word = use_hw_fec ? fec_word_data : {upack_q_in, upack_i_in};
     reg         fifo_pop;
 
     // Pull from DMA unpacker whenever FIFO (or HW TX FEC skid) has headroom
-    wire tx_upack_req = core_rst_n && (use_hw_fec ? fec_upack_req : (fifo_cnt < 10'd448));
+    wire tx_upack_req = core_rst_n && (use_hw_fec ? fec_upack_req : (fifo_cnt < 11'd960));
     assign upack_rd_en = enable ? tx_upack_req : dac_rd_req;
-    assign fifo_level  = fifo_cnt;
+    assign fifo_level  = fifo_cnt[10] ? 10'd1023 : fifo_cnt[9:0];
 
-    wire [8:0] fifo_rd_addr_next = fifo_pop ? (fifo_rd_ptr + 9'd1) : fifo_rd_ptr;
+    wire [9:0] fifo_rd_addr_next = fifo_pop ? (fifo_rd_ptr + 10'd1) : fifo_rd_ptr;
 
     // Dedicated reset-free Simple Dual-Port FWFT BRAM block for in_fifo
     always @(posedge clk) begin
@@ -213,15 +213,15 @@ module dvbt_tx_core #(
 
     always @(posedge clk) begin
         if (!core_rst_n) begin
-            fifo_wr_ptr <= 9'd0;
-            fifo_rd_ptr <= 9'd0;
-            fifo_cnt    <= 10'd0;
+            fifo_wr_ptr <= 10'd0;
+            fifo_rd_ptr <= 10'd0;
+            fifo_cnt    <= 11'd0;
         end else begin
-            if (fifo_push) fifo_wr_ptr <= fifo_wr_ptr + 9'd1;
-            if (fifo_pop)  fifo_rd_ptr <= fifo_rd_ptr + 9'd1;
+            if (fifo_push) fifo_wr_ptr <= fifo_wr_ptr + 10'd1;
+            if (fifo_pop)  fifo_rd_ptr <= fifo_rd_ptr + 10'd1;
             case ({fifo_push, fifo_pop})
-                2'b10: fifo_cnt <= fifo_cnt + 10'd1;
-                2'b01: fifo_cnt <= fifo_cnt - 10'd1;
+                2'b10: fifo_cnt <= fifo_cnt + 11'd1;
+                2'b01: fifo_cnt <= fifo_cnt - 11'd1;
                 default: ;
             endcase
         end
@@ -354,9 +354,9 @@ module dvbt_tx_core #(
         if (core_rst_n) begin
             case (mp_state)
                 MP_IDLE: begin
-                    if ((fifo_cnt >= 10'd2) && !mp_hdr_valid)
+                    if ((fifo_cnt >= 11'd2) && !mp_hdr_valid)
                         fifo_pop = 1'b1; // discard misaligned word until 0xD7BF/0xD7B7 header resyncs
-                    else if (mp_hdr_valid && (fifo_cnt >= {1'b0, sym_words}) && (freq_avail < 2'd2))
+                    else if (mp_hdr_valid && (fifo_cnt >= {2'b0, sym_words}) && (freq_avail < 2'd2))
                         fifo_pop = 1'b1; // pop word[0] (header) -> fifo_rd_data becomes word[1]
                 end
                 MP_W0_USE: begin
@@ -612,10 +612,10 @@ module dvbt_tx_core #(
             // ----------------------------------------------------------------
             case (mp_state)
                 MP_IDLE: begin
-                    if ((fifo_cnt >= 10'd2) && !mp_hdr_valid) begin
+                    if ((fifo_cnt >= 11'd2) && !mp_hdr_valid) begin
                         // Misaligned DMA word discarded during header resync
                         hdr_err_count <= hdr_err_count + 16'd1;
-                    end else if (mp_hdr_valid && (fifo_cnt >= {1'b0, sym_words}) && (freq_avail < 2'd2)) begin
+                    end else if (mp_hdr_valid && (fifo_cnt >= {2'b0, sym_words}) && (freq_avail < 2'd2)) begin
                         // FWFT: fifo_rd_data ALREADY holds valid word[0] (header)!
                         if (mp_seen_first && (fifo_rd_data[8:2] != cur_sym_idx))
                             seq_err_count <= seq_err_count + 16'd1;

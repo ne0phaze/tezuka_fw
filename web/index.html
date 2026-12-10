@@ -377,12 +377,18 @@
     <div class="form-row">
       <label for="f-bw"><span>DVB-T Channel Bandwidth</span><span id="lbl-cur-fs">--</span></label>
       <select id="f-bw">
+        <option value="1">1 MHz</option>
+        <option value="1.7">1.7 MHz</option>
         <option value="2">2 MHz</option>
+        <option value="3">3 MHz</option>
         <option value="4">4 MHz</option>
+        <option value="5">5 MHz</option>
         <option value="6" selected>6 MHz</option>
         <option value="7">7 MHz</option>
         <option value="8">8 MHz</option>
+        <option value="custom">Custom (Test 0.5–16 MHz)...</option>
       </select>
+      <input type="number" id="f-bw-custom" step="0.1" min="0.5" max="16" value="8.0" placeholder="Custom BW (MHz)" style="display:none;margin-top:6px;">
     </div>
 
     <div class="form-row">
@@ -405,9 +411,19 @@
 
     <div class="form-row">
       <label for="f-rx-port"><span>RX RF Port</span></label>
-      <select id="f-rx-port" title="AD9363 RX RF port (RX2 unlocks when FPGA supports port select)">
+      <select id="f-rx-port" title="AD9363 RX RF port (RX2 requires 2R2T U-Boot mode + FPGA support)">
         <option value="1" selected>RX1</option>
         <option value="2" disabled>RX2 (FPGA)</option>
+      </select>
+    </div>
+
+    <div class="form-row">
+      <label for="f-pilot-smooth"><span>Pilot Channel Smoothing</span></label>
+      <select id="f-pilot-smooth" title="Scattered-pilot frequency smoothing in FPGA equalizer (Off/3-tap for strong multipath; 5/7-tap for weak flat signals)">
+        <option value="1">Off (1-tap raw)</option>
+        <option value="3">3-tap [1 2 1]</option>
+        <option value="5" selected>5-tap (default)</option>
+        <option value="7">7-tap</option>
       </select>
     </div>
 
@@ -523,12 +539,43 @@ function loadRxPrefs() {
   } catch (e) {}
   return null;
 }
+function getSelectedBwMhz() {
+  const sel = document.getElementById('f-bw');
+  if (sel && sel.value === 'custom') {
+    const v = parseFloat(document.getElementById('f-bw-custom')?.value);
+    return (isFinite(v) && v >= 0.5 && v <= 16.0) ? Number(v.toFixed(2)) : 6.0;
+  }
+  const v = parseFloat(sel?.value);
+  return (isFinite(v) && v >= 0.5 && v <= 16.0) ? v : 6.0;
+}
+function setSelectedBwMhz(bw) {
+  const sel = document.getElementById('f-bw');
+  const cust = document.getElementById('f-bw-custom');
+  if (!sel) return;
+  const v = Number(bw);
+  if (!isFinite(v) || v < 0.5 || v > 16.0) return;
+  const std = [1, 1.7, 2, 3, 4, 5, 6, 7, 8];
+  const hit = std.find((s) => Math.abs(s - v) < 0.06);
+  if (hit != null) {
+    sel.value = String(hit);
+    if (cust) cust.style.display = 'none';
+  } else {
+    sel.value = 'custom';
+    if (cust) { cust.style.display = ''; cust.value = v.toFixed(2); }
+  }
+}
+function updateCustomBwUI() {
+  const sel = document.getElementById('f-bw');
+  const cust = document.getElementById('f-bw-custom');
+  if (sel && cust) cust.style.display = (sel.value === 'custom') ? '' : 'none';
+}
 function saveRxPrefs() {
   const p = {
     freq_mhz: parseFloat(document.getElementById('f-freq').value),
-    bw_mhz: document.getElementById('f-bw').value,
+    bw_mhz: getSelectedBwMhz(),
     fec_rate: document.getElementById('f-fec').value,
     gi_sel: document.getElementById('f-gi').value,
+    pilot_smooth: parseInt(document.getElementById('f-pilot-smooth')?.value, 10) || 5,
     gain_mode: document.getElementById('f-gmode').value,
     gain_db: parseInt(document.getElementById('f-gain').value, 10)
   };
@@ -538,16 +585,20 @@ function saveRxPrefs() {
 const savedRxPrefs = loadRxPrefs();
 if (savedRxPrefs) {
   if (savedRxPrefs.freq_mhz != null && isFinite(savedRxPrefs.freq_mhz) && Number(savedRxPrefs.freq_mhz) >= 70 && Number(savedRxPrefs.freq_mhz) <= 6000) document.getElementById('f-freq').value = Number(savedRxPrefs.freq_mhz).toFixed(3);
-  if (savedRxPrefs.bw_mhz != null) document.getElementById('f-bw').value = String(savedRxPrefs.bw_mhz);
+  if (savedRxPrefs.bw_mhz != null) setSelectedBwMhz(savedRxPrefs.bw_mhz);
   if (savedRxPrefs.fec_rate) document.getElementById('f-fec').value = savedRxPrefs.fec_rate;
   if (savedRxPrefs.gi_sel != null) document.getElementById('f-gi').value = String(savedRxPrefs.gi_sel);
+  if (savedRxPrefs.pilot_smooth != null && document.getElementById('f-pilot-smooth')) {
+    document.getElementById('f-pilot-smooth').value = String(savedRxPrefs.pilot_smooth);
+  }
   if (savedRxPrefs.gain_mode) document.getElementById('f-gmode').value = savedRxPrefs.gain_mode;
   if (isFinite(savedRxPrefs.gain_db)) document.getElementById('f-gain').value = String(savedRxPrefs.gain_db);
 }
-['f-freq', 'f-bw', 'f-fec', 'f-gi', 'f-gmode', 'f-gain'].forEach((id) => {
+['f-freq', 'f-bw', 'f-bw-custom', 'f-fec', 'f-gi', 'f-pilot-smooth', 'f-gmode', 'f-gain'].forEach((id) => {
   const el = document.getElementById(id);
-  if (el) el.addEventListener('change', saveRxPrefs);
+  if (el) el.addEventListener('change', () => { if (id === 'f-bw') updateCustomBwUI(); saveRxPrefs(); });
 });
+updateCustomBwUI();
 const video = document.getElementById('video');
 const playerInfo = document.getElementById('player-info');
 let player = null;
@@ -640,7 +691,7 @@ async function syncRxPresetsFromSdr() {
 
 function applyPreset(p, autoApply) {
   document.getElementById('f-freq').value = Number(p.freq_mhz).toFixed(3);
-  document.getElementById('f-bw').value = String(p.bw_mhz);
+  setSelectedBwMhz(p.bw_mhz);
   document.getElementById('f-fec').value = p.fec_rate;
   document.getElementById('f-gi').value = String(p.gi_sel || 0);
   if (autoApply) applyConfig();
@@ -690,7 +741,7 @@ document.getElementById('btn-add-preset').addEventListener('click', () => {
     document.getElementById('cfg-msg').textContent = 'Enter a valid frequency (70–6000 MHz) first.';
     return;
   }
-  const bw = parseInt(document.getElementById('f-bw').value, 10);
+  const bw = getSelectedBwMhz();
   const fec = document.getElementById('f-fec').value;
   const gi = parseInt(document.getElementById('f-gi').value, 10);
   const nameInput = document.getElementById('f-preset-name');
@@ -1188,10 +1239,11 @@ async function applyConfig() {
   msg.textContent = 'Applying configuration...';
   const payload = {
     freq_mhz: freqVal,
-    bw_mhz: parseInt(document.getElementById('f-bw').value, 10),
+    bw_mhz: getSelectedBwMhz(),
     fec_rate: document.getElementById('f-fec').value,
     gi_sel: parseInt(document.getElementById('f-gi').value, 10),
     rf_port: parseInt(document.getElementById('f-rx-port')?.value, 10) || 1,
+    pilot_smooth: parseInt(document.getElementById('f-pilot-smooth')?.value, 10) || 1,
     gain_mode: document.getElementById('f-gmode').value,
     gain_db: parseInt(document.getElementById('f-gain').value, 10)
   };
@@ -1298,10 +1350,22 @@ async function pollStatus() {
     if (rxPortSel) {
       const opt2 = rxPortSel.querySelector('option[value="2"]');
       const ok2 = !!s.rf_port_select;
-      if (opt2) { opt2.disabled = !ok2; opt2.textContent = ok2 ? 'RX2' : 'RX2 (FPGA)'; }
+      if (opt2) {
+        opt2.disabled = !ok2;
+        opt2.textContent = ok2 ? 'RX2' : (s.rx2_hw === false ? 'RX2 (1R1T — enable 2R2T in Admin)' : 'RX2 (FPGA)');
+      }
       if (!ok2) rxPortSel.value = '1';
       else if ((s.rf_port === 1 || s.rf_port === 2) && document.activeElement !== rxPortSel) {
         rxPortSel.value = String(s.rf_port);
+      }
+    }
+
+    const smSel = document.getElementById('f-pilot-smooth');
+    if (smSel) {
+      const smOk = !!s.pilot_smooth_select;
+      smSel.disabled = !smOk;
+      if (smOk && s.pilot_smooth != null && document.activeElement !== smSel) {
+        smSel.value = String(s.pilot_smooth);
       }
     }
 
@@ -1310,20 +1374,20 @@ async function pollStatus() {
       const d3Tag = (s.fpga && s.fpga.decim3) ? ' (3x FIR)' : '';
       document.getElementById('lbl-cur-fs').textContent = `${(s.fs_hz/1e6).toFixed(3)} MSPS${d3Tag}`;
       document.getElementById('s-rf').textContent = `${s.rssi_db.toFixed(1)} / ${s.gain_db.toFixed(0)} dB`;
-      const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fec_rate}|${s.fpga && s.fpga.decim3 ? 1 : 0}`;
-      const editingFreq = (document.activeElement && document.activeElement.id === 'f-freq');
+      const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fs_hz}|${s.fec_rate}|${s.fpga && s.fpga.decim3 ? 1 : 0}`;
+      const editingFreq = (document.activeElement && (document.activeElement.id === 'f-freq' || document.activeElement.id === 'f-bw-custom'));
       if (!initializedForm || (window.__lastHwKey && window.__lastHwKey !== curHwKey && !editingFreq)) {
         document.getElementById('f-freq').value = (s.freq_hz / 1e6).toFixed(3);
-        if ((s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000) document.getElementById('f-bw').value = '2';
-        else if (s.fs_hz < 5500000) document.getElementById('f-bw').value = '4';
-        else if (s.fs_hz < 7500000) document.getElementById('f-bw').value = '6';
-        else if (s.fs_hz < 8600000) document.getElementById('f-bw').value = '7';
-        else document.getElementById('f-bw').value = '8';
+        const effBw = isFinite(Number(s.bw_mhz)) && Number(s.bw_mhz) >= 0.5
+          ? Number(s.bw_mhz)
+          : (((s.fpga && s.fpga.decim3) ? (s.fs_hz / 3.0) : s.fs_hz) * 7.0 / 8000000.0);
+        setSelectedBwMhz(effBw);
         if (s.fec_rate) document.getElementById('f-fec').value = s.fec_rate;
         if (!initializedForm) {
           document.getElementById('f-gmode').value = s.gain_mode || 'slow_attack';
           document.getElementById('f-gain').value = Math.round(s.gain_db || 50);
           document.getElementById('f-gi').value = String(s.gi_sel || 0);
+          if (smSel && s.pilot_smooth != null) smSel.value = String(s.pilot_smooth);
           updateGainUI();
         }
         initializedForm = true;

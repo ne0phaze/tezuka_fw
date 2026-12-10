@@ -3294,6 +3294,28 @@ static void sdr_arm_dvbt(TxDaemon* d) {
     pthread_mutex_unlock(&d->lock);
 }
 
+static void detect_rf_channel_mode(char* live_out, size_t live_sz, char* uboot_out, size_t uboot_sz) {
+    live_out[0] = '\0';
+    uboot_out[0] = '\0';
+    if (access("/sys/bus/iio/devices/iio:device0/in_voltage1_rssi", F_OK) == 0) {
+        snprintf(live_out, live_sz, "2r2t");
+    } else if (access("/sys/bus/iio/devices/iio:device0/in_voltage0_rssi", F_OK) == 0) {
+        snprintf(live_out, live_sz, "1r1t");
+    }
+    FILE* fp = popen("fw_printenv -n mode 2>/dev/null", "r");
+    if (fp) {
+        char buf[32] = "";
+        if (fgets(buf, sizeof(buf), fp)) {
+            char* nl = strpbrk(buf, "\r\n \t");
+            if (nl) *nl = '\0';
+            if (strcmp(buf, "2r2t") == 0 || strcmp(buf, "1r1t") == 0) {
+                snprintf(uboot_out, uboot_sz, "%s", buf);
+            }
+        }
+        pclose(fp);
+    }
+}
+
 static void build_sdr_mode_json(TxDaemon* d, char* out, size_t sz) {
     int pluto = is_pluto_board();
     int rx_inst = (!pluto && find_rx_daemon_bin() != NULL) ? 1 : 0;
@@ -3334,6 +3356,10 @@ static void build_sdr_mode_json(TxDaemon* d, char* out, size_t sz) {
         }
     }
 
+    char rf_live[16] = "", rf_uboot[16] = "";
+    detect_rf_channel_mode(rf_live, sizeof(rf_live), rf_uboot, sizeof(rf_uboot));
+    int rf_reboot_pending = (rf_live[0] && rf_uboot[0] && strcmp(rf_live, rf_uboot) != 0) ? 1 : 0;
+
     const char* summary =
         ext_ready ? "Disarmed — External SDR Ready (RX & TX stopped, FPGA bypass)" :
         disarmed  ? "Disarmed — External SDR Mode" :
@@ -3346,6 +3372,7 @@ static void build_sdr_mode_json(TxDaemon* d, char* out, size_t sz) {
              "\"rx_installed\":%s,\"rx_running\":%s,\"tx_armed\":%s,\"tx_on_air\":%s,\"tx_inhibit\":%s,"
              "\"rx_ctrl\":%lld,\"tx_ctrl\":%lld,"
              "\"hw_rx_fs_hz\":%lld,\"hw_tx_fs_hz\":%lld,\"hw_rx_fir\":%lld,\"hw_tx_fir\":%lld,\"hw_clock_ok\":%s,"
+             "\"rf_mode_live\":\"%s\",\"rf_mode_uboot\":\"%s\",\"rf_mode_reboot_pending\":%s,"
              "\"summary\":\"%s\"}",
              armed ? "true" : "false",
              disarmed ? "true" : "false",
@@ -3358,6 +3385,7 @@ static void build_sdr_mode_json(TxDaemon* d, char* out, size_t sz) {
              rx_ctrl, tx_ctrl,
              hw_rx_fs, hw_tx_fs, hw_rx_fir, hw_tx_fir,
              hw_clock_ok ? "true" : "false",
+             rf_live, rf_uboot, rf_reboot_pending ? "true" : "false",
              summary);
 }
 
@@ -5130,7 +5158,7 @@ int main(int argc, char** argv) {
                     dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Unauthorized GET /api/admin/sdr_mode");
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
                 } else {
-                    char j[512];
+                    char j[768];
                     build_sdr_mode_json(&g_tx, j, sizeof(j));
                     send_json(cfd, j);
                 }
@@ -5140,27 +5168,62 @@ int main(int argc, char** argv) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
                 } else {
                     int want_armed = -1;
-                    char act[24] = "";
+                    int want_reboot = 0;
+                    char act[24] = "", rf_mode[16] = "";
                     if (json_get_bool(body, "armed", &want_armed) != 0) {
                         if (json_get_str(body, "action", act, sizeof(act)) == 0) {
                             if (strcmp(act, "arm") == 0) want_armed = 1;
                             else if (strcmp(act, "disarm") == 0) want_armed = 0;
                         }
                     }
-                    if (want_armed != 0 && want_armed != 1) {
-                        send_json_ex(cfd, 400, "Bad Request", NULL, "{\"ok\":false,\"error\":\"Specify armed: true|false\"}");
+                    (void)json_get_str(body, "rf_mode", rf_mode, sizeof(rf_mode));
+                    (void)json_get_bool(body, "reboot", &want_reboot);
+
+                    if (rf_mode[0]) {
+                        if (strcmp(rf_mode, "1r1t") != 0 && strcmp(rf_mode, "2r2t") != 0) {
+                            send_json_ex(cfd, 400, "Bad Request", NULL, "{\"ok\":false,\"error\":\"rf_mode must be 1r1t or 2r2t\"}");
+                        } else {
+                            const char* cmd = (strcmp(rf_mode, "2r2t") == 0)
+                                ? "fw_setenv mode 2r2t >/dev/null 2>&1"
+                                : "fw_setenv mode 1r1t >/dev/null 2>&1";
+                            int rc = system(cmd);
+                            if (rc != 0) {
+                                send_json_ex(cfd, 500, "Internal Server Error", NULL,
+                                             "{\"ok\":false,\"error\":\"fw_setenv failed (is fw_setenv available on this host?)\"}");
+                            } else {
+                                char dt[96];
+                                snprintf(dt, sizeof(dt), "Set U-Boot RF channel mode=%s%s", rf_mode, want_reboot ? " (rebooting)" : "");
+                                dvbt_access_log(client_ip, req_user, "admin", "SDR_RF_MODE", dt);
+                                char j[768];
+                                build_sdr_mode_json(&g_tx, j, sizeof(j));
+                                send_json(cfd, j);
+                                if (want_reboot) {
+                                    rf_tx_mute();
+                                    int rrc = system("(sleep 1; sync; reboot) >/dev/null 2>&1 &");
+                                    (void)rrc;
+                                }
+                            }
+                        }
+                    } else if (want_reboot) {
+                        dvbt_access_log(client_ip, req_user, "admin", "SDR_REBOOT", "Admin triggered SDR reboot");
+                        rf_tx_mute();
+                        send_json(cfd, "{\"ok\":true,\"rebooting\":true}");
+                        int rrc = system("(sleep 1; sync; reboot) >/dev/null 2>&1 &");
+                        (void)rrc;
+                    } else if (want_armed != 0 && want_armed != 1) {
+                        send_json_ex(cfd, 400, "Bad Request", NULL, "{\"ok\":false,\"error\":\"Specify armed: true|false, rf_mode: 1r1t|2r2t, or reboot: true\"}");
                     } else if (want_armed == 0) {
                         sdr_disarm_for_external(&g_tx);
                         dvbt_access_log(client_ip, req_user, "admin", "SDR_DISARM",
                                         "Disarmed DVB-T RX+TX daemons and set FPGA RX/TX cores to raw IQ bypass (0x43C30000=0, 0x43C40000=0)");
-                        char j[512];
+                        char j[768];
                         build_sdr_mode_json(&g_tx, j, sizeof(j));
                         send_json(cfd, j);
                     } else {
                         sdr_arm_dvbt(&g_tx);
                         dvbt_access_log(client_ip, req_user, "admin", "SDR_ARM",
                                         "Re-armed DVB-T TX & restarted DVB-T RX daemon (6.857143 MSPS full-duplex restored)");
-                        char j[512];
+                        char j[768];
                         build_sdr_mode_json(&g_tx, j, sizeof(j));
                         send_json(cfd, j);
                     }

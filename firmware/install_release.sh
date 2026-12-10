@@ -27,5 +27,5 @@ if [ "${OPT}" = "--no-fpga" ]; then
     "${ROOT_DIR}/sw/deploy_to_libresdr.sh" "${HOST}"
     echo "=== Software & Web UI updated and daemons restarted live! ==="
 else
-    "${ROOT_DIR}/sw/deploy_to_libresdr.sh" "${HOST}" "${REL_DIR}/system_top_v7.bin"
+    "${ROOT_DIR}/sw/deploy_to_libresdr.sh" "${HOST}" "${REL_DIR}/system_top_v8.bin"
 fi

@@ -340,8 +340,8 @@ int main(int argc, char** argv) {
     uint32_t cap   = tb.axi_read(0x24);
     printf("AXI MAGIC=0x%08X CAP_VER=0x%08X\n", magic, cap);
     // v6 (HW TX FEC) or v5; bit 5 (1x full rate) may be set on top
-    if (magic != 0x44565458U || ((cap & 0xFFFF001FU) != 0x0006001FU && (cap & 0xFFFF001FU) != 0x0005000FU)) {
-        fprintf(stderr, "FAIL: unexpected MAGIC or CAP_VER (expected 0x44565458 / 0x0006xx1F or 0x0005xx0F)\n");
+    if (magic != 0x44565458U || (cap >> 16) < 5U || (cap & 0x0FU) != 0x0FU) {
+        fprintf(stderr, "FAIL: unexpected MAGIC or CAP_VER (expected 0x44565458 / v5+ with QAM bits)\n");
         return 1;
     }
 
