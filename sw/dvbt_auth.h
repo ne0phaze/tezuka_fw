@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 
 // ============================================================================
 // Hardened Multi-User Authentication, RBAC & Access-Review Engine
@@ -87,8 +88,10 @@ DVBT_AUTH_FN int dvbt_boot_sd_mounted(void) {
 DVBT_AUTH_FN int dvbt_atomic_write_file(const char* path, mode_t mode, const char* data, size_t len) {
     if (!path || !data) return -1;
     if (strncmp(path, "/boot/", 6) == 0 && !dvbt_boot_sd_mounted()) return -1;
-    char tmp[320];
-    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    static unsigned tmp_seq = 0;
+    unsigned seq = __sync_add_and_fetch(&tmp_seq, 1u);
+    char tmp[360];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%u", path, (long)getpid(), seq);
     if (n <= 0 || (size_t)n >= sizeof(tmp)) return -1;
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
     if (fd < 0) return -1;
@@ -254,11 +257,8 @@ DVBT_AUTH_FN int dvbt_rand_hex(size_t nbytes, char* out_hex) {
         close(fd);
     }
     if (got < nbytes) {
-        uint64_t seed = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 24);
-        for (size_t i = got; i < nbytes; ++i) {
-            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
-            buf[i] = (uint8_t)(seed >> 56);
-        }
+        out_hex[0] = '\0';
+        return -1;
     }
     dvbt_bytes_to_hex(buf, nbytes, out_hex);
     return 0;
@@ -598,13 +598,43 @@ DVBT_AUTH_FN void dvbt_auth_sessions_clear(void) {
     (void)unlink(dvbt_sess_file_path());
 }
 
+typedef struct { char tok[65]; long long exp; char user[32]; char role[16]; } DvbtSessRow;
+
+static int dvbt_sess_lock_acquire(void) {
+    char lpath[320];
+    int n = snprintf(lpath, sizeof(lpath), "%s.lock", dvbt_sess_file_path());
+    if (n <= 0 || (size_t)n >= sizeof(lpath)) return -1;
+    int fd = open(lpath, O_RDWR | O_CREAT, 0600);
+    if (fd >= 0) (void)flock(fd, LOCK_EX);
+    return fd;
+}
+
+static void dvbt_sess_lock_release(int lfd) {
+    if (lfd >= 0) {
+        (void)flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+}
+
+static int dvbt_sess_write_rows(const DvbtSessRow* rows, int cnt) {
+    char buf[DVBT_AUTH_MAX_SESSIONS * 160 + 64];
+    size_t pos = 0;
+    for (int i = 0; i < cnt; ++i) {
+        int n = snprintf(buf + pos, sizeof(buf) - pos, "%s %lld %s %s\n",
+                         rows[i].tok, rows[i].exp, rows[i].user, rows[i].role);
+        if (n < 0 || pos + (size_t)n >= sizeof(buf)) break;
+        pos += (size_t)n;
+    }
+    return dvbt_atomic_write_file(dvbt_sess_file_path(), 0600, buf, pos);
+}
+
 DVBT_AUTH_FN int dvbt_auth_session_create(const char* username, const char* role, long ttl_sec, char out_tok[65]) {
-    dvbt_rand_hex(32, out_tok);
+    if (dvbt_rand_hex(32, out_tok) != 0) return -1;
     time_t now = time(NULL);
     time_t exp = now + (ttl_sec > 60 ? ttl_sec : 43200);
 
-    typedef struct { char tok[65]; long long exp; char user[32]; char role[16]; } SessRow;
-    SessRow rows[DVBT_AUTH_MAX_SESSIONS];
+    int lfd = dvbt_sess_lock_acquire();
+    DvbtSessRow rows[DVBT_AUTH_MAX_SESSIONS];
     int cnt = 0;
 
     FILE* fr = fopen(dvbt_sess_file_path(), "r");
@@ -627,7 +657,7 @@ DVBT_AUTH_FN int dvbt_auth_session_create(const char* username, const char* role
         fclose(fr);
     }
     if (cnt >= DVBT_AUTH_MAX_SESSIONS) {
-        memmove(&rows[0], &rows[1], (size_t)(DVBT_AUTH_MAX_SESSIONS - 1) * sizeof(SessRow));
+        memmove(&rows[0], &rows[1], (size_t)(DVBT_AUTH_MAX_SESSIONS - 1) * sizeof(DvbtSessRow));
         cnt = DVBT_AUTH_MAX_SESSIONS - 1;
     }
     memcpy(rows[cnt].tok, out_tok, 65);
@@ -636,25 +666,19 @@ DVBT_AUTH_FN int dvbt_auth_session_create(const char* username, const char* role
     snprintf(rows[cnt].role, sizeof(rows[cnt].role), "%.15s", role && role[0] ? role : "viewer");
     cnt++;
 
-    int fd = open(dvbt_sess_file_path(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return -1;
-    FILE* fw = fdopen(fd, "w");
-    if (!fw) { close(fd); return -1; }
-    for (int i = 0; i < cnt; ++i) {
-        fprintf(fw, "%s %lld %s %s\n", rows[i].tok, rows[i].exp, rows[i].user, rows[i].role);
-    }
-    fclose(fw);
-    return 0;
+    int rc = dvbt_sess_write_rows(rows, cnt);
+    dvbt_sess_lock_release(lfd);
+    return rc;
 }
 
 DVBT_AUTH_FN void dvbt_auth_session_revoke(const char* tok) {
     if (!dvbt_auth_is_hex64(tok)) return;
     time_t now = time(NULL);
-    typedef struct { char tok[65]; long long exp; char user[32]; char role[16]; } SessRow;
-    SessRow rows[DVBT_AUTH_MAX_SESSIONS];
+    int lfd = dvbt_sess_lock_acquire();
+    DvbtSessRow rows[DVBT_AUTH_MAX_SESSIONS];
     int cnt = 0;
     FILE* fr = fopen(dvbt_sess_file_path(), "r");
-    if (!fr) return;
+    if (!fr) { dvbt_sess_lock_release(lfd); return; }
     char line[192];
     while (fgets(line, sizeof(line), fr)) {
         char t[65] = {0}, u[32] = {0}, rl[16] = "admin";
@@ -670,22 +694,18 @@ DVBT_AUTH_FN void dvbt_auth_session_revoke(const char* tok) {
         }
     }
     fclose(fr);
-    int fd = open(dvbt_sess_file_path(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return;
-    FILE* fw = fdopen(fd, "w");
-    if (!fw) { close(fd); return; }
-    for (int i = 0; i < cnt; ++i) fprintf(fw, "%s %lld %s %s\n", rows[i].tok, rows[i].exp, rows[i].user, rows[i].role);
-    fclose(fw);
+    (void)dvbt_sess_write_rows(rows, cnt);
+    dvbt_sess_lock_release(lfd);
 }
 
 DVBT_AUTH_FN void dvbt_auth_session_revoke_user(const char* username) {
     if (!username || !username[0]) return;
     time_t now = time(NULL);
-    typedef struct { char tok[65]; long long exp; char user[32]; char role[16]; } SessRow;
-    SessRow rows[DVBT_AUTH_MAX_SESSIONS];
+    int lfd = dvbt_sess_lock_acquire();
+    DvbtSessRow rows[DVBT_AUTH_MAX_SESSIONS];
     int cnt = 0;
     FILE* fr = fopen(dvbt_sess_file_path(), "r");
-    if (!fr) return;
+    if (!fr) { dvbt_sess_lock_release(lfd); return; }
     char line[192];
     while (fgets(line, sizeof(line), fr)) {
         char t[65] = {0}, u[32] = {0}, rl[16] = "admin";
@@ -701,21 +721,17 @@ DVBT_AUTH_FN void dvbt_auth_session_revoke_user(const char* username) {
         }
     }
     fclose(fr);
-    int fd = open(dvbt_sess_file_path(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return;
-    FILE* fw = fdopen(fd, "w");
-    if (!fw) { close(fd); return; }
-    for (int i = 0; i < cnt; ++i) fprintf(fw, "%s %lld %s %s\n", rows[i].tok, rows[i].exp, rows[i].user, rows[i].role);
-    fclose(fw);
+    (void)dvbt_sess_write_rows(rows, cnt);
+    dvbt_sess_lock_release(lfd);
 }
 
 DVBT_AUTH_FN void dvbt_auth_sessions_shift_from_epoch(long long delta_sec) {
     if (delta_sec <= 86400LL) return;
-    typedef struct { char tok[65]; long long exp; char user[32]; char role[16]; } SessRow;
-    SessRow rows[DVBT_AUTH_MAX_SESSIONS];
+    int lfd = dvbt_sess_lock_acquire();
+    DvbtSessRow rows[DVBT_AUTH_MAX_SESSIONS];
     int cnt = 0;
     FILE* fr = fopen(dvbt_sess_file_path(), "r");
-    if (!fr) return;
+    if (!fr) { dvbt_sess_lock_release(lfd); return; }
     char line[192];
     while (fgets(line, sizeof(line), fr) && cnt < DVBT_AUTH_MAX_SESSIONS) {
         char t[65] = {0}, u[32] = {0}, rl[16] = "admin";
@@ -730,12 +746,8 @@ DVBT_AUTH_FN void dvbt_auth_sessions_shift_from_epoch(long long delta_sec) {
         }
     }
     fclose(fr);
-    int fd = open(dvbt_sess_file_path(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return;
-    FILE* fw = fdopen(fd, "w");
-    if (!fw) { close(fd); return; }
-    for (int i = 0; i < cnt; ++i) fprintf(fw, "%s %lld %s %s\n", rows[i].tok, rows[i].exp, rows[i].user, rows[i].role);
-    fclose(fw);
+    (void)dvbt_sess_write_rows(rows, cnt);
+    dvbt_sess_lock_release(lfd);
 }
 
 static int dvbt_auth_session_valid(const char* tok, char* out_user, size_t user_sz, int* out_role) {
@@ -930,18 +942,77 @@ DVBT_AUTH_FN int dvbt_auth_check_request_role_ex(const char* req, const char* ra
     return dvbt_auth_session_valid(tok, out_user, user_sz, out_role);
 }
 
-DVBT_AUTH_FN int dvbt_auth_check_request_role(const char* req, const char* raw_path,
-                                              int* out_enabled, char* out_user, size_t user_sz, int* out_role) {
-    return dvbt_auth_check_request_role_ex(req, raw_path, NULL, out_enabled, out_user, user_sz, out_role);
-}
-
 DVBT_AUTH_FN int dvbt_auth_check_request_ex(const char* req, const char* raw_path, const char* peer_ip,
                                             int* out_enabled, char* out_user, size_t user_sz) {
     return dvbt_auth_check_request_role_ex(req, raw_path, peer_ip, out_enabled, out_user, user_sz, NULL);
 }
 
-DVBT_AUTH_FN int dvbt_auth_check_request(const char* req, const char* raw_path, int* out_enabled, char* out_user, size_t user_sz) {
-    return dvbt_auth_check_request_role_ex(req, raw_path, NULL, out_enabled, out_user, user_sz, NULL);
+// Validate Origin header against Host header (blocks cross-site CSRF & CSWSH).
+// Allows absent Origin (native desktop apps / curl) and same-hostname cross-port LAN requests
+// (e.g. http://<sdr-ip>:80 -> http://<sdr-ip>:8089), while rejecting foreign domains and Origin: null.
+static int dvbt_extract_hostname(const char* s, char* out, size_t out_sz) {
+    if (!s || !out || out_sz < 2) return 0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (strncasecmp(s, "http://", 7) == 0) s += 7;
+    else if (strncasecmp(s, "https://", 8) == 0) s += 8;
+    size_t i = 0;
+    if (*s == '[') {
+        s++;
+        while (s[i] && s[i] != ']' && s[i] != '\r' && s[i] != '\n' && i + 1 < out_sz) {
+            out[i] = (char)tolower((unsigned char)s[i]);
+            i++;
+        }
+        if (s[i] != ']') return 0;
+    } else {
+        while (s[i] && s[i] != ':' && s[i] != '/' && s[i] != '\r' && s[i] != '\n' && s[i] != ' ' && i + 1 < out_sz) {
+            out[i] = (char)tolower((unsigned char)s[i]);
+            i++;
+        }
+    }
+    out[i] = '\0';
+    return i > 0;
+}
+
+DVBT_AUTH_FN int dvbt_origin_allowed(const char* req) {
+    if (!req) return 1;
+    const char* hdr_end = strstr(req, "\r\n\r\n");
+    const char* oh = strcasestr(req, "\r\nOrigin:");
+    if (!oh || (hdr_end && oh >= hdr_end)) return 1; // native client / non-browser
+    oh += 9;
+    while (*oh == ' ' || *oh == '\t') oh++;
+    if (strncasecmp(oh, "null", 4) == 0 && (oh[4] == '\r' || oh[4] == '\n' || oh[4] == ' ' || !oh[4])) return 0;
+    char ohost[128] = {0}, hhost[128] = {0};
+    if (!dvbt_extract_hostname(oh, ohost, sizeof(ohost))) return 0;
+    const char* hh = strcasestr(req, "\r\nHost:");
+    if (!hh || (hdr_end && hh >= hdr_end)) return 0;
+    hh += 7;
+    if (!dvbt_extract_hostname(hh, hhost, sizeof(hhost))) return 0;
+    if (strcmp(ohost, hhost) == 0) return 1;
+    // Also tolerate reverse proxies rewriting Host -> 127.0.0.1 while preserving X-Forwarded-Host
+    if (strcmp(hhost, "127.0.0.1") == 0 || strcmp(hhost, "localhost") == 0) {
+        const char* xfh = strcasestr(req, "\r\nX-Forwarded-Host:");
+        if (xfh && (!hdr_end || xfh < hdr_end)) {
+            char xhost[128] = {0};
+            if (dvbt_extract_hostname(xfh + 19, xhost, sizeof(xhost)) && strcmp(ohost, xhost) == 0) return 1;
+        }
+    }
+    return 0;
+}
+
+// Reject path traversal segments (.., %2e, %2f, %5c, \) in reverse-proxied URL paths.
+DVBT_AUTH_FN int dvbt_path_is_safe(const char* raw_path) {
+    if (!raw_path || raw_path[0] != '/') return 0;
+    for (const char* p = raw_path; *p && *p != '?'; ++p) {
+        if (*p == '\\') return 0;
+        if (p[0] == '.' && p[1] == '.') return 0;
+        if (p[0] == '%' && p[1] && p[2]) {
+            char a = (char)tolower((unsigned char)p[1]);
+            char b = (char)tolower((unsigned char)p[2]);
+            if ((a == '2' && (b == 'e' || b == 'f')) || (a == '5' && b == 'c') || (a == '0' && b == '0'))
+                return 0;
+        }
+    }
+    return 1;
 }
 
 // ---- Per-IP Exponential Rate Limiter (supports CF-Connecting-IP) -----------
@@ -956,18 +1027,34 @@ typedef struct {
     DvbtRateSlot slots[DVBT_AUTH_RL_SLOTS];
 } DvbtRateTable;
 
+static int dvbt_is_valid_ip_chars(const char* s, size_t n) {
+    if (n < 3 || n > 45) return 0;
+    int has_sep = 0;
+    for (size_t i = 0; i < n; ++i) {
+        char c = s[i];
+        if (c == '.' || c == ':') { has_sep = 1; continue; }
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) continue;
+        return 0;
+    }
+    return has_sep;
+}
+
 DVBT_AUTH_FN void dvbt_auth_client_ip(const char* req, const char* peer_ip, char out[48]) {
     const char* hdr_end = strstr(req, "\r\n\r\n");
-    const char* h = strcasestr(req, "\r\nCF-Connecting-IP:");
-    if (h && (!hdr_end || h < hdr_end)) {
-        h += 19;
-        while (*h == ' ' || *h == '\t') h++;
-        size_t i = 0;
-        while (i < 47 && h[i] && h[i] != '\r' && h[i] != '\n' && h[i] != ',' && h[i] != ' ') {
-            out[i] = h[i]; i++;
+    // Only trust CF-Connecting-IP when arriving via a private/loopback cloudflared tunnel with CF-Ray present
+    if (peer_ip && dvbt_ip_is_private(peer_ip)) {
+        const char* ray = strcasestr(req, "\r\nCF-Ray:");
+        const char* h = strcasestr(req, "\r\nCF-Connecting-IP:");
+        if (ray && (!hdr_end || ray < hdr_end) && h && (!hdr_end || h < hdr_end)) {
+            h += 19;
+            while (*h == ' ' || *h == '\t') h++;
+            size_t i = 0;
+            while (i < 47 && h[i] && h[i] != '\r' && h[i] != '\n' && h[i] != ',' && h[i] != ' ') {
+                out[i] = h[i]; i++;
+            }
+            out[i] = '\0';
+            if (dvbt_is_valid_ip_chars(out, i)) return;
         }
-        out[i] = '\0';
-        if (i >= 3) return;
     }
     // Trust X-Real-IP only from loopback reverse proxy (e.g. dvbt_tx_daemon -> dvbt_rx_daemon)
     if (peer_ip && (strcmp(peer_ip, "127.0.0.1") == 0 || strcmp(peer_ip, "::1") == 0)) {
@@ -980,7 +1067,7 @@ DVBT_AUTH_FN void dvbt_auth_client_ip(const char* req, const char* peer_ip, char
                 out[i] = xr[i]; i++;
             }
             out[i] = '\0';
-            if (i >= 3) return;
+            if (dvbt_is_valid_ip_chars(out, i)) return;
         }
     }
     snprintf(out, 48, "%.47s", (peer_ip && peer_ip[0]) ? peer_ip : "unknown");
@@ -1017,8 +1104,10 @@ DVBT_AUTH_FN void dvbt_rl_record_fail(DvbtRateTable* rt, const char* ip, int thr
     rt->slots[idx].fails++;
     rt->slots[idx].last_seen = now;
     if (rt->slots[idx].fails >= thresh) {
-        long mult = 1L << ((rt->slots[idx].fails / thresh) - 1);
-        if (mult > 16) mult = 16;
+        int exp = (rt->slots[idx].fails / thresh) - 1;
+        if (exp < 0) exp = 0;
+        if (exp > 4) exp = 4;
+        long mult = 1L << exp;
         rt->slots[idx].lock_until = now + base_lock_sec * mult;
     }
 }
@@ -1115,15 +1204,19 @@ DVBT_AUTH_FN void dvbt_access_log(const char* ip, const char* user, const char* 
     dvbt_auth_sanitize_text(detail ? detail : "", dt_c, sizeof(dt_c));
 
     const char* path = dvbt_access_log_file_path();
+    if (strncmp(path, "/boot/", 6) == 0 && !dvbt_boot_sd_mounted()) return;
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
     if (fd < 0) return;
+    (void)flock(fd, LOCK_EX);
     FILE* f = fdopen(fd, "a");
-    if (!f) { close(fd); return; }
+    if (!f) { (void)flock(fd, LOCK_UN); close(fd); return; }
     fprintf(f, "{\"ts\":%lld,\"ip\":\"%s\",\"user\":\"%s\",\"role\":\"%s\",\"event\":\"%s\",\"detail\":\"%s\"}\n",
             (long long)time(NULL), ip_c, u_c, r_c, ev_c, dt_c);
+    fflush(f);
+    (void)flock(fd, LOCK_UN);
     fclose(f);
 
-    // Compact to newest DVBT_ACCESS_LOG_MAX entries if file grows past ~48 KB
+    // Compact to newest DVBT_ACCESS_LOG_MAX entries atomically if file grows past ~48 KB
     struct stat st;
     if (stat(path, &st) == 0 && st.st_size > 48 * 1024) {
         FILE* fr = fopen(path, "r");
@@ -1139,29 +1232,28 @@ DVBT_AUTH_FN void dvbt_access_log(const char* ip, const char* user, const char* 
             total++;
         }
         fclose(fr);
-        int fd2 = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (fd2 >= 0) {
-            FILE* fw = fdopen(fd2, "w");
-            if (fw) {
-                size_t keep = (total < DVBT_ACCESS_LOG_MAX) ? total : DVBT_ACCESS_LOG_MAX;
-                size_t start = total - keep;
-                for (size_t i = 0; i < keep; ++i) {
-                    const char* s = ring[(start + i) % DVBT_ACCESS_LOG_MAX];
-                    if (s) fputs(s, fw);
-                }
-                fclose(fw);
-            } else {
-                close(fd2);
+        size_t keep = (total < DVBT_ACCESS_LOG_MAX) ? total : DVBT_ACCESS_LOG_MAX;
+        size_t start = total - keep;
+        size_t buf_cap = keep * 384 + 64;
+        char* buf = (char*)malloc(buf_cap);
+        if (buf) {
+            size_t bpos = 0;
+            for (size_t i = 0; i < keep; ++i) {
+                const char* s = ring[(start + i) % DVBT_ACCESS_LOG_MAX];
+                if (!s) continue;
+                size_t sl = strlen(s);
+                if (bpos + sl < buf_cap) { memcpy(buf + bpos, s, sl); bpos += sl; }
             }
+            (void)dvbt_atomic_write_file(path, 0600, buf, bpos);
+            free(buf);
         }
         for (int i = 0; i < DVBT_ACCESS_LOG_MAX; ++i) free(ring[i]);
     }
 }
 
 DVBT_AUTH_FN int dvbt_access_log_clear(const char* ip, const char* admin_user) {
-    int fd = open(dvbt_access_log_file_path(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return -1;
-    close(fd);
+    const char* path = dvbt_access_log_file_path();
+    if (dvbt_atomic_write_file(path, 0600, "", 0) != 0) return -1;
     dvbt_access_log(ip, admin_user, "admin", "LOG_CLEARED", "Access log cleared by administrator");
     return 0;
 }
@@ -1185,7 +1277,7 @@ DVBT_AUTH_FN char* dvbt_access_log_read_json(void) {
         fclose(fr);
     }
     size_t keep = (total < DVBT_ACCESS_LOG_MAX) ? total : DVBT_ACCESS_LOG_MAX;
-    size_t cap = 64 + keep * 320;
+    size_t cap = 64 + keep * 400;
     char* out = (char*)malloc(cap);
     if (!out) {
         for (int i = 0; i < DVBT_ACCESS_LOG_MAX; ++i) free(ring[i]);
@@ -1193,15 +1285,17 @@ DVBT_AUTH_FN char* dvbt_access_log_read_json(void) {
     }
     size_t pos = (size_t)snprintf(out, cap, "{\"ok\":true,\"entries\":[");
     // Emit newest-first so admin sees latest events at the top
+    size_t emitted = 0;
     for (size_t i = 0; i < keep; ++i) {
         size_t idx = (total - 1 - i) % DVBT_ACCESS_LOG_MAX;
         const char* s = ring[idx];
         if (!s) continue;
         size_t sl = strlen(s);
         if (pos + sl + 8 >= cap) break;
-        if (i > 0) out[pos++] = ',';
+        if (emitted > 0) out[pos++] = ',';
         memcpy(out + pos, s, sl);
         pos += sl;
+        emitted++;
     }
     out[pos++] = ']';
     out[pos++] = '}';

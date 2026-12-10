@@ -164,7 +164,7 @@ function TsaHistogram({ hist, color = 'var(--c-blue)' }) {
   );
 }
 
-const tsaDefaultUrl = () => `ws://${window._tezukaDevHost || window.location.hostname}:8080/stream.ts`;
+const tsaDefaultUrl = () => `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window._tezukaDevHost || window.location.hostname}:8080/stream.ts`;
 
 function Analysis({ d }) {
   const url = tsaDefaultUrl();                    // the board's own stream (same as Webtioune)

@@ -352,6 +352,7 @@ def build_overlay(root_dir: str, bin_dir: str) -> list:
         ("root/dvbt-web/h264_1slice_worker.js", 0o100644, rd(os.path.join(root_dir, "web", "h264_1slice_worker.js"))),
         ("root/dvbt-web/h264_1slice.js",        0o100644, rd(os.path.join(root_dir, "web", "h264_1slice.js"))),
         ("root/dvbt-web/h264_1slice.wasm",      0o100644, rd(os.path.join(root_dir, "web", "h264_1slice.wasm"))),
+        ("root/dvbt-web/mp2_enc.wasm",          0o100644, rd(os.path.join(root_dir, "web", "mp2_enc.wasm"))),
         ("root/DVB-T",                  0o040755, b""),
         ("root/DVB-T/index.html",       0o100644, rd(os.path.join(root_dir, "web", "index.html"))),
         ("root/DVB-T/tx_standalone.html", 0o100644, rd(os.path.join(root_dir, "web", "tx_standalone.html"))),
@@ -361,6 +362,7 @@ def build_overlay(root_dir: str, bin_dir: str) -> list:
         ("root/DVB-T/h264_1slice_worker.js", 0o100644, rd(os.path.join(root_dir, "web", "h264_1slice_worker.js"))),
         ("root/DVB-T/h264_1slice.js",        0o100644, rd(os.path.join(root_dir, "web", "h264_1slice.js"))),
         ("root/DVB-T/h264_1slice.wasm",      0o100644, rd(os.path.join(root_dir, "web", "h264_1slice.wasm"))),
+        ("root/DVB-T/mp2_enc.wasm",          0o100644, rd(os.path.join(root_dir, "web", "mp2_enc.wasm"))),
     ]
     return overlay
 

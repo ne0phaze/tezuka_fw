@@ -25,14 +25,12 @@ web/dashboard/vendor/
 *.ts
 !firmware/**/*.ts
 sim/obj_*/
-sim/dvbt_fec_rx
 sim/dvbt_rx_daemon
 sim/dvbt_tx_daemon
 sim/dvbt_ssdpd
 sw/pl_demod_live
 sw/dvbt_rx_daemon
 sw/dvbt_tx_daemon
-sw/dvbt_fec_rx_arm
 sw/dvbt_rx_daemon_arm
 sw/dvbt_tx_daemon_arm
 sw/dvbt_ssdpd_arm
@@ -42,7 +40,6 @@ __pycache__/
 vivado/*.bin
 logs/
 obs-scripts/
-app/dvbt_cam/embedded_assets.h
 app/dvbt_cam_rs/assets/
 app/dvbt_cam_rs/target/
 bench_out/

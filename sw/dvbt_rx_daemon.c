@@ -547,21 +547,23 @@ static int serve_file(int fd, const char* path, const char* ctype, int keep_aliv
         int hl = snprintf(r404, sizeof(r404),
                           "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: %s\r\n\r\nNot Found",
                           keep_alive ? "keep-alive" : "close");
+        if (hl <= 0 || (size_t)hl >= sizeof(r404)) return -1;
         return send_all_blocking(fd, r404, (size_t)hl);
     }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     if (sz < 0) sz = 0;
     fseek(f, 0, SEEK_SET);
-    char hdr[384];
+    char hdr[512];
     int hlen = snprintf(hdr, sizeof(hdr),
                         "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %ld\r\n"
+                        "X-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: no-referrer\r\n"
                         "Cache-Control: %s\r\nConnection: %s\r\n%s\r\n",
                         ctype, sz,
                         cache_ctrl ? cache_ctrl : "no-cache",
                         keep_alive ? "keep-alive" : "close",
                         keep_alive ? "Keep-Alive: timeout=15, max=200\r\n" : "");
-    if (send_all_blocking(fd, hdr, (size_t)hlen) != 0) { fclose(f); return -1; }
+    if (hlen <= 0 || (size_t)hlen >= sizeof(hdr) || send_all_blocking(fd, hdr, (size_t)hlen) != 0) { fclose(f); return -1; }
     uint8_t buf[32768];
     size_t n;
     int rc = 0;
@@ -843,7 +845,9 @@ static void build_metrics_json(WebServer* w, char* out, size_t out_sz) {
              (unsigned long long)sysfs_reads);
 }
 
-static void rx_park_for_reacquire(FpgaCtrl* fpga, int restore_lo) {
+static pthread_mutex_t g_rx_cfg_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static void rx_park_for_reacquire_locked(FpgaCtrl* fpga, int restore_lo) {
     if (!fpga || !fpga->regs || !(fpga->regs[REG_STATUS] & 1U)) return;
     char cur_fbuf[64];
     if (sysfs_read_str("out_altvoltage0_RX_LO_frequency", cur_fbuf, sizeof(cur_fbuf)) != 0) return;
@@ -863,6 +867,12 @@ static void rx_park_for_reacquire(FpgaCtrl* fpga, int restore_lo) {
             (void)sysfs_write_str("out_altvoltage0_RX_LO_frequency", pbuf);
         }
     }
+}
+
+static void rx_park_for_reacquire(FpgaCtrl* fpga, int restore_lo) {
+    pthread_mutex_lock(&g_rx_cfg_mtx);
+    rx_park_for_reacquire_locked(fpga, restore_lo);
+    pthread_mutex_unlock(&g_rx_cfg_mtx);
 }
 
 static int tx_lo_is_active(void) {
@@ -917,7 +927,7 @@ static int send_json_resp(int fd, int code, const char* status, const char* body
                         no_store ? "no-store, no-cache, must-revalidate, private" : "no-cache",
                         keep_alive ? "keep-alive" : "close",
                         keep_alive ? "Keep-Alive: timeout=15, max=200\r\n" : "");
-    if (hlen < 0) return -1;
+    if (hlen <= 0 || (size_t)hlen >= sizeof(out)) return -1;
     // Coalesce header + JSON body into a single send() to avoid TCP Delayed-ACK stalls!
     if ((size_t)hlen + blen <= sizeof(out)) {
         memcpy(out + hlen, body, blen);
@@ -996,10 +1006,20 @@ static void* http_worker_fn(void* arg) {
             if (!hdr_end) {
                 hdr_end = strstr(req, "\r\n\r\n");
                 if (hdr_end) {
-                    const char* cl = strcasestr(req, "Content-Length:");
-                    if (cl && cl < hdr_end) content_len = (size_t)strtoul(cl + 15, NULL, 10);
-                    req_total = (size_t)((hdr_end + 4) - req) + content_len;
-                    if (req_total >= req_cap) { buf_len = 0; hdr_end = NULL; break; }
+                    size_t hdr_len = (size_t)((hdr_end + 4) - req);
+                    if (hdr_len >= req_cap) { buf_len = 0; hdr_end = NULL; break; }
+                    const char* cl = strcasestr(req, "\r\nContent-Length:");
+                    if (cl && cl < hdr_end) {
+                        const char* p = cl + 17;
+                        while (*p == ' ' || *p == '\t') p++;
+                        char* ep = NULL;
+                        unsigned long v = strtoul(p, &ep, 10);
+                        if (ep == p || v > (unsigned long)(req_cap - 1 - hdr_len)) {
+                            buf_len = 0; hdr_end = NULL; break;
+                        }
+                        content_len = (size_t)v;
+                    }
+                    req_total = hdr_len + content_len;
                 }
             }
             if (hdr_end && buf_len >= req_total) break;
@@ -1034,7 +1054,14 @@ static void* http_worker_fn(void* arg) {
         int keep_alive = req_wants_keepalive(req, hdr_end, http_ver);
         int send_rc = 0;
 
-        if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
+        if (strcmp(method, "GET") == 0 && strcmp(path, "/favicon.ico") == 0) {
+            char r204[256];
+            int hl = snprintf(r204, sizeof(r204),
+                              "HTTP/1.1 204 No Content\r\nCache-Control: public, max-age=86400\r\n"
+                              "Content-Length: 0\r\nConnection: %s\r\n\r\n",
+                              keep_alive ? "keep-alive" : "close");
+            send_rc = (hl > 0 && (size_t)hl < sizeof(r204)) ? send_all_blocking(cfd, r204, (size_t)hl) : -1;
+        } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
             DvbtAuthConfig ac_rx;
             dvbt_auth_load(&ac_rx);
             if (!ac_rx.enabled && dvbt_req_is_remote(req, peer_ip)) {
@@ -1055,7 +1082,7 @@ static void* http_worker_fn(void* arg) {
                                   "Cache-Control: no-store, no-cache, must-revalidate, private\r\n"
                                   "Content-Length: %zu\r\nConnection: %s\r\n\r\n",
                                   sizeof(lock_html) - 1, keep_alive ? "keep-alive" : "close");
-                send_rc = send_all_blocking(cfd, hdr, (size_t)hl);
+                send_rc = (hl > 0 && (size_t)hl < sizeof(hdr)) ? send_all_blocking(cfd, hdr, (size_t)hl) : -1;
                 if (send_rc == 0) send_rc = send_all_blocking(cfd, lock_html, sizeof(lock_html) - 1);
             } else {
                 char fpath[512];
@@ -1071,7 +1098,7 @@ static void* http_worker_fn(void* arg) {
             } else {
                 send_rc = serve_file(cfd, "/root/vendor/mpegts/mpegts.js", "application/javascript", keep_alive, "public, max-age=300");
             }
-        } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/h264_1slice_worker.js") == 0 || strcmp(path, "/h264_1slice.js") == 0 || strcmp(path, "/h264_1slice.wasm") == 0)) {
+        } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/h264_1slice_worker.js") == 0 || strcmp(path, "/h264_1slice.js") == 0 || strcmp(path, "/h264_1slice.wasm") == 0 || strcmp(path, "/mp2_enc.wasm") == 0)) {
             char fpath[512];
             snprintf(fpath, sizeof(fpath), "%s%s", w->web_dir, path);
             const char* ctype = strstr(path, ".wasm") ? "application/wasm" : "application/javascript";
@@ -1086,7 +1113,7 @@ static void* http_worker_fn(void* arg) {
                               "Content-Length: 0\r\nConnection: %s\r\n%s\r\n",
                               keep_alive ? "keep-alive" : "close",
                               keep_alive ? "Keep-Alive: timeout=15, max=200\r\n" : "");
-            send_rc = send_all_blocking(cfd, r204, (size_t)hl);
+            send_rc = (hl > 0 && (size_t)hl < sizeof(r204)) ? send_all_blocking(cfd, r204, (size_t)hl) : -1;
         } else {
             // Enforce shared session auth + RBAC (viewer/maia: status/stream/metrics; operator+: /api/config)
             int req_role = DVBT_ROLE_NONE;
@@ -1121,6 +1148,11 @@ static void* http_worker_fn(void* arg) {
                     send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
                 }
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/config") == 0) {
+                if (!dvbt_origin_allowed(req)) {
+                    send_rc = send_json_resp(cfd, 403, "Forbidden",
+                                             "{\"ok\":false,\"error\":\"Cross-origin request rejected\"}",
+                                             keep_alive, 1);
+                } else {
                 DvbtNetLock nl;
                 dvbt_net_lock_load(&nl);
                 int net_locked = dvbt_net_lock_is_active(&nl);
@@ -1144,16 +1176,26 @@ static void* http_worker_fn(void* arg) {
                     (void)parse_json_double(body, "gi_sel", &gi_d);
                     (void)parse_json_double(body, "gain_db", &gain_d);
                     (void)parse_json_str(body, "gain_mode", gmode, sizeof(gmode));
-                    if (!(bw_d >= 0.5 && bw_d <= 16.0)) bw_d = 6.0;
-                    if (has_freq && (freq_mhz < 70.0 || freq_mhz > 6000.0)) {
+                    if (has_freq && (!isfinite(freq_mhz) || freq_mhz < 70.0 || freq_mhz > 6000.0)) {
                         send_rc = send_json_resp(cfd, 400, "Bad Request",
                                                  "{\"ok\":false,\"error\":\"Enter a valid RX frequency (70–6000 MHz).\"}",
                                                  keep_alive, 1);
-                    } else if (!rx_bw_is_duplex(bw_d) && tx_lo_is_active()) {
+                    } else {
+                    if (!isfinite(bw_d) || bw_d < 0.5 || bw_d > 16.0) bw_d = 6.0;
+                    if (!isfinite(gi_d) || gi_d < 0.0 || gi_d > 3.0) gi_d = 0.0;
+                    if (!isfinite(gain_d)) gain_d = 50.0;
+                    if (gain_d < -3.0) gain_d = -3.0;
+                    if (gain_d > 71.0) gain_d = 71.0;
+                    if (strcmp(gmode, "slow_attack") != 0 && strcmp(gmode, "fast_attack") != 0 &&
+                        strcmp(gmode, "manual") != 0 && strcmp(gmode, "hybrid") != 0) {
+                        snprintf(gmode, sizeof(gmode), "slow_attack");
+                    }
+                    if (!rx_bw_is_duplex(bw_d) && tx_lo_is_active()) {
                         send_rc = send_json_resp(cfd, 409, "Conflict",
                                                  "{\"ok\":false,\"error\":\"Cannot change RX bandwidth away from 2/6 MHz while TX is active (shared 6.857143 MSPS clock).\"}",
                                                  keep_alive, 1);
                     } else {
+                        pthread_mutex_lock(&g_rx_cfg_mtx);
                         if (parse_json_str(body, "fec_rate", fec_str, sizeof(fec_str)) == 0) {
                             g_fec_rate_23 = (strcmp(fec_str, "2/3") == 0) ? 1 : 0;
                         }
@@ -1165,7 +1207,7 @@ static void* http_worker_fn(void* arg) {
                             if (w->fpga) w->fpga->chan2 = want2;
                         }
                         double taps_d = 0.0;
-                        if (parse_json_double(body, "pilot_smooth", &taps_d) == 0) {
+                        if (parse_json_double(body, "pilot_smooth", &taps_d) == 0 && isfinite(taps_d)) {
                             int taps = (int)taps_d;
                             if (taps == 0) taps = 1; // accept 0 or 1 for "off"
                             if (taps == 1 || taps == 3 || taps == 5 || taps == 7) {
@@ -1178,7 +1220,7 @@ static void* http_worker_fn(void* arg) {
                             g_vit_bits = (int)vb_d;
                         }
                         double soft_d = 0.0;
-                        if (parse_json_double(body, "soft_target", &soft_d) == 0 && soft_d >= 0.0 && soft_d <= 255.0) {
+                        if (parse_json_double(body, "soft_target", &soft_d) == 0 && isfinite(soft_d) && soft_d >= 0.0 && soft_d <= 255.0) {
                             g_soft_target = (int)soft_d;
                             pthread_mutex_lock(&g_soft_mtx);
                             g_soft_mean_ema = 0.0;   // re-measure from the next chunk
@@ -1190,7 +1232,7 @@ static void* http_worker_fn(void* arg) {
                         w->gi_sel = gi_sel;
                         pthread_mutex_unlock(&w->stats_lock);
 
-                        rx_park_for_reacquire(w->fpga, 0);
+                        rx_park_for_reacquire_locked(w->fpga, 0);
                         int rc = ad9361_configure(freq_mhz, bw_d, gmode, (int)gain_d);
                         if (w->fpga && w->fpga->regs) {
                             fpga_apply_ctrl(w->fpga, gi_sel, decim3);
@@ -1200,6 +1242,7 @@ static void* http_worker_fn(void* arg) {
                         g_pv_gen++;
                         pthread_mutex_unlock(&g_pv_mtx);
                         g_cfg_seq++;
+                        pthread_mutex_unlock(&g_rx_cfg_mtx);
                         {
                             char dt[96];
                             snprintf(dt, sizeof(dt), "Tuned %.3f MHz (BW %.2f MHz, FEC %s)", freq_mhz, bw_d, g_fec_rate_23 ? "2/3" : "1/2");
@@ -1209,6 +1252,8 @@ static void* http_worker_fn(void* arg) {
                         build_status_json(w, jbuf, sizeof(jbuf), rc == 0, rc == 0 ? "" : "AD9361 sysfs unavailable (offline host?)");
                         send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
                     }
+                    }
+                }
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/stream.ts") == 0) {
                 int have_room = (__atomic_load_n(&w->active_stream_clients, __ATOMIC_RELAXED) < MAX_HTTP_CLIENTS);
@@ -1224,6 +1269,7 @@ static void* http_worker_fn(void* arg) {
                     "Content-Type: video/mp2t\r\n"
                     "Cache-Control: no-cache, no-store, no-transform\r\n"
                     "X-Accel-Buffering: no\r\n"
+                    "X-Content-Type-Options: nosniff\r\n"
                     "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n";
                 if (send_all_blocking(cfd, hdr, strlen(hdr)) != 0) break;
@@ -1265,7 +1311,7 @@ static void* http_worker_fn(void* arg) {
                 int hl = snprintf(r404, sizeof(r404),
                                   "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: %s\r\n\r\nNot Found",
                                   keep_alive ? "keep-alive" : "close");
-                send_rc = send_all_blocking(cfd, r404, (size_t)hl);
+                send_rc = (hl > 0 && (size_t)hl < sizeof(r404)) ? send_all_blocking(cfd, r404, (size_t)hl) : -1;
             }
         }
 
@@ -3585,7 +3631,7 @@ int main(int argc, char** argv) {
     free(pipe2);
 
     ts_flush_tx(&ts);
-    if (ts.out_file) fclose(ts.out_file);
+    if (ts.out_file && ts.out_file != stdout) fclose(ts.out_file);
     if (ts.udp_sock >= 0) close(ts.udp_sock);
     RX_CLEANUP_THREADS();
 #undef RX_CLEANUP_THREADS

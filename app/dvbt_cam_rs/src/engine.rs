@@ -179,7 +179,62 @@ fn ensure_barcode_font(path: &str) {
 }
 
 fn ff_filter_path(p: &str) -> String {
-    p.replace('\\', "/").replace(':', "\\:")
+    p.replace('\\', "/").replace(':', "\\:").replace('\'', "\\'")
+}
+
+fn is_safe_dir_path(p: &str) -> bool {
+    let t = p.trim();
+    if t.is_empty() { return false; }
+    let path = Path::new(t);
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return false;
+        }
+    }
+    path.is_dir()
+}
+
+fn resolve_save_dir(requested: &str) -> PathBuf {
+    let req = requested.trim();
+    if is_safe_dir_path(req) {
+        if let Ok(c) = fs::canonicalize(req) {
+            return c;
+        }
+        return PathBuf::from(req);
+    }
+    let home_env = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    env::var(home_env)
+        .ok()
+        .map(|h| PathBuf::from(h).join("Downloads"))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(env::temp_dir)
+}
+
+fn scrub_private_text(mut s: String, sdr_ip: &str, visca_host: &str, sdr_user: &str) -> String {
+    if sdr_ip.len() >= 4 {
+        s = s.replace(sdr_ip, "<sdr-ip>");
+    }
+    if visca_host.len() >= 4 {
+        s = s.replace(visca_host, "<visca-host>");
+    }
+    if sdr_user.len() >= 3 {
+        s = s.replace(sdr_user, "<user>");
+    }
+    let home_env = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    if let Ok(home) = env::var(home_env) {
+        if home.len() >= 4 {
+            s = s.replace(&home, "<home>");
+            let home_fwd = home.replace('\\', "/");
+            if home_fwd != home {
+                s = s.replace(&home_fwd, "<home>");
+            }
+            let home_esc = home.replace('\\', "\\\\");
+            if home_esc != home {
+                s = s.replace(&home_esc, "<home>");
+            }
+        }
+    }
+    s
 }
 
 pub fn is_safe_host(h: &str) -> bool {
@@ -383,7 +438,6 @@ pub struct AppConfig {
     pub fps: String,
     pub profile: String,
     pub encoder: String,
-    pub channel: String,
     pub bw_mhz: f64,
     pub fec_rate: String,
     pub gi_sel: i32,
@@ -400,7 +454,6 @@ pub struct AppConfig {
     pub arm_sdr_tx: bool,
     pub preview_pct: i32,
     pub latency_overlay: bool,
-    pub rx_low_latency: bool,
     pub debug_log: bool,
     pub debug_log_dir: String,
     pub input_mode: String,
@@ -428,7 +481,6 @@ impl Default for AppConfig {
             fps: "30".to_string(),
             profile: "high_quality".to_string(),
             encoder: "auto".to_string(),
-            channel: "2m_23".to_string(),
             bw_mhz: 2.0,
             fec_rate: "2/3".to_string(),
             gi_sel: 0,
@@ -445,7 +497,6 @@ impl Default for AppConfig {
             arm_sdr_tx: true,
             preview_pct: 0,
             latency_overlay: false,
-            rx_low_latency: false,
             debug_log: false,
             debug_log_dir: String::new(),
             input_mode: "camera".to_string(),
@@ -469,12 +520,18 @@ impl AppConfig {
         self.modulation = normalize_modulation(&self.modulation);
         if self.width < 160 || self.width > 3840 { self.width = 1920; }
         if self.height < 120 || self.height > 2160 { self.height = 1080; }
-        if self.fps.is_empty() { self.fps = "30".to_string(); }
+        self.fps = match self.fps.trim() {
+            "15" | "24" | "25" | "29.97" | "30" | "60" => self.fps.trim().to_string(),
+            _ => "30".to_string(),
+        };
         if self.profile != "low_latency" { self.profile = "high_quality".to_string(); }
         if self.encoder.is_empty() { self.encoder = "auto".to_string(); }
         if self.transport != "tcp" { self.transport = "udp".to_string(); }
         if !self.tx_freq_mhz.is_finite() || self.tx_freq_mhz < 70.0 || self.tx_freq_mhz > 6000.0 {
             self.tx_freq_mhz = 0.0;
+        }
+        if !self.sdr_token.bytes().all(|b| b >= 0x21 && b <= 0x7E) || self.sdr_token.len() > 256 {
+            self.sdr_token.clear();
         }
         if self.tx_rf_port != 2 { self.tx_rf_port = 1; }
         if self.rx_rf_port != 2 { self.rx_rf_port = 1; }
@@ -527,7 +584,6 @@ impl AppConfig {
         if j.has("arm_sdr_tx") { self.arm_sdr_tx = j.get("arm_sdr_tx").as_bool(self.arm_sdr_tx); }
         if j.has("preview_pct") { self.preview_pct = j.get("preview_pct").as_int(self.preview_pct as i64) as i32; }
         if j.has("latency_overlay") { self.latency_overlay = j.get("latency_overlay").as_bool(self.latency_overlay); }
-        if j.has("rx_low_latency") { self.rx_low_latency = j.get("rx_low_latency").as_bool(self.rx_low_latency); }
         if j.has("debug_log") { self.debug_log = j.get("debug_log").as_bool(self.debug_log); }
         if j.has("debug_log_dir") { self.debug_log_dir = j.get("debug_log_dir").as_str("").trim().to_string(); }
         if j.has("input_mode") { self.input_mode = j.get("input_mode").as_str(&self.input_mode); }
@@ -567,7 +623,6 @@ impl AppConfig {
         j.set("fps", self.fps.as_str());
         j.set("profile", self.profile.as_str());
         j.set("encoder", self.encoder.as_str());
-        j.set("channel", self.channel.as_str());
         j.set("bw_mhz", self.bw_mhz);
         j.set("fec_rate", self.fec_rate.as_str());
         j.set("gi_sel", self.gi_sel);
@@ -584,7 +639,6 @@ impl AppConfig {
         j.set("arm_sdr_tx", self.arm_sdr_tx);
         j.set("preview_pct", self.preview_pct);
         j.set("latency_overlay", self.latency_overlay);
-        j.set("rx_low_latency", self.rx_low_latency);
         j.set("debug_log", self.debug_log);
         j.set("debug_log_dir", self.debug_log_dir.as_str());
         j.set("input_mode", self.input_mode.as_str());
@@ -653,27 +707,42 @@ pub fn load_saved_config() -> AppConfig {
     cfg
 }
 
+fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(data)?;
+        let _ = f.sync_all();
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, data)
+    }
+}
+
 pub fn save_config(cfg: &AppConfig) {
     let p = config_path();
     if let Some(par) = p.parent() {
         let _ = fs::create_dir_all(par);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(par, fs::Permissions::from_mode(0o700));
+        }
     }
     let data = format!("{}\n", cfg.to_json(true).dump_pretty(2));
     let mut tmp = p.clone();
     tmp.set_extension("json.tmp");
-    if fs::write(&tmp, &data).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
+    if write_private_file(&tmp, data.as_bytes()).is_ok() {
         if fs::rename(&tmp, &p).is_err() {
-            let _ = fs::write(&p, &data);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
-            }
+            let _ = write_private_file(&p, data.as_bytes());
             let _ = fs::remove_file(&tmp);
         }
     }
@@ -1170,9 +1239,13 @@ pub fn browse_folder(initial: &str) -> Option<String> {
             return None;
         }
         if which_exe("kdialog").is_some() {
-            let start = if !init.is_empty() && Path::new(init).is_dir() { init } else { "." };
+            let start = if !init.is_empty() && Path::new(init).is_dir() {
+                fs::canonicalize(init).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| ".".to_string())
+            } else {
+                ".".to_string()
+            };
             if let Ok(out) = Command::new("kdialog")
-                .args(["--getexistingdirectory", start, "--title", "Select Slideshow Media Folder"])
+                .args(["--title", "Select Slideshow Media Folder", "--getexistingdirectory", &start])
                 .output()
             {
                 if out.status.success() {
@@ -1698,6 +1771,7 @@ pub struct CamEngine {
     overlay_wake: (Mutex<()>, Condvar),
     hb_wake: (Mutex<u64>, Condvar),
     pub boot_id: String,
+    runtime_tmp_dir: PathBuf,
     clock_file: String,
     bar_file: String,
     bar_font_file: String,
@@ -1718,11 +1792,22 @@ pub struct CamEngine {
 
 impl CamEngine {
     pub fn new(initial_cfg: AppConfig, logs_dir: &str) -> Arc<Self> {
-        let td = env::temp_dir();
-        let clock_file = td.join("dvbt_cam_clock.txt").to_string_lossy().to_string();
-        let bar_file = td.join("dvbt_cam_bar.txt").to_string_lossy().to_string();
-        let bar_font_file = td.join("dvbt_cam_barcode.ttf").to_string_lossy().to_string();
-        let ping_file = td.join("dvbt_cam_ping.txt").to_string_lossy().to_string();
+        let base_td = env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+            .map(PathBuf::from)
+            .unwrap_or_else(env::temp_dir);
+        let runtime_tmp_dir = base_td.join(format!("dvbt-cam-{}", std::process::id()));
+        let _ = fs::create_dir_all(&runtime_tmp_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&runtime_tmp_dir, fs::Permissions::from_mode(0o700));
+        }
+        let clock_file = runtime_tmp_dir.join("clock.txt").to_string_lossy().to_string();
+        let bar_file = runtime_tmp_dir.join("bar.txt").to_string_lossy().to_string();
+        let bar_font_file = runtime_tmp_dir.join("barcode.ttf").to_string_lossy().to_string();
+        let ping_file = runtime_tmp_dir.join("ping.txt").to_string_lossy().to_string();
         ensure_barcode_font(&bar_font_file);
 
         let boot_id = unix_ms().to_string();
@@ -1844,6 +1929,7 @@ impl CamEngine {
             overlay_wake: (Mutex::new(()), Condvar::new()),
             hb_wake: (Mutex::new(0), Condvar::new()),
             boot_id,
+            runtime_tmp_dir,
             clock_file,
             bar_file,
             bar_font_file,
@@ -1913,6 +1999,7 @@ impl CamEngine {
         self.notify_overlay();
         self.notify_heartbeat();
         self.stop();
+        let _ = fs::remove_dir_all(&self.runtime_tmp_dir);
     }
 
     fn tx_heartbeat_loop(&self) {
@@ -2019,8 +2106,7 @@ impl CamEngine {
         while ls.live_log.len() > 250 {
             ls.live_log.pop_front();
         }
-        if ls.log_to_disk && !ls.logs_dir.is_empty() {
-            let _ = fs::create_dir_all(&ls.logs_dir);
+        if ls.log_to_disk && is_safe_dir_path(&ls.logs_dir) {
             let lp = Path::new(&ls.logs_dir).join("dvbt_cam_live.log");
             if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(lp) {
                 let _ = writeln!(f, "{}", line);
@@ -2070,6 +2156,7 @@ impl CamEngine {
         let old = {
             let mut s = self.state.lock().unwrap();
             s.stats_line.clear();
+            s.last_error.clear();
             s.mode = "idle".to_string();
             s.proc.take()
         };
@@ -2488,6 +2575,7 @@ impl CamEngine {
                     return true;
                 }
                 s.cfg.merge_from(ov, false);
+                reconcile_devices(&mut s);
                 save_config(&s.cfg);
             }
             let is_ss = s.cfg.input_mode == "slideshow";
@@ -2619,6 +2707,7 @@ impl CamEngine {
             let mut s = self.state.lock().unwrap();
             if let Some(ov) = override_cfg {
                 s.cfg.merge_from(ov, false);
+                reconcile_devices(&mut s);
                 save_config(&s.cfg);
             }
             if s.cfg.sdr_ip.is_empty() || !is_safe_host(&s.cfg.sdr_ip) {
@@ -2706,8 +2795,10 @@ impl CamEngine {
             } else {
                 let preset = if is_low_lat { "ultrafast" } else { "veryfast" };
                 let ncpu = thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(4).max(2);
-                let threads = if is_low_lat { (ncpu / 4).clamp(2, 6) } else { (ncpu / 3).clamp(4, 8) };
-                let lookahead = if is_low_lat { 0 } else { 6 };
+                // Keep x264 frame-level thread count tight: with sliced-threads=0 (single-slice IRD rule),
+                // every extra frame thread adds 1 full frame (33.3 ms) of encoder latency!
+                let threads = if is_low_lat { ncpu.min(2) } else { ncpu.min(3) };
+                let lookahead = if is_low_lat { 0 } else { 2 };
                 s.active_encoder = format!("x264 (CPU · {} · {}T)", preset, threads);
                 let x264p = format!(
                     "nal-hrd=cbr:force-cfr=1:pic-struct=1:aud=1:slices=1:sliced-threads=0:\
@@ -3017,6 +3108,7 @@ impl CamEngine {
             thread::spawn(move || {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 256];
+                let mut last_stderr_err = String::new();
                 let err_kws = ["error", "invalid", "failed", "cannot", "busy", "refused", "permission", "denied"];
                 loop {
                     let n = match errp.read(&mut chunk) {
@@ -3054,7 +3146,7 @@ impl CamEngine {
                             if err_kws.iter().any(|kw| lo.contains(kw))
                                 && !line.contains("Error submitting packet to decoder")
                             {
-                                s.last_error = line;
+                                last_stderr_err = line;
                             }
                         }
                     }
@@ -3067,16 +3159,20 @@ impl CamEngine {
                     let same = s.proc.as_ref().map(|p| Arc::ptr_eq(p, &proc_ref)).unwrap_or(false);
                     if same {
                         let up = s.started_at.elapsed().as_secs_f64();
-                        eng.log_event("EXIT", &format!("mode={} rc={} last_err={}", s.mode, rc, s.last_error));
+                        eng.log_event("EXIT", &format!("mode={} rc={} last_err={}", s.mode, rc, last_stderr_err));
                         if rc != 0 && s.mode == "streaming" && s.cfg.encoder == "auto"
                             && s.stream_used_nvenc && !s.stream_fallback_tried && (up < 5.0 || s.stream_got_frames < 5)
                         {
                             s.stream_fallback_tried = true;
                             do_sw_fallback = true;
+                            s.last_error.clear();
                             eng.log_event("FALLBACK", "NVENC failed at startup — retrying with x264 CPU");
-                        }
-                        if rc != 0 && s.last_error.is_empty() {
-                            s.last_error = format!("ffmpeg exited (code {})", rc);
+                        } else if rc != 0 {
+                            s.last_error = if !last_stderr_err.is_empty() {
+                                last_stderr_err
+                            } else {
+                                format!("ffmpeg exited (code {})", rc)
+                            };
                         }
                         s.proc = None;
                         s.mode = "idle".to_string();
@@ -3329,33 +3425,31 @@ impl CamEngine {
         rep.set("color_compare", cmp);
         rep.set("browser_metrics", bm);
 
-        let mut written_path = String::new();
-        let target_dir = if !save_dir.trim().is_empty() {
-            Some(PathBuf::from(save_dir.trim()))
-        } else {
-            let home_env = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-            let dl = env::var(home_env)
-                .ok()
-                .map(|h| PathBuf::from(h).join("Downloads"))
-                .filter(|p| p.is_dir());
-            Some(dl.unwrap_or_else(env::temp_dir))
+        let (visca_host, sdr_user) = {
+            let s = self.state.lock().unwrap();
+            (s.cfg.visca.host.clone(), s.cfg.sdr_user.clone())
         };
-        if let Some(dir) = target_dir {
-            let _ = fs::create_dir_all(&dir);
-            let fp = dir.join(&fname);
-            if fs::write(&fp, format!("{}\n", rep.dump_pretty(2))).is_ok() {
-                written_path = fp.to_string_lossy().to_string();
-            }
+        let scrubbed_text = format!(
+            "{}\n",
+            scrub_private_text(rep.dump_pretty(2), &sdr_ip, &visca_host, &sdr_user)
+        );
+        let scrubbed_rep = Json::parse(&scrubbed_text).unwrap_or(rep);
+
+        let mut written_path = String::new();
+        let dir = resolve_save_dir(save_dir);
+        let fp = dir.join(&fname);
+        if fs::write(&fp, &scrubbed_text).is_ok() {
+            written_path = fp.to_string_lossy().to_string();
         }
         let mut out = Json::object();
         out.set("ok", true);
         out.set("filename", fname);
         out.set("path", written_path);
-        out.set("report", rep);
+        out.set("report", scrubbed_rep);
         out
     }
 
-    pub fn capture_rx_calibration(&self, target: &str, test_url: &str) -> Json {
+    pub fn capture_rx_calibration(&self, target: &str) -> Json {
         let tgt = match target.trim().to_ascii_lowercase().as_str() {
             "upper" => "upper",
             "lower" => "lower",
@@ -3374,14 +3468,10 @@ impl CamEngine {
         if !self.ffmpeg_ok {
             return err_out("ffmpeg is not available.");
         }
-        let url = if !test_url.is_empty() {
-            test_url.to_string()
-        } else {
-            if sdr_ip.is_empty() || !is_safe_host(&sdr_ip) {
-                return err_out("Enter a valid LibreSDR IP address first.");
-            }
-            format!("http://{}:8088/stream.ts", sdr_ip)
-        };
+        if sdr_ip.is_empty() || !is_safe_host(&sdr_ip) {
+            return err_out("Enter a valid LibreSDR IP address first.");
+        }
+        let url = format!("http://{}:8088/stream.ts", sdr_ip);
 
         let exe = resolve_cmd_exe("ffmpeg");
         let mut cmd = Command::new(&exe);
@@ -3390,12 +3480,10 @@ impl CamEngine {
             "-hide_banner", "-loglevel", "error",
             "-fflags", "+nobuffer+discardcorrupt",
             "-probesize", "350000", "-analyzeduration", "900000",
+            "-rw_timeout", "4500000",
         ]);
-        if test_url.is_empty() {
-            cmd.args(["-rw_timeout", "4500000"]);
-            if !sdr_tok.is_empty() {
-                cmd.args(["-headers", &format!("Authorization: Bearer {}\r\n", sdr_tok)]);
-            }
+        if !sdr_tok.is_empty() {
+            cmd.args(["-headers", &format!("Authorization: Bearer {}\r\n", sdr_tok)]);
         }
         cmd.args([
             "-i", &url,
@@ -3722,22 +3810,10 @@ impl CamEngine {
         ]);
 
         let mut written_path = String::new();
-        let target_dir = if !save_dir.trim().is_empty() {
-            Some(PathBuf::from(save_dir.trim()))
-        } else {
-            let home_env = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-            let dl = env::var(home_env)
-                .ok()
-                .map(|h| PathBuf::from(h).join("Downloads"))
-                .filter(|p| p.is_dir());
-            Some(dl.unwrap_or_else(env::temp_dir))
-        };
-        if let Some(dir) = target_dir {
-            let _ = fs::create_dir_all(&dir);
-            let fp = dir.join(&zip_fname);
-            if fs::write(&fp, &zip_bytes).is_ok() {
-                written_path = fp.to_string_lossy().to_string();
-            }
+        let dir = resolve_save_dir(save_dir);
+        let fp = dir.join(&zip_fname);
+        if fs::write(&fp, &zip_bytes).is_ok() {
+            written_path = fp.to_string_lossy().to_string();
         }
         let mut out = Json::object();
         out.set("ok", !written_path.is_empty());
@@ -3824,7 +3900,7 @@ fn build_zip_store(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
-fn reconcile_devices(s: &mut EngineState) {
+pub fn reconcile_devices(s: &mut EngineState) {
     if !s.devices.videos.iter().any(|v| v.id == s.cfg.video_dev) {
         s.cfg.video_dev = s.devices.videos.first().map(|v| v.id.clone()).unwrap_or_default();
     }

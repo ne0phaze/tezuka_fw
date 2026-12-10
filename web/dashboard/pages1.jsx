@@ -200,96 +200,6 @@ function Dashboard({ d, ver }) {
 
 }
 
-// ---- RF Parameters --------------------------------------------------------
-function RFParams() {
-  const [freqHz, setFreqHz] = useS1(437000000);
-  const [srHz, setSrHz] = useS1(2400000);
-  const [bwHz, setBwHz] = useS1(1920000);
-  const [bwAuto, setBwAuto] = useS1(true);
-  const [rxGain, setRxGain] = useS1(38);
-  const [txGain, setTxGain] = useS1(-11);
-  const [txFreqHz, setTxFreqHz] = useS1(437000000);
-  const [linked, setLinked] = useS1(true);
-  const [agc, setAgc] = useS1("manual");
-  const [decim, setDecim] = useS1("None");
-  const [interp, setInterp] = useS1("None");
-  const [dirty, setDirty] = useS1(false);
-  const facMap = { None: 1, "×2": 2, "×4": 4 };
-  const hostRate = (f) => (srHz / 1e6 / facMap[f]).toFixed(3) + " MS/s";
-  const mk = (fn) => (v) => {fn(v);setDirty(true);};
-  const txF = linked ? freqHz : txFreqHz;
-  const bwShown = bwAuto ? srHz : bwHz;
-
-  return (
-    <div className="page">
-      <div className="grid-12">
-        <Card title="Baseband" sub="Sample rate & RF bandwidth — shared by RX and TX" className="span-12"
-        right={<span className="pill pill-neutral">RX + TX</span>}>
-          <div className="bw-grid">
-            <div>
-              <div className="bw-field-head"><span className="field-label">Sample rate</span></div>
-              <FreqTuner value={srHz} digits={9} min={520833} max={61440000} unit="S/s" sub={(v) => (v / 1e6).toFixed(3) + " MS/s"} onChange={mk(setSrHz)} />
-            </div>
-            <div>
-              <div className="bw-field-head"><span className="field-label">Bandwidth</span><Checkbox checked={bwAuto} onChange={(v) => {setBwAuto(v);setDirty(true);}} label="Auto" /></div>
-              <div className={bwAuto ? "ftuner-disabled" : ""}>
-                <FreqTuner value={bwShown} digits={8} min={200000} max={56000000} unit="Hz" sub={(v) => (v / 1e6).toFixed(3) + " MHz"} onChange={bwAuto ? () => {} : mk(setBwHz)} />
-              </div>
-            </div>
-          </div>
-          <div className="ftuner-hint">{bwAuto ? "Bandwidth follows the sample rate automatically." : "Scroll or click a digit to set the RF channel bandwidth."}</div>
-        </Card>
-
-        <Card title="RX path" sub="AD9363 receive chain" className="span-6">
-          <Field label="Center frequency" hint="47 MHz – 6 GHz · scroll or click a digit to tune">
-            <FreqTuner value={freqHz} digits={12} min={47e6} max={6e9} unit="Hz" sub={(v) => (v / 1e6).toFixed(3) + " MHz"} onChange={mk(setFreqHz)} />
-          </Field>
-          <Field label="Gain control">
-            <div className="seg">
-              {["manual", "slow", "fast"].map((m) =>
-              <button key={m} className={agc === m ? "seg-on" : ""} onClick={() => {setAgc(m);setDirty(true);}}>{m === "manual" ? "Manual" : m === "slow" ? "Slow AGC" : "Fast AGC"}</button>
-              )}
-            </div>
-          </Field>
-          <Field label="RX gain" hint={agc !== "manual" ? "Disabled while AGC active" : "0 – 73 dB"}>
-            <Slider value={rxGain} min={0} max={73} step={1} onChange={mk(setRxGain)} unit=" dB" />
-          </Field>
-          <Field label="AD9361 decimation" hint={`RX FIR · ${hostRate(decim)} to host`}>
-            <Select value={decim} onChange={(v) => {setDecim(v);setDirty(true);}} options={["None", "×2", "×4"]} />
-          </Field>
-        </Card>
-
-        <Card title="TX path" sub="AD9363 transmit chain" className="span-6">
-          <Field label="Follow RX" hint={linked ? "TX frequency tracks the RX path" : "TX tuned independently of RX"}>
-            <Toggle on={linked} onChange={(v) => {setLinked(v);setDirty(true);}} labels={["Independent", "Linked"]} />
-          </Field>
-          <Field label="Center frequency" hint="47 MHz – 6 GHz · scroll or click a digit to tune">
-            <FreqTuner value={txF} digits={12} min={47e6} max={6e9} unit="Hz" sub={(v) => (v / 1e6).toFixed(3) + " MHz"} onChange={linked ? mk(setFreqHz) : mk(setTxFreqHz)} />
-          </Field>
-          <Field label="TX attenuation" hint="0 to −89.75 dB">
-            <Slider value={txGain} min={-89} max={0} step={0.25} onChange={mk(setTxGain)} unit=" dB" fmt={(v) => v.toFixed(2)} />
-          </Field>
-          <Field label="AD9361 interpolation" hint={`TX FIR · ${hostRate(interp)} from host`}>
-            <Select value={interp} onChange={(v) => {setInterp(v);setDirty(true);}} options={["None", "×2", "×4"]} />
-          </Field>
-          <div className="info-note">
-            <Icon name="versions" size={16} />
-            <p>Changes are staged and applied to the SDR in one transaction. The DATV modulator inherits the TX frequency set here unless overridden.</p>
-          </div>
-        </Card>
-      </div>
-
-      <div className={`action-bar ${dirty ? "show" : ""}`}>
-        <span>{dirty ? "Unsaved parameter changes" : "All changes applied"}</span>
-        <div className="ab-btns">
-          <button className="btn ghost" onClick={() => setDirty(false)}>Reset</button>
-          <button className="btn primary" onClick={() => setDirty(false)}><Icon name="check" size={16} />Apply</button>
-        </div>
-      </div>
-    </div>);
-
-}
-
 function CrtField({ pfx, val, sfx, onChange, center, readOnly }) {
   return (
     <span className={`hp-fld ${center ? "ctr" : ""}`}>
@@ -303,91 +213,6 @@ function CrtField({ pfx, val, sfx, onChange, center, readOnly }) {
       {sfx ? <span className="hp-sfx">{sfx}</span> : null}
     </span>
   );
-}
-
-function SpectrumStub({ freq, bw }) {
-  const [tick, setTick] = useS1(0);
-  React.useEffect(() => {const id = setInterval(() => setTick((t) => t + 1), 420);return () => clearInterval(id);}, []);
-
-  // editable analyzer fields
-  const [f, setF] = useS1({
-    ref: "-10.0", div: "10", range: "-10.0", mkrF: freq.toFixed(3), mkrL: "-10.3",
-    center: freq.toFixed(3), span: bw.toFixed(3), rbw: "30", vbw: "10", st: "104",
-  });
-  const upd = (k) => (e) => setF((s) => ({ ...s, [k]: e.target.value }));
-
-  // ---- screen geometry (graticule fills the SVG) ----
-  const GW = 1340, GH = 544, cols = 10, rows = 8;
-
-  // ---- flat-top band-pass response; width tracks the SPAN field ----
-  const spanNum = parseFloat(f.span) || bw;
-  const c = 0.5, hw = Math.max(0.045, Math.min(0.46, 0.165 * (bw / spanNum)));
-  const level = (t, rnd) => {
-    const d = Math.abs(t - c);
-    const floor = 0.13 + (rnd ? (Math.random() - 0.5) * 0.035 : 0);
-    if (d <= hw) return 0.90 + 0.022 * Math.sin(t * 71) + 0.010 * Math.sin(t * 26);
-    const o = d - hw;
-    const skirt = 0.90 * Math.exp(-Math.pow(o / 0.012, 2)); // steep edge
-    const lobe = 0.34 * Math.exp(-Math.pow((o - 0.055) / 0.045, 2)); // shoulder bump
-    return Math.max(floor, skirt, lobe + floor * 0.45);
-  };
-  const n = 280;
-  const X = (t) => t * GW;
-  const Y = (v) => GH - Math.max(0.02, Math.min(0.98, v)) * GH;
-  const trace = Array.from({ length: n }, (_, i) => {
-    const t = i / (n - 1);
-    return `${i === 0 ? "M" : "L"} ${X(t).toFixed(1)} ${Y(level(t, true)).toFixed(1)}`;
-  }).join(" ");
-  const area = `${trace} L ${GW} ${GH} L 0 ${GH} Z`;
-  const mk = [c - hw, c + hw, c + hw + 0.009];
-  const markers = mk.map((t) => ({ x: X(t), y: Y(level(t, false)) }));
-
-  return (
-    <div className="hp-crt">
-      <div className="hp-rows">
-        <div className="hp-row">
-          <CrtField pfx="REF" val={f.ref} sfx="dBm" onChange={upd("ref")} />
-          <CrtField pfx="MKR" val={f.mkrF} sfx="MHz" onChange={upd("mkrF")} />
-        </div>
-        <div className="hp-row">
-          <CrtField val={f.div} sfx="dB/DIV" onChange={upd("div")} />
-          <CrtField pfx="RANGE" val={f.range} sfx="dBm" onChange={upd("range")} center />
-          <CrtField val={f.mkrL} sfx="dB" onChange={upd("mkrL")} />
-        </div>
-      </div>
-
-      <div className="hp-screen">
-        <svg viewBox={`0 0 ${GW} ${GH}`} preserveAspectRatio="none" role="img" aria-label="Spectrum analyzer display">
-          <g>
-            {Array.from({ length: cols + 1 }, (_, i) => {
-              const x = (i * GW) / cols, ctr = i === cols / 2;
-              return <line key={"v" + i} x1={x} x2={x} y1={0} y2={GH} className={ctr ? "hp-grat-c" : "hp-grat"} />;
-            })}
-            {Array.from({ length: rows + 1 }, (_, i) => {
-              const y = (i * GH) / rows, ctr = i === rows / 2;
-              return <line key={"h" + i} x1={0} x2={GW} y1={y} y2={y} className={ctr ? "hp-grat-c" : "hp-grat"} />;
-            })}
-            <rect x={1} y={1} width={GW - 2} height={GH - 2} className="hp-frame" />
-          </g>
-          <path d={area} className="hp-fill" />
-          <path d={trace} className="hp-trace" />
-          {markers.map((m, i) => <circle key={i} cx={m.x} cy={m.y} r="5" className="hp-mkr" />)}
-        </svg>
-      </div>
-
-      <div className="hp-rows">
-        <div className="hp-row">
-          <CrtField pfx="CENTER" val={f.center} sfx="MHz" onChange={upd("center")} />
-          <CrtField pfx="SPAN" val={f.span} sfx="MHz" onChange={upd("span")} />
-        </div>
-        <div className="hp-row sm">
-          <CrtField pfx="RBW" val={f.rbw} sfx="kHz" onChange={upd("rbw")} />
-          <CrtField pfx="VBW" val={f.vbw} sfx="kHz" onChange={upd("vbw")} center />
-          <CrtField pfx="ST" val={f.st} sfx="ms" onChange={upd("st")} />
-        </div>
-      </div>
-    </div>);
-
 }
 
 // ---- Spectrum Page — HP CRT style, fresh canvas implementation ---------------
@@ -905,6 +730,7 @@ function SpectrumPage({ d }) {
   // WebSocket connection
   useSpE(() => {
     let destroyed = false;
+    let reconTimer = null;
     const host  = window._tezukaDevHost || window.location.hostname;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 
@@ -918,10 +744,11 @@ function SpectrumPage({ d }) {
       wsRef.current = ws;
       setWsState('connecting');
 
-      ws.onopen  = () => setWsState('connected');
+      ws.onopen  = () => { if (!destroyed) setWsState('connected'); };
       ws.onclose = () => {
+        if (destroyed) return;
         setWsState('disconnected');
-        if (!destroyed) setTimeout(connect, 2000);
+        reconTimer = setTimeout(connect, 2000);
       };
       ws.onerror = () => {};
 
@@ -966,7 +793,7 @@ function SpectrumPage({ d }) {
       };
     }
     connect();
-    return () => { destroyed = true; try { wsRef.current?.close(); } catch(_) {} };
+    return () => { destroyed = true; clearTimeout(reconTimer); try { wsRef.current?.close(); } catch(_) {} };
   }, []);
 
   // Publish rx/frequency, or rx/sweep/frequency while sweeping — throttled
@@ -1327,4 +1154,4 @@ function SpectrumPage({ d }) {
   );
 }
 
-Object.assign(window, { Dashboard, RFParams, SpectrumPage, NICE_SPANS, stepSpan });
+Object.assign(window, { Dashboard, SpectrumPage, NICE_SPANS, stepSpan });

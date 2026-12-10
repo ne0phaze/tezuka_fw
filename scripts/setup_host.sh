@@ -135,6 +135,6 @@ make -C "${ROOT_DIR}" verify
 
 echo ""
 echo "Setup complete! Next steps:"
-echo "  1. Start RX (:8088) + TX (:8089):   ./sw/start_all.sh <sdr-ip>"
-echo "  2. Optional PC boot auto-start:     ./scripts/install_systemd.sh <sdr-ip>"
-echo "  3. Deploy web UI/daemon to SDR:     ./sw/deploy_to_libresdr.sh <sdr-ip>"
+echo "  1. Deploy firmware/web UI to SDR:   ./sw/deploy_to_libresdr.sh <sdr-ip>"
+echo "  2. Build native desktop app:        make -C app/dvbt_cam_rs linux windows"
+echo "  3. Build bootable SD image:         python3 scripts/build_sd_release.py <tezuka-dir> <out.zip>"

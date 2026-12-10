@@ -11,15 +11,13 @@ Communication via MQTT WebSocket (`ws://[host]:9001/mqtt`) et WebSocket binaire 
 |---|---|
 | `Tezuka Dashboard.html` | Point d'entrée ; charge tous les `.jsx` dans l'ordre |
 | `Tezuka Dashboard (standalone).html` | Fichier auto-contenu pour distribution (ne pas éditer) |
-| `Tezuka Spectrum.html` | Visionneuse de spectre autonome, sans React ni build |
-| `app.jsx` | Shell applicatif : `<Sidebar>`, `<Topbar>`, routage hash, panneau Tweaks |
+| `app.jsx` | Shell applicatif : `<Sidebar>`, `<Topbar>`, routage hash |
 | `data.jsx` | Hook `useLiveData()` — connexion MQTT réelle + simulation 1 Hz ; primitives UI partagées |
 | `pages1.jsx` | Dashboard · Spectrum |
 | `pages2.jsx` | DATV · Versions · Analysis · Network · Transverter · IQ Tape · Signal Generator · Calibrate · Diagnostic · Reboot · Operator · Kalibrate · Persistent · GPIO · Performance |
 | `pages3.jsx` | Architecture (schéma fonctionnel AD9361 cliquable) |
 | `charts.jsx` | Primitives graphiques : `Donut`, `BarGauge`, `RadialGauge`, `DialGauge`, `StreamChart`, `Sparkline`, `XYChart` |
 | `tuner.jsx` | `<FreqTuner>` — saisie fréquence chiffre par chiffre (molette, clavier, clic) |
-| `tweaks-panel.jsx` | `useTweaks` hook + panneau de personnalisation glissable |
 | `icons.jsx` | Sprite SVG `<Icon name="..." size={N} />` |
 | `styles.css` | CSS complet — thème sombre, propriétés personnalisées accent/densité |
 | `vendor/spectrum.js` | Classe `Spectrum` — trace FFT + waterfall canvas, zoom/pan, sweep stitching |
@@ -659,5 +657,5 @@ python3 -m http.server 8080
 
 Pour pointer vers un device distant, modifier `MQTT_DEV_HOST` dans `data.jsx` :
 ```js
-const MQTT_DEV_HOST = '10.0.0.61';  // adresse IP du Tezuka
+const MQTT_DEV_HOST = '<sdr-ip>';  // adresse IP du Tezuka
 ```

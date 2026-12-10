@@ -167,7 +167,7 @@ cp -f "${REL_DIR}/bin/dvbt_ssdpd_arm"     "${STAGE}/dvbt_ssdpd"
 cp -f "${REL_DIR}/bin/ffmpeg_remux_arm"   "${STAGE}/ffmpeg_remux"
 [ -f "${FPGA_UTIL}" ] && cp -f "${FPGA_UTIL}" "${STAGE}/fpga_util.json"
 cp -f "${REL_DIR}/test_cards/"test_*.ts   "${STAGE}/test_cards/"
-for f in index.html tx_standalone.html webcam_browser.html mpegts.js h264_1slice_worker.js h264_1slice.js h264_1slice.wasm; do
+for f in index.html tx_standalone.html webcam_browser.html mpegts.js h264_1slice_worker.js h264_1slice.js h264_1slice.wasm mp2_enc.wasm; do
     [ -f "${ROOT_DIR}/web/${f}" ] && cp -f "${ROOT_DIR}/web/${f}" "${STAGE}/web/${f}"
 done
 [ -f "${ROOT_DIR}/web/tezuka_index.html" ] && cp -f "${ROOT_DIR}/web/tezuka_index.html" "${STAGE}/tezuka_index.html"

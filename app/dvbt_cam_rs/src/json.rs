@@ -167,7 +167,7 @@ impl Json {
             b: input.as_bytes(),
             pos: 0,
         };
-        let v = p.parse_val()?;
+        let v = p.parse_val(0)?;
         p.skip_ws();
         if p.pos == p.b.len() {
             Some(v)
@@ -250,7 +250,10 @@ impl<'a> Parser<'a> {
     fn peek(&self) -> Option<u8> {
         self.b.get(self.pos).copied()
     }
-    fn parse_val(&mut self) -> Option<Json> {
+    fn parse_val(&mut self, depth: usize) -> Option<Json> {
+        if depth > 64 {
+            return None;
+        }
         self.skip_ws();
         match self.peek()? {
             b'n' => {
@@ -278,8 +281,8 @@ impl<'a> Parser<'a> {
                 }
             }
             b'"' => Some(Json::Str(self.parse_str()?)),
-            b'[' => self.parse_arr(),
-            b'{' => self.parse_obj(),
+            b'[' => self.parse_arr(depth + 1),
+            b'{' => self.parse_obj(depth + 1),
             b'-' | b'0'..=b'9' => self.parse_num(),
             _ => None,
         }
@@ -360,7 +363,7 @@ impl<'a> Parser<'a> {
         let n = s.parse::<f64>().ok()?;
         Some(Json::Num(n))
     }
-    fn parse_arr(&mut self) -> Option<Json> {
+    fn parse_arr(&mut self, depth: usize) -> Option<Json> {
         self.pos += 1;
         let mut arr = Vec::new();
         self.skip_ws();
@@ -369,7 +372,7 @@ impl<'a> Parser<'a> {
             return Some(Json::Arr(arr));
         }
         loop {
-            arr.push(self.parse_val()?);
+            arr.push(self.parse_val(depth)?);
             self.skip_ws();
             match self.peek()? {
                 b',' => self.pos += 1,
@@ -381,7 +384,7 @@ impl<'a> Parser<'a> {
             }
         }
     }
-    fn parse_obj(&mut self) -> Option<Json> {
+    fn parse_obj(&mut self, depth: usize) -> Option<Json> {
         self.pos += 1;
         let mut map = BTreeMap::new();
         self.skip_ws();
@@ -397,7 +400,7 @@ impl<'a> Parser<'a> {
                 return None;
             }
             self.pos += 1;
-            let v = self.parse_val()?;
+            let v = self.parse_val(depth)?;
             map.insert(k, v);
             self.skip_ws();
             match self.peek()? {

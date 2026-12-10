@@ -144,12 +144,7 @@ function Topbar({ onMenu, route, mqtt, ver, singlePort, auth }) {
             <span className="mqtt-chip up"><i />DVB-T</span>
           )
         ) : (
-          <>
-            <span className={`mqtt-chip ${mqtt ? "up" : ""}`}><i />MQTT</span>
-            <button className="icon-btn"><Icon name="bell" size={18} /></button>
-            <button className="icon-btn"><Icon name="grid" size={18} /></button>
-            <button className="icon-btn"><Icon name="settings" size={18} /></button>
-          </>
+          <span className={`mqtt-chip ${mqtt ? "up" : ""}`}><i />MQTT</span>
         )}
       </div>
     </header>
@@ -178,9 +173,12 @@ function setDashAuthToken(tok, maxAgeSec = 604800) {
     if (tok) localStorage.setItem("dvbt_auth_token", tok);
     else localStorage.removeItem("dvbt_auth_token");
   } catch (e) {}
-  document.cookie = tok
-    ? `dvbt_auth=${tok}; Path=/; SameSite=Lax; Max-Age=${maxAgeSec}`
-    : "dvbt_auth=; Path=/; SameSite=Lax; Max-Age=0";
+  if (!isSinglePortGateway()) {
+    const sec = location.protocol === "https:" ? "; Secure" : "";
+    document.cookie = tok
+      ? `dvbt_auth=${tok}; Path=/; SameSite=Lax${sec}; Max-Age=${maxAgeSec}`
+      : `dvbt_auth=; Path=/; SameSite=Lax${sec}; Max-Age=0`;
+  }
 }
 function dashAuthHeaders(extra = {}) {
   const t = getDashAuthToken();
@@ -317,7 +315,7 @@ function LoginGate({ apiBase, allowRegister = true, onLoggedIn }) {
 
 function App() {
   const singlePort = isSinglePortGateway();
-  const [t, setTweak] = useTweaks(TWEAK_DEFAULTS);
+  const t = TWEAK_DEFAULTS;
   const [startupApp, setStartupAppState] = useA(() => getSavedStartupApp());
   const [route, setRoute] = useA(() => {
     const h = location.hash.replace("#", "");
@@ -377,20 +375,12 @@ function App() {
             pendingCount: isRemoteLocked ? 0 : Number(a.pending_count || 0),
           });
           if (!isRemoteLocked && a.authenticated) loadOperator();
-        } else if (isPrivateHost) {
-          setAuth({ checked: true, enabled: false, allowRegister: true, authenticated: true, unreachable: false, remoteLocked: false, viaCf: false, username: "", role: "admin", callsign: "", pendingCallsign: "", pendingCount: 0 });
-          loadOperator();
         } else {
-          setAuth({ checked: true, enabled: true, allowRegister: true, authenticated: false, unreachable: true, remoteLocked: false, viaCf: true, username: "", role: "none", callsign: "", pendingCallsign: "", pendingCount: 0 });
+          setAuth({ checked: true, enabled: true, allowRegister: true, authenticated: false, unreachable: true, remoteLocked: false, viaCf: !isPrivateHost, username: "", role: "none", callsign: "", pendingCallsign: "", pendingCount: 0 });
         }
       })
       .catch(() => {
-        if (isPrivateHost) {
-          setAuth({ checked: true, enabled: false, allowRegister: true, authenticated: true, unreachable: false, remoteLocked: false, viaCf: false, username: "", role: "admin", callsign: "", pendingCallsign: "", pendingCount: 0 });
-          loadOperator();
-        } else {
-          setAuth({ checked: true, enabled: true, allowRegister: true, authenticated: false, unreachable: true, remoteLocked: false, viaCf: true, username: "", role: "none", callsign: "", pendingCallsign: "", pendingCount: 0 });
-        }
+        setAuth({ checked: true, enabled: true, allowRegister: true, authenticated: false, unreachable: true, remoteLocked: false, viaCf: !isPrivateHost, username: "", role: "none", callsign: "", pendingCallsign: "", pendingCount: 0 });
       });
   };
 
@@ -530,22 +520,24 @@ function App() {
     : route;
   const navItems = getNavForSession(singlePort, activeRole, hideTxPage);
 
-  // When returning to DVB-T Webcam or DVB-T Receiver from another page (e.g., Maia SDR),
+  // When returning to DVB-T Webcam or DVB-T Receiver from an RF-altering page (e.g., Maia SDR / Spectrum),
   // restore the shared 6.857143 MSPS clock (and the user's first saved RX preset if configured).
   const prevRouteRef = React.useRef(null);
   useAE(() => {
     if (!auth.checked || !auth.authenticated) return;
     const prev = prevRouteRef.current;
     prevRouteRef.current = effectiveRoute;
-    if (!canTx || prev === null || prev === effectiveRoute) return;
+    const rfPages = ["maiasdr", "spectrum", "radioastro", "classifier", "radio"];
+    if (!canTx || prev === null || prev === effectiveRoute || !rfPages.includes(prev)) return;
     if (effectiveRoute !== "dvbt_webcam" && effectiveRoute !== "dvbt_rx") return;
+    const ac = new AbortController();
     const base = rxApiBase();
     Promise.all([
-      fetch(base + "/api/status", { cache: "no-store", credentials: "same-origin", headers: dashAuthHeaders() }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
-      fetch(txApiBase() + "/api/presets", { cache: "no-store", credentials: "same-origin", headers: dashAuthHeaders() }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch(base + "/api/status", { cache: "no-store", credentials: "same-origin", headers: dashAuthHeaders(), signal: ac.signal }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch(txApiBase() + "/api/presets", { cache: "no-store", credentials: "same-origin", headers: dashAuthHeaders(), signal: ac.signal }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
     ])
       .then(([s, pj]) => {
-        if (!s || !s.ok) return;
+        if (!s || !s.ok || ac.signal.aborted) return;
         if (!isAdminSession && s.net_lock) return;
         const firstRx = (pj && pj.ok && Array.isArray(pj.rx) && pj.rx.length > 0) ? pj.rx[0] : null;
         const fsOk = Math.abs(Number(s.fs_hz || 0) - 6857143) < 100;
@@ -557,6 +549,7 @@ function App() {
             method: "POST",
             credentials: "same-origin",
             headers: dashAuthHeaders({ "Content-Type": "application/json" }),
+            signal: ac.signal,
             body: JSON.stringify({
               freq_mhz: Number(firstRx.freq_mhz),
               bw_mhz: Number(firstRx.bw_mhz) || 6,
@@ -572,6 +565,7 @@ function App() {
           method: "POST",
           credentials: "same-origin",
           headers: dashAuthHeaders({ "Content-Type": "application/json" }),
+          signal: ac.signal,
           body: JSON.stringify({
             bw_mhz: (s.fpga && s.fpga.decim3) ? 2 : 6,
             fec_rate: s.fec_rate || "1/2",
@@ -582,6 +576,7 @@ function App() {
         });
       })
       .catch(() => {});
+    return () => { try { ac.abort(); } catch (e) {} };
   }, [effectiveRoute, auth.checked, auth.authenticated, canTx, isAdminSession]);
 
   const page = () => {
@@ -625,7 +620,7 @@ function App() {
       case "clkref": return <ClockRef d={d} />;
       case "midi": return <MidiPage d={d} />;
       case "reboot": return <Reboot d={d} ver={ver} />;
-      case "operator": return <Operator d={d} operator={op} firstRun={false} apiBase={txApiBase()} auth={auth} startupApp={startupApp} onStartupAppChange={handleStartupAppChange} onAuthChanged={handleAuthChanged} onSaved={handleOperatorSaved} />;
+      case "operator": return <Operator d={d} operator={op} firstRun={false} apiBase={txApiBase()} auth={auth} hideTxPage={hideTxPage} startupApp={startupApp} onStartupAppChange={handleStartupAppChange} onAuthChanged={handleAuthChanged} onSaved={handleOperatorSaved} />;
       case "radio": return <RadioPage d={d} />;
       case "docs": return <Documentation singlePort={false} isAdmin={isAdminSession} />;
       default: return <Dashboard d={d} ver={ver} />;
@@ -689,16 +684,6 @@ function App() {
         <Topbar onMenu={() => setCollapsed((c) => !c)} route={effectiveRoute} mqtt={d.mqtt} ver={ver} singlePort={singlePort} auth={auth} />
         <div className="scroll" key={effectiveRoute}>{page()}</div>
       </div>
-
-      <TweaksPanel>
-        <TweakSection label="Accent" />
-        <TweakColor label="Primary" value={t.accent} options={["#F5B301", "#FF7847", "#46D39A", "#5BB1F5", "#C68BFF"]} onChange={(v) => setTweak("accent", v)} />
-        <TweakColor label="Secondary" value={t.accent2} options={["#5BB1F5", "#F5B301", "#46D39A", "#FF7847", "#C68BFF"]} onChange={(v) => setTweak("accent2", v)} />
-        <TweakSection label="Layout" />
-        <TweakRadio label="Density" value={t.density} options={["compact", "regular", "comfy"]} onChange={(v) => setTweak("density", v)} />
-        <TweakToggle label="Sidebar labels" value={t.labels} onChange={(v) => setTweak("labels", v)} />
-        <TweakToggle label="Mono readouts" value={t.monoReadout} onChange={(v) => setTweak("monoReadout", v)} />
-      </TweaksPanel>
 
       {weakKeyModal.open && (
         <div style={{ position: "fixed", inset: 0, zIndex: 9999, background: "rgba(0,0,0,0.74)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>

@@ -28,7 +28,6 @@ python3 -m http.server 8080
 | File | Role |
 |------|------|
 | `Tezuka Dashboard.html` | Entry point; loads all `.jsx` in order |
-| `tweaks-panel.jsx` | `useTweaks` hook + draggable Tweaks panel (accent colors, density, sidebar labels) |
 | `icons.jsx` | `<Icon name="..." size={N} />` SVG icon sprite |
 | `charts.jsx` | Chart/gauge primitives: `Donut`, `BarGauge`, `RadialGauge`, `DialGauge`, `StreamChart`, `Sparkline`, `XYChart` |
 | `paho-mqtt-min.js` | Paho MQTT client (copied from firmware MSD); loaded as a plain `<script>` before the JSX files |
@@ -42,7 +41,7 @@ python3 -m http.server 8080
 
 ## Architecture
 
-**Global namespace via `window`**: because there's no module system, every file that exports symbols does so via `Object.assign(window, { ... })`. Load order in the HTML matters — `tweaks-panel.jsx` and `data.jsx` must come before any page file.
+**Global namespace via `window`**: because there's no module system, every file that exports symbols does so via `Object.assign(window, { ... })`. Load order in the HTML matters — `data.jsx` must come before any page file.
 
 **Routing**: hash-based (`location.hash`). The `NAV` array in `app.jsx` defines all routes. Adding a page requires: (1) a new case in the `page()` switch, (2) an entry in `NAV`, (3) a title in `TITLES`.
 

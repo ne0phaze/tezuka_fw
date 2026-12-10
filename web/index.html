@@ -487,9 +487,12 @@ function setAuthToken(tok, maxAgeSec = 604800) {
     if (tok) localStorage.setItem('dvbt_auth_token', tok);
     else localStorage.removeItem('dvbt_auth_token');
   } catch (e) {}
-  document.cookie = tok
-    ? `dvbt_auth=${tok}; Path=/; SameSite=Lax; Max-Age=${maxAgeSec}`
-    : 'dvbt_auth=; Path=/; SameSite=Lax; Max-Age=0';
+  if (!SINGLE_PORT) {
+    const sec = IS_HTTPS ? '; Secure' : '';
+    document.cookie = tok
+      ? `dvbt_auth=${tok}; Path=/; SameSite=Lax${sec}; Max-Age=${maxAgeSec}`
+      : `dvbt_auth=; Path=/; SameSite=Lax${sec}; Max-Age=0`;
+  }
 }
 function authHeaders(extra = {}) {
   const t = getAuthToken();
@@ -1139,8 +1142,9 @@ function startPlayerInternal() {
     return;
   }
   const tok = getAuthToken();
-  const streamUrl = RX_BASE + '/stream.ts' + (tok ? ('?token=' + encodeURIComponent(tok)) : '');
-  const sameOriginRx = streamUrl.startsWith(window.location.origin + '/');
+  const baseStreamUrl = RX_BASE + '/stream.ts';
+  const sameOriginRx = baseStreamUrl.startsWith(window.location.origin + '/');
+  const streamUrl = (!sameOriginRx && tok) ? (baseStreamUrl + '?token=' + encodeURIComponent(tok)) : baseStreamUrl;
   const p = window.mpegts.createPlayer(
     { type: 'mpegts', isLive: true, url: streamUrl, hasAudio: true, hasVideo: true, withCredentials: sameOriginRx },
     {
@@ -1272,17 +1276,21 @@ function setBadge(id, text, cls) {
 
 let rxUserRole = 'admin';
 let rxAuthEnabled = false;
+let pageUnloading = false;
+let pollFailStreak = 0;
+let certMsgShown = false;
+const pageAbort = new AbortController();
+
 async function loadRxRole() {
   try {
-    const r = await fetch(AUTH_BASE + '/api/auth/status', { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
+    const r = await fetch(TX_AUTH_BASE + '/api/auth/status', { cache: 'no-store', credentials: 'same-origin', headers: authHeaders(), signal: pageAbort.signal });
     if (!r.ok) return;
     const a = await r.json();
     if (a && a.ok) {
       rxAuthEnabled = !!a.enabled;
       rxUserRole = a.role || 'admin';
       const canTx = !rxAuthEnabled || rxUserRole === 'admin' || rxUserRole === 'operator' || rxUserRole === 'operator_maia';
-      const isPrivateHost = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/i.test(location.hostname);
-      const viaCf = !!window.__DVBT_VIA_CF__ || !!a.via_cf || !isPrivateHost;
+      const viaCf = VIA_CF || !!a.via_cf;
       if (!canTx || (viaCf && rxUserRole !== 'admin')) {
         const txLnk = document.getElementById('lnk-tx');
         if (txLnk) txLnk.style.display = 'none';
@@ -1293,10 +1301,19 @@ async function loadRxRole() {
 loadRxRole();
 
 async function pollStatus() {
+  if (pageUnloading) return;
   try {
-    const r = await fetch(RX_BASE + '/api/status', { credentials: 'same-origin', headers: authHeaders() });
+    const r = await fetch(RX_BASE + '/api/status', { credentials: 'same-origin', headers: authHeaders(), signal: pageAbort.signal });
+    if (pageUnloading) return;
     if (r.status === 401) { showAuthGate(true); return; }
+    if (!r.ok) return;
     showAuthGate(false);
+    pollFailStreak = 0;
+    if (certMsgShown) {
+      certMsgShown = false;
+      const cm = document.getElementById('cfg-msg');
+      if (cm) cm.textContent = '';
+    }
     const s = await r.json();
     const fpgaPresent = !!(s.fpga && s.fpga.present);
     const carrierOn = fpgaPresent ? !!(s.fpga.gi_locked && s.ts_locked) : !!(s.ts_locked || s.sync_lock);
@@ -1397,9 +1414,27 @@ async function pollStatus() {
       document.getElementById('s-rf').textContent = 'offline';
     }
   } catch (e) {
-    if (IS_HTTPS) {
-      document.getElementById('cfg-msg').innerHTML =
-        `HTTPS API blocked by self-signed cert — <a href="${RX_BASE}/api/status" target="_blank" style="color:var(--accent);">click here to accept cert on :8488</a> (or install <a href="/ca.crt" style="color:var(--accent);">/ca.crt</a>), then reload.`;
+    if (pageUnloading || (e && e.name === 'AbortError')) return;
+    if (IS_HTTPS && !SINGLE_PORT && ++pollFailStreak >= 2) {
+      const cm = document.getElementById('cfg-msg');
+      if (cm) {
+        cm.textContent = 'HTTPS API blocked by self-signed cert — ';
+        const a1 = document.createElement('a');
+        a1.href = RX_BASE + '/api/status';
+        a1.target = '_blank';
+        a1.rel = 'noopener noreferrer';
+        a1.style.color = 'var(--accent)';
+        a1.textContent = 'click here to accept cert on :8488';
+        cm.appendChild(a1);
+        cm.appendChild(document.createTextNode(' (or install '));
+        const a2 = document.createElement('a');
+        a2.href = '/ca.crt';
+        a2.style.color = 'var(--accent)';
+        a2.textContent = '/ca.crt';
+        cm.appendChild(a2);
+        cm.appendChild(document.createTextNode('), then reload.'));
+        certMsgShown = true;
+      }
     }
   }
 }
@@ -1408,13 +1443,12 @@ wantPlay = true;
 setRxStandbyUi('waiting');
 playerInfo.textContent = 'No signal — waiting for RF lock...';
 pollStatus();
-setInterval(pollStatus, 500);
-window.addEventListener('beforeunload', stopPlayer);
+const pollTimer = setInterval(pollStatus, 500);
 
 // Stall / PTS-wraparound watchdog: if TS is locked & playing but video.currentTime
 // stops advancing for 2.5 s (e.g. looped demo wraparound or RF fade), cleanly reconnect MSE.
-setInterval(() => {
-  if (!wantPlay || !player || reconnectTimer || video.paused || !tsLockedNow) {
+const stallTimer = setInterval(() => {
+  if (pageUnloading || document.hidden || !wantPlay || !player || reconnectTimer || video.paused || !tsLockedNow) {
     stallTicks = 0;
     return;
   }
@@ -1430,6 +1464,17 @@ setInterval(() => {
     stallTicks = 0;
   }
 }, 500);
+
+const cleanupRxPage = () => {
+  if (pageUnloading) return;
+  pageUnloading = true;
+  clearInterval(pollTimer);
+  clearInterval(stallTimer);
+  try { pageAbort.abort(); } catch (e) {}
+  stopPlayer();
+};
+window.addEventListener('pagehide', cleanupRxPage);
+window.addEventListener('beforeunload', cleanupRxPage);
 </script>
 </body>
 </html>

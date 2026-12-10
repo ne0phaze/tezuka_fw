@@ -361,13 +361,19 @@
           <input type="range" id="f-vb" min="300" max="1500" step="50" value="1100">
         </div>
         <div class="row">
-          <label><span>Audio Bitrate (AAC)</span></label>
-          <select id="f-ab">
-            <option value="192">192 Kbps</option>
-            <option value="128" selected>128 Kbps</option>
-            <option value="96">96 Kbps</option>
-            <option value="64">64 Kbps</option>
-          </select>
+          <label><span>Audio Codec &amp; Bitrate (48 kHz)</span></label>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+            <select id="f-acodec" title="MPEG-TS audio codec (MPEG-2 MP2 uses local WASM encoder for hardware IRDs)">
+              <option value="aac" selected>AAC</option>
+              <option value="mp2">MPEG-2 (MP2)</option>
+            </select>
+            <select id="f-ab">
+              <option value="192">192 Kbps</option>
+              <option value="128" selected>128 Kbps</option>
+              <option value="96">96 Kbps</option>
+              <option value="64">64 Kbps</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -476,7 +482,7 @@ if (IS_RX_POPOUT) {
   document.body.classList.add('popout-rx');
   document.title = 'Tezuka · SDR RX Monitor';
   const notifyOpenerClosed = () => {
-    try { if (window.opener && !window.opener.closed) window.opener.postMessage({ type: 'dvbt_rx_popout_closed' }, '*'); } catch (e) {}
+    try { if (window.opener && !window.opener.closed) window.opener.postMessage({ type: 'dvbt_rx_popout_closed' }, location.origin); } catch (e) {}
   };
   window.addEventListener('pagehide', notifyOpenerClosed);
   window.addEventListener('beforeunload', notifyOpenerClosed);
@@ -506,9 +512,12 @@ function setAuthToken(tok, maxAgeSec = 604800) {
     if (tok) localStorage.setItem('dvbt_auth_token', tok);
     else localStorage.removeItem('dvbt_auth_token');
   } catch (e) {}
-  document.cookie = tok
-    ? `dvbt_auth=${tok}; Path=/; SameSite=Lax; Max-Age=${maxAgeSec}`
-    : 'dvbt_auth=; Path=/; SameSite=Lax; Max-Age=0';
+  if (!SINGLE_PORT) {
+    const sec = IS_HTTPS ? '; Secure' : '';
+    document.cookie = tok
+      ? `dvbt_auth=${tok}; Path=/; SameSite=Lax${sec}; Max-Age=${maxAgeSec}`
+      : `dvbt_auth=; Path=/; SameSite=Lax${sec}; Max-Age=0`;
+  }
 }
 function authHeaders(extra = {}) {
   const t = getAuthToken();
@@ -768,6 +777,7 @@ function saveWcamPrefs() {
     freq: curTxFreq(),
     vb: Number($('f-vb').value),
     ab: $('f-ab').value,
+    acodec: ($('f-acodec')?.value === 'mp2') ? 'mp2' : 'aac',
     enc: $('f-enc').value || 'auto',
     att: parseFloat($('f-att').value),
     iqg: parseFloat($('f-iqg').value),
@@ -793,6 +803,7 @@ if (savedWcamPrefs) {
   if (savedWcamPrefs.gi != null && [...$('f-gi').options].some(o => o.value === String(savedWcamPrefs.gi))) $('f-gi').value = String(savedWcamPrefs.gi);
   if (savedWcamPrefs.freq != null && isFinite(savedWcamPrefs.freq) && Number(savedWcamPrefs.freq) >= 70 && Number(savedWcamPrefs.freq) <= 6000) setTxFreqUi(Number(savedWcamPrefs.freq));
   if (savedWcamPrefs.ab && [...$('f-ab').options].some(o => o.value === String(savedWcamPrefs.ab))) $('f-ab').value = String(savedWcamPrefs.ab);
+  if (savedWcamPrefs.acodec && $('f-acodec') && [...$('f-acodec').options].some(o => o.value === String(savedWcamPrefs.acodec))) $('f-acodec').value = String(savedWcamPrefs.acodec);
   if (savedWcamPrefs.enc && [...$('f-enc').options].some(o => o.value === String(savedWcamPrefs.enc))) $('f-enc').value = String(savedWcamPrefs.enc);
   updateBitrateBounds(false);
   if (isFinite(savedWcamPrefs.vb)) { $('f-vb').value = String(Math.min(Number($('f-vb').max), savedWcamPrefs.vb)); $('lbl-vb').textContent = $('f-vb').value; }
@@ -982,9 +993,10 @@ function mpegCrc32(buf, start, end) {
 }
 
 class TsMuxer {
-  constructor(onChunk, hasAudio = false) {
+  constructor(onChunk, hasAudio = false, audioCodec = 'aac') {
     this.onChunk = onChunk;
     this.hasAudio = !!hasAudio;
+    this.audioCodec = (audioCodec === 'mp2') ? 'mp2' : 'aac';
     this.cc = { 0x0000: 0, 0x0640: 0, 0x0641: 0, 0x0642: 0 };
     this.buf = new Uint8Array(188 * 64);
     this.bufPos = 0;
@@ -1039,8 +1051,9 @@ class TsMuxer {
     pmt[m+12] = 0x1B; pmt[m+13] = 0xE6; pmt[m+14] = 0x41; pmt[m+15] = 0xF0; pmt[m+16] = 0x00;
     let crcPos = m + 17;
     if (this.hasAudio) {
-      // Audio ES: AAC ADTS (0x0F) PID 0x0642
-      pmt[m+17] = 0x0F; pmt[m+18] = 0xE6; pmt[m+19] = 0x42; pmt[m+20] = 0xF0; pmt[m+21] = 0x00;
+      // Audio ES: MPEG-1 Layer II MP2 (0x03) or AAC ADTS (0x0F) on PID 0x0642
+      pmt[m+17] = (this.audioCodec === 'mp2') ? 0x03 : 0x0F;
+      pmt[m+18] = 0xE6; pmt[m+19] = 0x42; pmt[m+20] = 0xF0; pmt[m+21] = 0x00;
       crcPos = m + 22;
     }
     const mcrc = mpegCrc32(pmt, m, crcPos);
@@ -1121,6 +1134,19 @@ class TsMuxer {
     }
     this.flush();
   }
+}
+
+let mp2WasmExports = null;
+async function loadMp2Wasm() {
+  if (mp2WasmExports) return mp2WasmExports;
+  const baseDir = new URL('.', window.location.href).href;
+  const url = new URL('mp2_enc.wasm', baseDir).href;
+  const resp = await fetch(url, { credentials: 'same-origin' });
+  if (!resp.ok) throw new Error(`mp2_enc.wasm HTTP ${resp.status}`);
+  const bytes = await resp.arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  mp2WasmExports = instance.exports;
+  return mp2WasmExports;
 }
 
 function makeAdtsHeader(aacLen, sampleRate = 48000, channels = 2) {
@@ -1401,7 +1427,13 @@ document.addEventListener('visibilitychange', () => {
     requestCameraFocus();
   }
 });
-setInterval(tryAutoGrabCamera, 1800);
+const autoGrabTimer = setInterval(tryAutoGrabCamera, 1800);
+
+let pageUnloading = false;
+let certFailStreak = 0;
+let pollSdrTimer = null;
+let hbSdrTimer = null;
+const pageAbort = new AbortController();
 
 // =========================================================================
 // WebCodecs H.264 + AAC -> MPEG-TS -> WebSocket /ws/tx
@@ -1425,21 +1457,33 @@ async function stopStreaming(muteSdr = false, skipTxStop = false) {
   $('cam-pill').className = 'vid-pill';
   $('lbl-tx-rate').textContent = 'Idle';
   if (!skipTxStop && (muteSdr || (wasStreaming && $('f-arm').checked))) {
+    if (pageUnloading) {
+      try {
+        fetch(TX_HTTP + '/api/tx/stop', {
+          method: 'POST', keepalive: true, credentials: 'same-origin',
+          headers: authHeaders({ 'Content-Type': 'application/json' }), body: '{}'
+        }).catch(() => {});
+      } catch (e) {}
+      return;
+    }
     try {
       const r = await fetch(TX_HTTP + '/api/tx/stop', { method: 'POST', credentials: 'same-origin', headers: authHeaders({ 'Content-Type': 'application/json' }), body: '{}' });
       if (r.status === 401) { showAuthGate(true); return; }
       if (!r.ok) showErr(`TX stop returned HTTP ${r.status}`);
     } catch (e) {
+      if (pageUnloading) return;
       // Retry once in case TLS/socat socket was cycling
       try {
         await new Promise(res => setTimeout(res, 150));
+        if (pageUnloading) return;
         await fetch(TX_HTTP + '/api/tx/stop', { method: 'POST', credentials: 'same-origin', headers: authHeaders({ 'Content-Type': 'application/json' }), body: '{}' });
       } catch (e2) {
-        if (IS_HTTPS) $('cert-bar').style.display = 'flex';
-        showErr('Failed to mute SDR TX: ' + e2.message + (IS_HTTPS ? ' (accept HTTPS cert on port 8489 above)' : ''));
+        if (pageUnloading) return;
+        if (IS_HTTPS && !SINGLE_PORT) $('cert-bar').style.display = 'flex';
+        showErr('Failed to mute SDR TX: ' + e2.message + (IS_HTTPS && !SINGLE_PORT ? ' (accept HTTPS cert on port 8489 above)' : ''));
       }
     }
-    pollSdr();
+    if (!pageUnloading) pollSdr();
   }
 }
 
@@ -1651,16 +1695,17 @@ async function startStreaming(modeOverride = '') {
   }
 
   const wsTok = getAuthToken();
-  ws = new WebSocket(wsTok ? `${TX_WS}?token=${encodeURIComponent(wsTok)}` : TX_WS);
+  const wsUrl = (!SINGLE_PORT && wsTok) ? `${TX_WS}?token=${encodeURIComponent(wsTok)}` : TX_WS;
+  ws = new WebSocket(wsUrl);
   ws.binaryType = 'arraybuffer';
   await new Promise((resolve, reject) => {
     const tm = setTimeout(() => reject(new Error('WebSocket timeout — check HTTPS certificate on port 8489')), 4000);
     ws.onopen = () => { clearTimeout(tm); resolve(); };
     ws.onerror = () => { clearTimeout(tm); reject(new Error('WebSocket connection failed (accept cert at ' + TX_HTTP + ')')); };
-  }).catch((e) => { showErr(e.message); stopStreaming(false); });
-  if (myGen !== streamGen || !ws || ws.readyState !== 1) return;
+  }).catch((e) => { if (!pageUnloading) { showErr(e.message); stopStreaming(false); } });
+  if (pageUnloading || myGen !== streamGen || !ws || ws.readyState !== 1) return;
   ws.onclose = (ev) => {
-    if (streaming && myGen === streamGen) {
+    if (!pageUnloading && streaming && myGen === streamGen) {
       showErr(`SDR WebSocket closed (code ${ev.code}) — click Start Streaming to reconnect.`);
       stopStreaming(false, true);
     }
@@ -1677,14 +1722,29 @@ async function startStreaming(modeOverride = '') {
   diag.camSettings = { width: s.width, height: s.height, frameRate: s.frameRate, targetW: w, targetH: h, targetFps: fps, targetVb: vb, targetAb: ab };
   if (!rxPlayer && !rxWcAbort) startRxMonitor();
 
-  // Determine whether AAC AudioEncoder is actually available BEFORE creating TsMuxer
-  // (avoids declaring an empty Audio PID 0x0642 in PMT when browser lacks AAC encoding!)
+  // Determine audio encoding path BEFORE creating TsMuxer so PMT stream_type (0x03 MP2 vs 0x0F AAC)
+  // is declared accurately and never declares an empty Audio PID 0x0642.
   const at = mediaStream.getAudioTracks()[0];
+  const wantAudioCodec = ($('f-acodec')?.value === 'mp2') ? 'mp2' : 'aac';
   let aCfg = null;
-  if (at && typeof AudioEncoder !== 'undefined' && typeof MediaStreamTrackProcessor !== 'undefined') {
-    const tryACfg = { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: ab };
-    const aSup = await AudioEncoder.isConfigSupported(tryACfg).catch(() => ({ supported: false }));
-    if (aSup.supported) aCfg = tryACfg;
+  let useWasmMp2 = false;
+  let mp2Mod = null;
+  if (at) {
+    if (wantAudioCodec === 'aac' && typeof AudioEncoder !== 'undefined' && typeof MediaStreamTrackProcessor !== 'undefined') {
+      const tryACfg = { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: ab };
+      const aSup = await AudioEncoder.isConfigSupported(tryACfg).catch(() => ({ supported: false }));
+      if (aSup.supported) aCfg = tryACfg;
+    }
+    if (wantAudioCodec === 'mp2' || !aCfg) {
+      try {
+        mp2Mod = await loadMp2Wasm();
+        useWasmMp2 = true;
+        aCfg = { codec: 'mp2-wasm', sampleRate: 48000, numberOfChannels: 2, bitrate: ab };
+      } catch (e) {
+        diag.encErrors.push('MP2_WASM:' + e.message);
+        if (wantAudioCodec === 'mp2') showErr('WASM MP2 encoder failed to load: ' + e.message);
+      }
+    }
   }
   if (myGen !== streamGen) return;
 
@@ -1734,7 +1794,7 @@ async function startStreaming(modeOverride = '') {
         diag.wsDroppedChunks++;
       }
     }
-  }, Boolean(aCfg));
+  }, Boolean(aCfg), useWasmMp2 ? 'mp2' : 'aac');
   // Independent video/audio timestamp bases (V4L2 camera clock vs PulseAudio clock can have different epochs!)
   let vBaseTsUs = null, aBaseTsUs = null;
   let vLastPts90 = -1, aLastPts90 = -1;
@@ -1970,8 +2030,84 @@ async function startStreaming(modeOverride = '') {
     }
   }
 
-  // Optional AAC AudioEncoder (only when browser supports mp4a.40.2)
-  if (aCfg) {
+  // Optional Audio encoding: local WASM MPEG-1 Layer II (MP2) or WebCodecs AAC
+  if (aCfg && useWasmMp2 && mp2Mod) {
+    diag.audioCfg = aCfg;
+    const brKbps = Math.round(ab / 1000);
+    const frameBytes = mp2Mod.mp2_init(brKbps);
+    const lPtr = mp2Mod.mp2_in_l_ptr();
+    const rPtr = mp2Mod.mp2_in_r_ptr();
+    const oPtr = mp2Mod.mp2_out_ptr();
+    const ACtx = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new ACtx({ sampleRate: 48000 });
+    const srcSr = audioCtx.sampleRate || 48000;
+    const srcNode = audioCtx.createMediaStreamSource(new MediaStream([at]));
+    const procNode = audioCtx.createScriptProcessor(2048, 2, 2);
+    const muteGain = audioCtx.createGain();
+    muteGain.gain.value = 0;
+    const accL = new Float32Array(1152);
+    const accR = new Float32Array(1152);
+    let accPos = 0;
+    let resampPos = 0.0;
+    const step = srcSr / 48000.0;
+    let mp2Pts90 = 0;
+    procNode.onaudioprocess = (ev) => {
+      if (aStop || !streaming || myGen !== streamGen || vBaseTsUs === null) return;
+      const inB = ev.inputBuffer;
+      const ch0 = inB.getChannelData(0);
+      const ch1 = (inB.numberOfChannels > 1) ? inB.getChannelData(1) : ch0;
+      const nIn = ch0.length;
+      if (Math.abs(step - 1.0) < 1e-4) {
+        for (let i = 0; i < nIn; i++) {
+          accL[accPos] = ch0[i];
+          accR[accPos] = ch1[i];
+          accPos++;
+          if (accPos === 1152) {
+            new Float32Array(mp2Mod.memory.buffer, lPtr, 1152).set(accL);
+            new Float32Array(mp2Mod.memory.buffer, rPtr, 1152).set(accR);
+            const nOut = mp2Mod.mp2_encode_frame();
+            if (nOut === frameBytes) {
+              const mp2Frm = new Uint8Array(mp2Mod.memory.buffer, oPtr, nOut).slice();
+              diag.audioFrames++;
+              diag.audioBytes += nOut;
+              muxer.writePes(0x0642, 0xC0, mp2Frm, mp2Pts90, false, false);
+              mp2Pts90 += 2160; // exact 1152 samples @ 48 kHz = 24 ms = 2160 ticks @ 90 kHz
+            }
+            accPos = 0;
+          }
+        }
+      } else {
+        while (resampPos < nIn - 1) {
+          const idx = resampPos | 0;
+          const frac = resampPos - idx;
+          accL[accPos] = ch0[idx] + (ch0[idx + 1] - ch0[idx]) * frac;
+          accR[accPos] = ch1[idx] + (ch1[idx + 1] - ch1[idx]) * frac;
+          accPos++;
+          resampPos += step;
+          if (accPos === 1152) {
+            new Float32Array(mp2Mod.memory.buffer, lPtr, 1152).set(accL);
+            new Float32Array(mp2Mod.memory.buffer, rPtr, 1152).set(accR);
+            const nOut = mp2Mod.mp2_encode_frame();
+            if (nOut === frameBytes) {
+              const mp2Frm = new Uint8Array(mp2Mod.memory.buffer, oPtr, nOut).slice();
+              diag.audioFrames++;
+              diag.audioBytes += nOut;
+              muxer.writePes(0x0642, 0xC0, mp2Frm, mp2Pts90, false, false);
+              mp2Pts90 += 2160;
+            }
+            accPos = 0;
+          }
+        }
+        resampPos -= nIn;
+        if (resampPos < 0) resampPos = 0;
+      }
+    };
+    srcNode.connect(procNode);
+    procNode.connect(muteGain);
+    muteGain.connect(audioCtx.destination);
+    audioNode = procNode;
+    audioCtx.resume().catch(() => {});
+  } else if (aCfg) {
     diag.audioCfg = aCfg;
     aEnc = new AudioEncoder({
       output: (chunk) => {
@@ -2865,7 +3001,9 @@ function startRxWebCodecs() {
   const ac = new AbortController();
   rxWcAbort = ac;
   const rxTok = getAuthToken();
-  const url = RX_HTTP + '/stream.ts' + (rxTok ? ('?token=' + encodeURIComponent(rxTok)) : '');
+  const baseUrl = RX_HTTP + '/stream.ts';
+  const sameOriginUrl = baseUrl.startsWith(location.origin + '/');
+  const url = (!sameOriginUrl && rxTok) ? (baseUrl + '?token=' + encodeURIComponent(rxTok)) : baseUrl;
   const demux = new JsTsH264Demuxer(
     (codec, avcc) => cfgDec(codec, avcc, false),
     (isKey, ptsUs, data) => {
@@ -2915,8 +3053,9 @@ function startRxMonitor() {
   if (!window.mpegts || !mpegts.isSupported()) return;
   const v = $('rx-vid');
   const rxTok = getAuthToken();
-  const rxStreamUrl = RX_HTTP + '/stream.ts' + (rxTok ? ('?token=' + encodeURIComponent(rxTok)) : '');
-  const rxSameOrigin = rxStreamUrl.startsWith(location.origin + '/');
+  const baseRxStreamUrl = RX_HTTP + '/stream.ts';
+  const rxSameOrigin = baseRxStreamUrl.startsWith(location.origin + '/');
+  const rxStreamUrl = (!rxSameOrigin && rxTok) ? (baseRxStreamUrl + '?token=' + encodeURIComponent(rxTok)) : baseRxStreamUrl;
   const p = mpegts.createPlayer(
     { type: 'mpegts', isLive: true, url: rxStreamUrl, hasAudio: true, hasVideo: true, withCredentials: rxSameOrigin },
     {
@@ -3019,6 +3158,7 @@ $('f-vb').addEventListener('input', () => {
   }
 });
 $('f-ab').addEventListener('change', () => { updateBitrateBounds(false); saveWcamPrefs(); if (streaming) startStreaming(); });
+$('f-acodec')?.addEventListener('change', () => { saveWcamPrefs(); if (streaming) startStreaming(); });
 $('f-enc').addEventListener('change', () => { saveWcamPrefs(); if (!IS_RX_POPOUT) probeBrowserEncoder(); if (streaming) startStreaming(); });
 $('f-arm').addEventListener('change', saveWcamPrefs);
 async function applyTxFreq(f) {
@@ -3129,7 +3269,8 @@ function restoreInlineRxFromPopout() {
   else { setRxStandbyUi('waiting'); pollSdr(); }
 }
 window.addEventListener('message', (ev) => {
-  if (ev && ev.data && ev.data.type === 'dvbt_rx_popout_closed') {
+  if (!ev || ev.origin !== location.origin || !ev.data) return;
+  if (ev.data.type === 'dvbt_rx_popout_closed') {
     restoreInlineRxFromPopout();
   }
 });
@@ -3291,12 +3432,22 @@ setInterval(() => {
   }
 }, 320);
 
-const cleanupOnUnload = () => { if (!IS_RX_POPOUT) { stopStreaming(false); releaseCamera(false); } stopRxMonitor(false); };
+const cleanupOnUnload = () => {
+  if (pageUnloading) return;
+  pageUnloading = true;
+  clearInterval(autoGrabTimer);
+  if (pollSdrTimer) { clearInterval(pollSdrTimer); pollSdrTimer = null; }
+  if (hbSdrTimer) { clearInterval(hbSdrTimer); hbSdrTimer = null; }
+  try { pageAbort.abort(); } catch (e) {}
+  if (!IS_RX_POPOUT) { stopStreaming(false); releaseCamera(false); }
+  stopRxMonitor(false);
+};
 window.addEventListener('pagehide', cleanupOnUnload);
 window.addEventListener('beforeunload', cleanupOnUnload);
 
 // Live SDR telemetry + stream bitrate poll
 async function pollSdr() {
+  if (pageUnloading) return;
   if (!IS_RX_POPOUT && streaming && streamT0 > 0) {
     const sec = Math.max(0.5, (performance.now() - streamT0) / 1000);
     const kbps = Math.round((sentBytes * 8) / sec / 1000);
@@ -3316,8 +3467,10 @@ async function pollSdr() {
   let txOk = IS_RX_POPOUT, rxOk = false;
   if (!IS_RX_POPOUT) try {
     const txPollAt = Date.now();
-    const tr = await fetch(TX_HTTP + '/api/tx/status', { headers: authHeaders() });
+    const tr = await fetch(TX_HTTP + '/api/tx/status', { credentials: 'same-origin', headers: authHeaders(), signal: pageAbort.signal });
+    if (pageUnloading) return;
     if (tr.status === 401) { showAuthGate(true); return; }
+    if (!tr.ok) throw new Error('HTTP ' + tr.status);
     showAuthGate(false);
     const t = await tr.json();
     if (t.ok) {
@@ -3386,8 +3539,10 @@ async function pollSdr() {
     }
   } catch (e) {}
   try {
-    const rr = await fetch(RX_HTTP + '/api/status', { credentials: 'same-origin', headers: authHeaders() });
+    const rr = await fetch(RX_HTTP + '/api/status', { credentials: 'same-origin', headers: authHeaders(), signal: pageAbort.signal });
+    if (pageUnloading) return;
     if (rr.status === 401) { showAuthGate(true); return; }
+    if (!rr.ok) throw new Error('HTTP ' + rr.status);
     const r = await rr.json();
     if (r.ok) {
       rxOk = true;
@@ -3452,8 +3607,14 @@ async function pollSdr() {
       }
     }
   } catch (e) {}
+  if (pageUnloading) return;
   if (IS_HTTPS && !SINGLE_PORT) {
-    $('cert-bar').style.display = (!txOk || !rxOk) ? 'flex' : 'none';
+    if (!txOk || !rxOk) {
+      if (++certFailStreak >= 2) $('cert-bar').style.display = 'flex';
+    } else {
+      certFailStreak = 0;
+      $('cert-bar').style.display = 'none';
+    }
   }
 }
 
@@ -3466,7 +3627,7 @@ async function pollSdr() {
     rxUserStopped = false;
     setRxStandbyUi('waiting');
     pollSdr();
-    setInterval(pollSdr, 2200);
+    pollSdrTimer = setInterval(pollSdr, 2200);
     return;
   }
   await refreshDevices(savedWcamPrefs?.camId || null, savedWcamPrefs?.micId || null);
@@ -3477,14 +3638,15 @@ async function pollSdr() {
   setRxStandbyUi('waiting');
   pollSdr();
   syncTxPresetsFromSdr();
-  setInterval(pollSdr, 1200);
-  // Control-link deadman heartbeat every 3 s while streaming
-  setInterval(() => {
-    if (!streaming) return;
+  pollSdrTimer = setInterval(pollSdr, 1200);
+  // Control-link deadman heartbeat while streaming
+  hbSdrTimer = setInterval(() => {
+    if (pageUnloading || !streaming) return;
     fetch(TX_HTTP + '/api/tx/heartbeat', {
       method: 'POST', credentials: 'same-origin',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: '{}'
+      body: '{}',
+      signal: pageAbort.signal
     }).catch(() => {});
   }, 1500);
 })();
