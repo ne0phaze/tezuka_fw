@@ -47,10 +47,10 @@ sim/dvbt_rx_daemon: sw/dvbt_rx_daemon.c sw/dvbt_auth.h sw/iio_dma.h
 sw/dvbt_rx_daemon_arm: sw/dvbt_rx_daemon.c sw/dvbt_auth.h sw/iio_dma.h
 	$(ARM_CC) $(ARM_CFLAGS) $< -lm -pthread -o $@
 
-sim/dvbt_tx_daemon: sw/dvbt_tx_daemon.c sw/dvbt_tx_fec.h sw/dvbt_auth.h sw/iio_dma.h sw/dvbt_perf.h sw/dvbt_mux.h sw/dvbt_si.h
+sim/dvbt_tx_daemon: sw/dvbt_tx_daemon.c sw/dvbt_tx_fec.h sw/dvbt_auth.h sw/dvbt_stream_key.h sw/iio_dma.h sw/dvbt_perf.h sw/dvbt_mux.h sw/dvbt_si.h
 	$(CC) $(HOST_CFLAGS) $< -lm -pthread -o $@
 
-sw/dvbt_tx_daemon_arm: sw/dvbt_tx_daemon.c sw/dvbt_tx_fec.h sw/dvbt_auth.h sw/iio_dma.h sw/dvbt_perf.h sw/dvbt_mux.h sw/dvbt_si.h
+sw/dvbt_tx_daemon_arm: sw/dvbt_tx_daemon.c sw/dvbt_tx_fec.h sw/dvbt_auth.h sw/dvbt_stream_key.h sw/iio_dma.h sw/dvbt_perf.h sw/dvbt_mux.h sw/dvbt_si.h
 	$(ARM_CC) $(ARM_CFLAGS) $< -lm -pthread -o $@
 
 # SSDP / DNS-SD discovery daemon (installed with scripts/install_ssdp.sh)

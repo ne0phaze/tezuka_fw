@@ -26,7 +26,7 @@ When accessed through `:8089`, all HTML pages receive `<script>window.__DVBT_SIN
 
 ## 2. Authentication, RBAC & Access Review
 
-Authentication is **disabled by default** on a fresh SD card (open LAN mode) and can be enabled anytime via **Operator → Web Access Security & Access Review** or `POST /api/auth/config`.
+Authentication is **disabled by default on LAN only** on a fresh SD card (open LAN mode) and can be enabled anytime via **Operator → Access Control & Account Review** or `POST /api/auth/config`. **Remote / Cloudflare Tunnel / reverse-proxied / public-IP requests always fail closed (`403 Remote Access Locked`) until password protection is enabled from the local network (LAN)**, and password protection cannot be disabled remotely.
 
 - **Credential & user stores**:
   - `/boot/dvbt/auth.json` (`0600`) — global `enabled` and `allow_register` flags.

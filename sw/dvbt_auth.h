@@ -832,13 +832,92 @@ static int dvbt_auth_extract_token(const char* req, const char* raw_path, char o
     return 0;
 }
 
-// Returns 1 if request is authorized (either auth disabled -> DVBT_ROLE_ADMIN, OR valid active session).
-static int dvbt_auth_check_request_role(const char* req, const char* raw_path,
-                                        int* out_enabled, char* out_user, size_t user_sz, int* out_role) {
+DVBT_AUTH_FN int dvbt_req_is_https(const char* req) {
+    const char* hdr_end = strstr(req, "\r\n\r\n");
+    const char* h = strcasestr(req, "\r\nX-Forwarded-Proto:");
+    if (h && (!hdr_end || h < hdr_end)) {
+        h += 20;
+        while (*h == ' ' || *h == '\t') h++;
+        if (strncasecmp(h, "https", 5) == 0) return 1;
+    }
+    const char* cf = strcasestr(req, "\r\nCF-Visitor:");
+    if (cf && (!hdr_end || cf < hdr_end) && strstr(cf, "https") && (!hdr_end || strstr(cf, "https") < hdr_end)) {
+        return 1;
+    }
+    return 0;
+}
+
+DVBT_AUTH_FN int dvbt_req_is_cloudflare(const char* req) {
+    if (!req) return 0;
+    const char* hdr_end = strstr(req, "\r\n\r\n");
+    const char* a = strcasestr(req, "\r\nCF-Connecting-IP:");
+    if (a && (!hdr_end || a < hdr_end)) return 1;
+    const char* b = strcasestr(req, "\r\nCF-Ray:");
+    if (b && (!hdr_end || b < hdr_end)) return 1;
+    const char* c = strcasestr(req, "\r\nCF-Visitor:");
+    if (c && (!hdr_end || c < hdr_end)) return 1;
+    return 0;
+}
+
+// Returns 1 if IPv4/IPv6 string is loopback, RFC1918 LAN, link-local, or CGNAT/Tailscale (100.64.0.0/10).
+DVBT_AUTH_FN int dvbt_ip_is_private(const char* ip) {
+    if (!ip || !ip[0]) return 0;
+    if (strncasecmp(ip, "::ffff:", 7) == 0) ip += 7;
+    if (strcmp(ip, "::1") == 0) return 1;
+    if (strchr(ip, ':') != NULL) {
+        if ((ip[0] == 'f' || ip[0] == 'F') &&
+            (ip[1] == 'c' || ip[1] == 'C' || ip[1] == 'd' || ip[1] == 'D')) return 1;
+        if ((ip[0] == 'f' || ip[0] == 'F') && (ip[1] == 'e' || ip[1] == 'E') &&
+            (ip[2] == '8' || ip[2] == '9' || ip[2] == 'a' || ip[2] == 'A' || ip[2] == 'b' || ip[2] == 'B')) return 1;
+        return 0;
+    }
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    char extra = 0;
+    if (sscanf(ip, "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) != 4) return 0;
+    if (a > 255 || b > 255 || c > 255 || d > 255) return 0;
+    if (a == 127) return 1;                         // 127.0.0.0/8 loopback
+    if (a == 10) return 1;                          // 10.0.0.0/8 RFC1918
+    if (a == 192 && b == 168) return 1;             // 192.168.0.0/16 RFC1918
+    if (a == 172 && b >= 16 && b <= 31) return 1;   // 172.16.0.0/12 RFC1918
+    if (a == 169 && b == 254) return 1;             // 169.254.0.0/16 link-local
+    if (a == 100 && b >= 64 && b <= 127) return 1;  // 100.64.0.0/10 CGNAT / Tailscale
+    return 0;
+}
+
+DVBT_AUTH_FN int dvbt_req_is_proxied(const char* req) {
+    if (!req) return 0;
+    if (dvbt_req_is_cloudflare(req)) return 1;
+    const char* hdr_end = strstr(req, "\r\n\r\n");
+    const char* xff = strcasestr(req, "\r\nX-Forwarded-For:");
+    if (xff && (!hdr_end || xff < hdr_end)) return 1;
+    const char* fwd = strcasestr(req, "\r\nForwarded:");
+    if (fwd && (!hdr_end || fwd < hdr_end)) return 1;
+    const char* xfh = strcasestr(req, "\r\nX-Forwarded-Host:");
+    if (xfh && (!hdr_end || xfh < hdr_end)) return 1;
+    return 0;
+}
+
+DVBT_AUTH_FN int dvbt_req_is_remote(const char* req, const char* peer_ip) {
+    if (dvbt_req_is_proxied(req)) return 1;
+    if (peer_ip && peer_ip[0] && !dvbt_ip_is_private(peer_ip)) return 1;
+    return 0;
+}
+
+// Returns 1 if request is authorized:
+// - If password protection is enabled: requires a valid active session token.
+// - If password protection is disabled (fresh SD / open LAN mode): ONLY allowed from direct private LAN
+//   (fails CLOSED for Cloudflare Tunnel, reverse-proxied, or public-IP remote requests!).
+DVBT_AUTH_FN int dvbt_auth_check_request_role_ex(const char* req, const char* raw_path, const char* peer_ip,
+                                                 int* out_enabled, char* out_user, size_t user_sz, int* out_role) {
     DvbtAuthConfig cfg;
     dvbt_auth_load(&cfg);
     if (out_enabled) *out_enabled = cfg.enabled;
     if (!cfg.enabled) {
+        if (dvbt_req_is_remote(req, peer_ip)) {
+            if (out_user && user_sz > 0) out_user[0] = '\0';
+            if (out_role) *out_role = DVBT_ROLE_NONE;
+            return 0;
+        }
         if (out_user && user_sz > 0) out_user[0] = '\0';
         if (out_role) *out_role = DVBT_ROLE_ADMIN;
         return 1;
@@ -851,8 +930,18 @@ static int dvbt_auth_check_request_role(const char* req, const char* raw_path,
     return dvbt_auth_session_valid(tok, out_user, user_sz, out_role);
 }
 
+DVBT_AUTH_FN int dvbt_auth_check_request_role(const char* req, const char* raw_path,
+                                              int* out_enabled, char* out_user, size_t user_sz, int* out_role) {
+    return dvbt_auth_check_request_role_ex(req, raw_path, NULL, out_enabled, out_user, user_sz, out_role);
+}
+
+DVBT_AUTH_FN int dvbt_auth_check_request_ex(const char* req, const char* raw_path, const char* peer_ip,
+                                            int* out_enabled, char* out_user, size_t user_sz) {
+    return dvbt_auth_check_request_role_ex(req, raw_path, peer_ip, out_enabled, out_user, user_sz, NULL);
+}
+
 DVBT_AUTH_FN int dvbt_auth_check_request(const char* req, const char* raw_path, int* out_enabled, char* out_user, size_t user_sz) {
-    return dvbt_auth_check_request_role(req, raw_path, out_enabled, out_user, user_sz, NULL);
+    return dvbt_auth_check_request_role_ex(req, raw_path, NULL, out_enabled, out_user, user_sz, NULL);
 }
 
 // ---- Per-IP Exponential Rate Limiter (supports CF-Connecting-IP) -----------
@@ -879,6 +968,20 @@ DVBT_AUTH_FN void dvbt_auth_client_ip(const char* req, const char* peer_ip, char
         }
         out[i] = '\0';
         if (i >= 3) return;
+    }
+    // Trust X-Real-IP only from loopback reverse proxy (e.g. dvbt_tx_daemon -> dvbt_rx_daemon)
+    if (peer_ip && (strcmp(peer_ip, "127.0.0.1") == 0 || strcmp(peer_ip, "::1") == 0)) {
+        const char* xr = strcasestr(req, "\r\nX-Real-IP:");
+        if (xr && (!hdr_end || xr < hdr_end)) {
+            xr += 12;
+            while (*xr == ' ' || *xr == '\t') xr++;
+            size_t i = 0;
+            while (i < 47 && xr[i] && xr[i] != '\r' && xr[i] != '\n' && xr[i] != ',' && xr[i] != ' ') {
+                out[i] = xr[i]; i++;
+            }
+            out[i] = '\0';
+            if (i >= 3) return;
+        }
     }
     snprintf(out, 48, "%.47s", (peer_ip && peer_ip[0]) ? peer_ip : "unknown");
 }
@@ -928,32 +1031,6 @@ DVBT_AUTH_FN void dvbt_rl_clear(DvbtRateTable* rt, const char* ip) {
             return;
         }
     }
-}
-
-DVBT_AUTH_FN int dvbt_req_is_https(const char* req) {
-    const char* hdr_end = strstr(req, "\r\n\r\n");
-    const char* h = strcasestr(req, "\r\nX-Forwarded-Proto:");
-    if (h && (!hdr_end || h < hdr_end)) {
-        h += 20;
-        while (*h == ' ' || *h == '\t') h++;
-        if (strncasecmp(h, "https", 5) == 0) return 1;
-    }
-    const char* cf = strcasestr(req, "\r\nCF-Visitor:");
-    if (cf && (!hdr_end || cf < hdr_end) && strstr(cf, "https") && (!hdr_end || strstr(cf, "https") < hdr_end)) {
-        return 1;
-    }
-    return 0;
-}
-
-DVBT_AUTH_FN int dvbt_req_is_cloudflare(const char* req) {
-    const char* hdr_end = strstr(req, "\r\n\r\n");
-    const char* a = strcasestr(req, "\r\nCF-Connecting-IP:");
-    if (a && (!hdr_end || a < hdr_end)) return 1;
-    const char* b = strcasestr(req, "\r\nCF-Ray:");
-    if (b && (!hdr_end || b < hdr_end)) return 1;
-    const char* c = strcasestr(req, "\r\nCF-Visitor:");
-    if (c && (!hdr_end || c < hdr_end)) return 1;
-    return 0;
 }
 
 // ---- Net-Time RX Frequency Lock (/boot/dvbt/net_lock.json) -----------------

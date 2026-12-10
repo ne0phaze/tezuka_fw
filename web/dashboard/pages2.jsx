@@ -3210,7 +3210,7 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
           >
             <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14, flexWrap: "wrap" }}>
               <Pill tone={auth && auth.enabled ? "ok" : "warn"} dot>
-                {auth && auth.enabled ? `Password Protected (user: ${auth.username || "admin"} · ${auth.role || "admin"})` : "Open (LAN Only — No Login Required)"}
+                {auth && auth.enabled ? `Password Protected (user: ${auth.username || "admin"} · ${auth.role || "admin"})` : "Open (LAN Only — Remote / Cloudflare Access Locked)"}
               </Pill>
             </div>
             <div className="form-grid">
@@ -3233,7 +3233,7 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
               <button className="btn primary" disabled={secBusy} onClick={() => saveSecurity(true)}>
                 {secBusy ? "Saving..." : (auth && auth.enabled ? "Update Admin Password" : "Enable Password Protection")}
               </button>
-              {auth && auth.enabled && (
+              {auth && auth.enabled && !auth.viaCf && (
                 <button className="btn ghost" disabled={secBusy} onClick={() => saveSecurity(false)}>
                   Disable Password Protection
                 </button>
