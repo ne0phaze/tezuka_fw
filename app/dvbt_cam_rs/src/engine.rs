@@ -149,15 +149,33 @@ fn encode_optical_bar() -> String {
     let t10 = ((unix_ms() / 10) as u32) & 0x3FFF;
     let chk = ((t10 ^ (t10 >> 4) ^ (t10 >> 8) ^ (t10 >> 12)) ^ 0x5) & 0xF;
     let bits18 = (t10 << 4) | chk;
-    let mut out = String::with_capacity(54);
+    let mut out = String::with_capacity(18);
     for i in 0..18 {
         if ((bits18 >> (17 - i)) & 1) != 0 {
-            out.push('\u{2588}');
+            out.push('1');
         } else {
-            out.push(' ');
+            out.push('0');
         }
     }
     out
+}
+
+fn ensure_barcode_font(path: &str) {
+    let bytes = crate::barcode_font::BARCODE_TTF;
+    if let Ok(existing) = fs::read(path) {
+        if existing.as_slice() == bytes.as_slice() {
+            return;
+        }
+    }
+    let tmp = format!("{}.tmp", path);
+    if fs::write(&tmp, bytes).is_ok() {
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::write(path, bytes);
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::write(path, bytes);
+    }
 }
 
 fn ff_filter_path(p: &str) -> String {
@@ -357,6 +375,7 @@ pub struct AppConfig {
     pub sdr_ip: String,
     pub sdr_token: String,
     pub sdr_user: String,
+    pub sdr_pass: String,
     pub video_dev: String,
     pub audio_dev: String,
     pub width: i32,
@@ -400,6 +419,7 @@ impl Default for AppConfig {
             sdr_ip: String::new(),
             sdr_token: String::new(),
             sdr_user: String::new(),
+            sdr_pass: String::new(),
             video_dev: String::new(),
             audio_dev: String::new(),
             width: 1920,
@@ -479,6 +499,7 @@ impl AppConfig {
         if j.has("sdr_ip") { self.sdr_ip = j.get("sdr_ip").as_str("").trim().to_string(); }
         if allow_auth && j.has("sdr_token") { self.sdr_token = j.get("sdr_token").as_str(""); }
         if allow_auth && j.has("sdr_user") { self.sdr_user = j.get("sdr_user").as_str(""); }
+        if allow_auth && j.has("sdr_pass") { self.sdr_pass = j.get("sdr_pass").as_str(""); }
         if j.has("video_dev") { self.video_dev = j.get("video_dev").as_str(""); }
         if j.has("audio_dev") { self.audio_dev = j.get("audio_dev").as_str(""); }
         if j.has("width") { self.width = j.get("width").as_int(self.width as i64) as i32; }
@@ -527,8 +548,12 @@ impl AppConfig {
         j.set("sdr_ip", self.sdr_ip.as_str());
         if include_token {
             j.set("sdr_token", self.sdr_token.as_str());
+            if !self.sdr_pass.is_empty() {
+                j.set("sdr_pass", self.sdr_pass.as_str());
+            }
         }
         j.set("has_sdr_token", !self.sdr_token.is_empty());
+        j.set("has_saved_auth", !self.sdr_pass.is_empty());
         j.set("sdr_user", self.sdr_user.as_str());
         j.set("video_dev", self.video_dev.as_str());
         j.set("audio_dev", self.audio_dev.as_str());
@@ -587,14 +612,33 @@ fn config_path() -> PathBuf {
     }
     #[cfg(unix)]
     {
-        let base = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("dvbt_cam.json");
+            }
+        }
+        let base = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
         PathBuf::from(base).join(".config").join("dvbt_cam.json")
     }
 }
 
 pub fn load_saved_config() -> AppConfig {
     let mut cfg = AppConfig::default();
-    if let Ok(s) = fs::read_to_string(config_path()) {
+    let p = config_path();
+    let raw = fs::read_to_string(&p).ok().or_else(|| {
+        #[cfg(unix)]
+        {
+            let h = env::var("HOME").unwrap_or_default();
+            if !h.is_empty() {
+                let legacy = PathBuf::from(h).join(".config").join("dvbt_cam.json");
+                if legacy != p {
+                    return fs::read_to_string(legacy).ok();
+                }
+            }
+        }
+        None
+    });
+    if let Some(s) = raw {
         if let Some(j) = Json::parse(&s) {
             cfg.merge_from(&j, true);
         }
@@ -612,8 +656,18 @@ pub fn save_config(cfg: &AppConfig) {
     let mut tmp = p.clone();
     tmp.set_extension("json.tmp");
     if fs::write(&tmp, &data).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
         if fs::rename(&tmp, &p).is_err() {
             let _ = fs::write(&p, &data);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+            }
             let _ = fs::remove_file(&tmp);
         }
     }
@@ -1617,6 +1671,7 @@ pub struct EngineState {
     pub ping_until: Option<Instant>,
     pub last_ping_sent_ms: i64,
     pub ping_history: VecDeque<Json>,
+    pub auto_login_failed_key: String,
 }
 
 struct LogState {
@@ -1639,6 +1694,7 @@ pub struct CamEngine {
     pub boot_id: String,
     clock_file: String,
     bar_file: String,
+    bar_font_file: String,
     ping_file: String,
     pub ffmpeg_ok: bool,
     input_tqs_ok: bool,
@@ -1659,7 +1715,9 @@ impl CamEngine {
         let td = env::temp_dir();
         let clock_file = td.join("dvbt_cam_clock.txt").to_string_lossy().to_string();
         let bar_file = td.join("dvbt_cam_bar.txt").to_string_lossy().to_string();
+        let bar_font_file = td.join("dvbt_cam_barcode.ttf").to_string_lossy().to_string();
         let ping_file = td.join("dvbt_cam_ping.txt").to_string_lossy().to_string();
+        ensure_barcode_font(&bar_font_file);
 
         let boot_id = unix_ms().to_string();
         let ffmpeg_ok = which_exe("ffmpeg").is_some();
@@ -1759,6 +1817,7 @@ impl CamEngine {
             ping_until: None,
             last_ping_sent_ms: 0,
             ping_history: VecDeque::new(),
+            auto_login_failed_key: String::new(),
         };
         reconcile_devices(&mut st);
 
@@ -1781,6 +1840,7 @@ impl CamEngine {
             boot_id,
             clock_file,
             bar_file,
+            bar_font_file,
             ping_file,
             ffmpeg_ok,
             input_tqs_ok,
@@ -1797,7 +1857,7 @@ impl CamEngine {
         });
 
         atomic_write(&eng.clock_file, "TX 0000-00-00 00:00:00.000", 26);
-        atomic_write(&eng.bar_file, &encode_optical_bar(), 54);
+        atomic_write(&eng.bar_file, &encode_optical_bar(), 18);
         atomic_write(&eng.ping_file, "    ", 4);
 
         let bg = Arc::clone(&eng);
@@ -1896,7 +1956,7 @@ impl CamEngine {
             };
             if need {
                 atomic_write(&self.clock_file, &format!("TX {}", now_ymd_hms_ms()), 26);
-                atomic_write(&self.bar_file, &encode_optical_bar(), 54);
+                atomic_write(&self.bar_file, &encode_optical_bar(), 18);
                 if ping_on != prev_ping {
                     atomic_write(&self.ping_file, if ping_on { "PING" } else { "    " }, 4);
                     prev_ping = ping_on;
@@ -2691,10 +2751,17 @@ impl CamEngine {
 
             let mut overlay_chain = String::new();
             if s.cfg.latency_overlay {
-                let mut font_arg = String::new();
+                ensure_barcode_font(&self.bar_font_file);
+                let mut font_arg = "font=Monospace:".to_string();
                 for fp in [
+                    "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
                     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+                    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf",
+                    "/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSansMono-Bold.ttf",
+                    "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
                     "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+                    "/usr/share/fonts/truetype/ubuntu/UbuntuMono-B.ttf",
                     "C:/Windows/Fonts/consolab.ttf",
                     "C:/Windows/Fonts/lucon.ttf",
                 ] {
@@ -2703,27 +2770,29 @@ impl CamEngine {
                         break;
                     }
                 }
+                let bar_font_arg = format!("fontfile='{}':", ff_filter_path(&self.bar_font_file));
                 let tx_fs = ((s.cfg.height as f64) * 0.032).round() as i32;
                 let tx_fs = tx_fs.max(16);
                 let tx_pad = (((s.cfg.height as f64) * 0.011).round() as i32).max(6);
                 let tx_y = ((s.cfg.height as f64) * 0.066).round() as i32;
-                let bar_fs = (((s.cfg.height as f64) * 0.024).round() as i32).max(14);
+                // Multiple of 8 so embedded barcode.ttf advance (5/8 em) yields exact integer cell_w
+                let bar_fs = ((((s.cfg.height as f64) * 0.024 / 8.0).round() as i32) * 8).max(16);
                 let bar_y = tx_y + tx_fs + tx_pad * 2 + 2;
-                let adv = 0.602;
-                let cell_w = ((bar_fs as f64) * adv).round().max(8.0) as i32;
-                let bar_px_w = (18.0 * (bar_fs as f64) * adv).round() as i32;
-                let bar_h = bar_fs.max(12);
+                let cell_w = (bar_fs * 5) / 8;
+                let bar_px_w = 18 * cell_w;
+                let bar_h = bar_fs;
                 let mag_x = s.cfg.width - cell_w;
                 let txt_x = mag_x - bar_px_w;
                 let cyn_x = (txt_x - cell_w).max(0);
                 overlay_chain = format!(
                     ",drawtext={fa}textfile='{cf}':reload=1:x=w-tw-{tp}:y={ty}:fontsize={tf}:fontcolor=0xEBEBEB@0.96:box=1:boxcolor=black@0.50:boxborderw={tp}\
                      ,drawbox=x={cx}:y={by}:w={bw}:h={bh}:color=black@1.0:t=fill\
-                     ,drawtext={fa}textfile='{bf}':reload=1:x={tx}:y={by}:fontsize={bf_s}:fontcolor=white@1.0:box=0\
+                     ,drawtext={bfa}textfile='{bf}':reload=1:x={tx}:y={by}:fontsize={bf_s}:fontcolor=white@1.0:box=0\
                      ,drawbox=x={cx}:y={by}:w={cw}:h={bh}:color=0x00FFFF@1.0:t=fill\
                      ,drawbox=x={mx}:y={by}:w={cw}:h={bh}:color=0xFF00FF@1.0:t=fill\
                      ,drawtext={fa}textfile='{pf}':reload=1:x=w-tw-12:y={py}:fontsize={tf}:fontcolor=0x00FF00:box=1:boxcolor=0x00FF00@1.0:boxborderw=8",
                     fa = font_arg,
+                    bfa = bar_font_arg,
                     cf = ff_filter_path(&self.clock_file),
                     tp = tx_pad, ty = tx_y, tf = tx_fs,
                     cx = cyn_x, by = bar_y, bw = s.cfg.width - cyn_x, bh = bar_h,
