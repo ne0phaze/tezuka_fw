@@ -621,11 +621,14 @@ static void write_all_fd(int fd, const void* buf, size_t len) {
 }
 
 static void send_http_json(int fd, int code, const char* st, const char* json) {
-    char hdr[256];
+    char hdr[512];
     size_t blen = strlen(json);
     int hl = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 %d %s\r\n"
                       "Content-Type: application/json\r\n"
+                      "Access-Control-Allow-Origin: *\r\n"
+                      "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
+                      "Access-Control-Allow-Headers: Content-Type, Authorization, X-Auth-Token\r\n"
                       "Cache-Control: no-store\r\n"
                       "Content-Length: %zu\r\n"
                       "Connection: close\r\n\r\n",

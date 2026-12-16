@@ -4882,8 +4882,8 @@ int main(int argc, char** argv) {
             const char* r204 =
                 "HTTP/1.1 204 No Content\r\n"
                 "Access-Control-Allow-Origin: *\r\n"
-                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: Content-Type, Authorization, X-Auth-Token\r\n"
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
             send_all(cfd, r204, strlen(r204));
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/favicon.ico") == 0) {
