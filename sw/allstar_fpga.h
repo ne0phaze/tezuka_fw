@@ -7,6 +7,8 @@
 
 #include <fcntl.h>
 #include <math.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -122,6 +124,39 @@ static void allstar_rf_mute(void) {
     (void)asl_sysfs_write("out_altvoltage1_TX_LO_powerdown", "1");
 }
 
+static _Thread_local sigjmp_buf g_asl_mmio_jmp;
+static _Thread_local volatile sig_atomic_t g_asl_mmio_guard = 0;
+
+static void asl_sigbus_handler(int sig) {
+    (void)sig;
+    if (g_asl_mmio_guard) {
+        g_asl_mmio_guard = 0;
+        siglongjmp(g_asl_mmio_jmp, 1);
+    }
+    _exit(128 + SIGBUS);
+}
+
+static int asl_safe_read32(volatile uint32_t* addr, uint32_t* out) {
+    static int installed = 0;
+    if (!installed) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = asl_sigbus_handler;
+        sigemptyset(&sa.sa_mask);
+        (void)sigaction(SIGBUS, &sa, NULL);
+        installed = 1;
+    }
+    if (sigsetjmp(g_asl_mmio_jmp, 1) != 0) {
+        g_asl_mmio_guard = 0;
+        return -1;
+    }
+    g_asl_mmio_guard = 1;
+    uint32_t v = *addr;
+    g_asl_mmio_guard = 0;
+    if (out) *out = v;
+    return 0;
+}
+
 static int allstar_fpga_open(AllstarFpga* f, uint32_t base, int force_sim) {
     memset(f, 0, sizeof(*f));
     f->fd = -1;
@@ -148,8 +183,8 @@ static int allstar_fpga_open(AllstarFpga* f, uint32_t base, int force_sim) {
         return 0;
     }
     volatile uint32_t* regs = (volatile uint32_t*)map;
-    uint32_t magic = regs[ASL_REG_MAGIC];
-    if (magic != ASL_FPGA_MAGIC) {
+    uint32_t magic = 0;
+    if (asl_safe_read32(&regs[ASL_REG_MAGIC], &magic) != 0 || magic != ASL_FPGA_MAGIC) {
         munmap((void*)regs, 4096);
         close(fd);
         f->sim_mode = 1;
@@ -181,14 +216,48 @@ static void allstar_fpga_close(AllstarFpga* f) {
     }
 }
 
+static void asl_ad9361_ensure_1536k(void) {
+    // AD9361/AD9363A requires a 2x/4x FIR enabled to operate below 2.083333 MSPS.
+    if (asl_sysfs_write("in_voltage_sampling_frequency", "1536000") == 0) {
+        (void)asl_sysfs_write("out_voltage_sampling_frequency", "1536000");
+        return;
+    }
+    char fir[2048];
+    int pos = snprintf(fir, sizeof(fir), "RX 3 GAIN 0 DEC 2\nTX 3 GAIN 0 INT 2\n");
+    const int N = 64;
+    const double fc = 0.22;
+    double raw[64];
+    double sum = 0.0, max_abs = 0.0;
+    for (int n = 0; n < N; ++n) {
+        double m = (double)n - (double)(N - 1) * 0.5;
+        double h = (fabs(m) < 1e-12) ? (2.0 * fc) : (sin(2.0 * M_PI * fc * m) / (M_PI * m));
+        double w = 0.54 - 0.46 * cos(2.0 * M_PI * (double)n / (double)(N - 1));
+        raw[n] = h * w;
+        sum += raw[n];
+        if (fabs(raw[n]) > max_abs) max_abs = fabs(raw[n]);
+    }
+    double tx_scale = 65536.0;
+    if (sum > 0.0 && (max_abs / sum) * tx_scale > 32760.0) {
+        tx_scale = 32760.0 * sum / max_abs;
+    }
+    for (int n = 0; n < N && pos + 20 < (int)sizeof(fir); ++n) {
+        int rx_t = (int)llround((raw[n] / sum) * 32768.0);
+        int tx_t = (int)llround((raw[n] / sum) * tx_scale);
+        pos += snprintf(fir + pos, sizeof(fir) - (size_t)pos, "%d,%d\n", rx_t, tx_t);
+    }
+    (void)asl_sysfs_write("filter_fir_config", fir);
+    (void)asl_sysfs_write("in_out_voltage_filter_fir_en", "1");
+    (void)asl_sysfs_write("in_voltage_sampling_frequency", "1536000");
+    (void)asl_sysfs_write("out_voltage_sampling_frequency", "1536000");
+}
+
 static void allstar_fpga_apply_config(AllstarFpga* f, const AllstarConfig* c) {
     if (!f || !c) return;
 
-    // 1. Configure AD9363A clocks, LO frequencies, bandwidth, and RX gain (when on LibreSDR hardware)
+    // 1. Configure AD9363A clocks, LO frequencies, bandwidth, and RX gain (when on hardware)
     if (!f->sim_mode) {
         char buf[64];
-        (void)asl_sysfs_write("in_voltage_sampling_frequency", "1536000");
-        (void)asl_sysfs_write("out_voltage_sampling_frequency", "1536000");
+        asl_ad9361_ensure_1536k();
         (void)asl_sysfs_write("in_voltage_rf_bandwidth", "200000");
         (void)asl_sysfs_write("out_voltage_rf_bandwidth", "200000");
         (void)asl_sysfs_write("out_altvoltage0_RX_LO_powerdown", "0");

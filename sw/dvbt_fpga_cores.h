@@ -389,6 +389,40 @@ static int fpga_cores_mgr_available(void) {
     return (access(FPGA_MGR_DIR "/firmware", W_OK) == 0) ? 1 : 0;
 }
 
+static void fpga_ad9361_set_1536k(void) {
+    // AD9361/AD9363A minimum baseband rate with FIR bypassed is 2.083333 MSPS.
+    // Load a clean 64-tap symmetric 2x lowpass FIR (DEC 2 / INT 2) so 1.536 MSPS succeeds cleanly.
+    char fir[2048];
+    int pos = snprintf(fir, sizeof(fir), "RX 3 GAIN 0 DEC 2\nTX 3 GAIN 0 INT 2\n");
+    const int N = 64;
+    const double fc = 0.22;
+    double raw[64];
+    double sum = 0.0, max_abs = 0.0;
+    for (int n = 0; n < N; ++n) {
+        double m = (double)n - (double)(N - 1) * 0.5;
+        double h = (fabs(m) < 1e-12) ? (2.0 * fc) : (sin(2.0 * 3.14159265358979323846 * fc * m) / (3.14159265358979323846 * m));
+        double w = 0.54 - 0.46 * cos(2.0 * 3.14159265358979323846 * (double)n / (double)(N - 1));
+        raw[n] = h * w;
+        sum += raw[n];
+        if (fabs(raw[n]) > max_abs) max_abs = fabs(raw[n]);
+    }
+    double tx_scale = 65536.0;
+    if (sum > 0.0 && (max_abs / sum) * tx_scale > 32760.0) {
+        tx_scale = 32760.0 * sum / max_abs;
+    }
+    for (int n = 0; n < N && pos + 20 < (int)sizeof(fir); ++n) {
+        int rx_t = (int)llround((raw[n] / sum) * 32768.0);
+        int tx_t = (int)llround((raw[n] / sum) * tx_scale);
+        pos += snprintf(fir + pos, sizeof(fir) - (size_t)pos, "%d,%d\n", rx_t, tx_t);
+    }
+    (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/filter_fir_config", fir);
+    (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_out_voltage_filter_fir_en", "1");
+    (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_voltage_sampling_frequency", "1536000");
+    (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/out_voltage_sampling_frequency", "1536000");
+    (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_voltage_rf_bandwidth", "200000");
+    (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/out_voltage_rf_bandwidth", "200000");
+}
+
 // Execute live Zynq fpga_manager hot-swap (zero reboot!). Returns 0 on success, <0 with err_out on failure.
 static int fpga_core_execute_hotswap(const FpgaCoreInfo* target, int set_boot_default,
                                      int rx_port, int allstar_port,
@@ -413,29 +447,38 @@ static int fpga_core_execute_hotswap(const FpgaCoreInfo* target, int set_boot_de
     (void)fpga_core_read_text("/sys/bus/iio/devices/iio:device0/in_voltage1_gain_control_mode", saved_gmode1, sizeof(saved_gmode1));
 
     // 1. Stop userspace consumers holding PL / IIO / UIO descriptors (both DVB-T and AllStar!)
+    if (access("/etc/init.d/S60maia-httpd", X_OK) == 0) {
+        if (system("/etc/init.d/S60maia-httpd stop >/dev/null 2>&1 || true") < 0) {}
+    }
     if (system("killall -q dvbt_rx_daemon allstar_daemon maia-httpd iiod iio_readdev iio_writedev 2>/dev/null || true") < 0) {}
     usleep(350000);
     if (system("killall -9 -q dvbt_rx_daemon allstar_daemon maia-httpd iiod 2>/dev/null || true") < 0) {}
     usleep(150000);
 
-    // 2. Unbind AD9361 SPI + PL AXI cores cleanly so no AXI transactions hang during PL reload
-    (void)fpga_core_write_text("/sys/bus/spi/drivers/ad9361/unbind", "spi0.0");
+    // 2. Unload maia_sdr module & hold Maia PL core in synchronous reset so zero HP0/HP1 DMA
+    //    bursts are in flight during Zynq PL reprogramming (prevents AXI bus hang / watchdog reset!).
+    if (system("rmmod maia_sdr 2>/dev/null || true") < 0) {}
+    if (system("[ \"$(devmem 0x7c460000 2>/dev/null)\" = \"0x6169616D\" ] && devmem 0x7c460010 32 1 >/dev/null 2>&1 || true") < 0) {}
+    usleep(50000);
+
+    // 3. Unbind PL AXI & AD9361 drivers in reverse dependency order (consumers BEFORE providers!)
+    (void)fpga_core_write_text("/sys/bus/platform/drivers/uio_pdrv_genirq/unbind", "7c460000.maia-sdr");
     (void)fpga_core_write_text("/sys/bus/platform/drivers/cf_axi_dds/unbind", "79024000.cf-ad9361-dds-core-lpc");
     (void)fpga_core_write_text("/sys/bus/platform/drivers/cf_axi_adc/unbind", "79020000.cf-ad9361-lpc");
     (void)fpga_core_write_text("/sys/bus/platform/drivers/dma-axi-dmac/unbind", "7c400000.dma");
     (void)fpga_core_write_text("/sys/bus/platform/drivers/dma-axi-dmac/unbind", "7c420000.dma");
-    (void)fpga_core_write_text("/sys/bus/platform/drivers/maia-sdr/unbind", "7c460000.maia-sdr");
-    (void)fpga_core_write_text("/sys/bus/platform/drivers/uio_pdrv_genirq/unbind", "7c460000.maia-sdr");
+    (void)fpga_core_write_text("/sys/bus/spi/drivers/ad9361/unbind", "spi0.0");
     usleep(50000);
 
-    // 3. Hot-swap FPGA bitstream via Linux Zynq fpga_manager (~80 ms!)
+    // 4. Hot-swap FPGA bitstream via Linux Zynq fpga_manager (~80 ms! Copy into ramfs /lib/firmware)
     (void)unlink("/lib/firmware/dvbt_active_core.bin");
-    if (symlink(target->bin_path, "/lib/firmware/dvbt_active_core.bin") != 0) {
-        snprintf(err_out, err_sz, "Failed to link bitstream into /lib/firmware (%s)", strerror(errno));
+    if (fpga_core_copy_file(target->bin_path, "/lib/firmware/dvbt_active_core.bin") != 0) {
+        snprintf(err_out, err_sz, "Failed to stage bitstream into /lib/firmware (%s)", strerror(errno));
         return -3;
     }
     (void)fpga_core_write_text(FPGA_MGR_DIR "/flags", "0");
     int fw_rc = fpga_core_write_text(FPGA_MGR_DIR "/firmware", "dvbt_active_core.bin");
+    (void)unlink("/lib/firmware/dvbt_active_core.bin");
     char st_buf[64] = "";
     (void)fpga_core_read_text(FPGA_MGR_DIR "/state", st_buf, sizeof(st_buf));
     if (fw_rc != 0 || strcmp(st_buf, "operating") != 0) {
@@ -443,13 +486,13 @@ static int fpga_core_execute_hotswap(const FpgaCoreInfo* target, int set_boot_de
         return -4;
     }
 
-    // 4. Rebind PL AXI & AD9361 drivers (spi0.0 auto-recalibrates LVDS and binds cf_axi_adc/dds)
-    if (target->maia) {
-        (void)fpga_core_write_text("/sys/bus/platform/drivers/maia-sdr/bind", "7c460000.maia-sdr");
-        (void)fpga_core_write_text("/sys/bus/platform/drivers/uio_pdrv_genirq/bind", "7c460000.maia-sdr");
-    }
+    // 5. Rebind PL AXI & AD9361 drivers in provider-first order
     (void)fpga_core_write_text("/sys/bus/platform/drivers/dma-axi-dmac/bind", "7c400000.dma");
     (void)fpga_core_write_text("/sys/bus/platform/drivers/dma-axi-dmac/bind", "7c420000.dma");
+    if (target->maia) {
+        (void)fpga_core_write_text("/sys/bus/platform/drivers/uio_pdrv_genirq/bind", "7c460000.maia-sdr");
+        if (system("modprobe maia-sdr 2>/dev/null || insmod /lib/modules/$(uname -r)/extra/maia-sdr.ko 2>/dev/null || true") < 0) {}
+    }
     (void)fpga_core_write_text("/sys/bus/spi/drivers/ad9361/bind", "spi0.0");
     if (access("/sys/bus/platform/drivers/cf_axi_adc/79020000.cf-ad9361-lpc", F_OK) != 0) {
         (void)fpga_core_write_text("/sys/bus/platform/drivers/cf_axi_adc/bind", "79020000.cf-ad9361-lpc");
@@ -459,7 +502,7 @@ static int fpga_core_execute_hotswap(const FpgaCoreInfo* target, int set_boot_de
     }
     usleep(300000);
 
-    // 5. Immediate RF TX safety mute + restore AD9363A clocks for target radio personality
+    // 6. Immediate RF TX safety mute + restore AD9363A clocks for target radio personality
     (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/out_voltage0_hardwaregain", "-89.75");
     (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/out_voltage1_hardwaregain", "-89.75");
     (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/out_altvoltage1_TX_LO_powerdown", "1");
@@ -468,24 +511,26 @@ static int fpga_core_execute_hotswap(const FpgaCoreInfo* target, int set_boot_de
         if (system("/etc/init.d/S22refclk start >/dev/null 2>&1 || true") < 0) {}
     }
     if (target->allstar_axi) {
-        // Exact 1.536 MSPS = 32 x 48 kSPS = 192 x 8 kSPS for AllStar NBFM FPGA CIC/FIR DSP
-        (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_voltage_sampling_frequency", "1536000");
-        (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/out_voltage_sampling_frequency", "1536000");
-        (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_voltage_rf_bandwidth", "200000");
-        (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/out_voltage_rf_bandwidth", "200000");
+        // Exact 1.536 MSPS = 32 x 48 kSPS = 192 x 8 kSPS (via AD9363A 2x FIR)
+        fpga_ad9361_set_1536k();
     } else if (target->dvbt_rx_axi || target->dvbt_tx_axi) {
+        // Step above 2.084 MSPS before disabling FIR, then set exact 6.857143 MSPS
+        (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_voltage_sampling_frequency", "3072000");
+        (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_out_voltage_filter_fir_en", "0");
         (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_voltage_sampling_frequency", "6857143");
         (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/out_voltage_sampling_frequency", "6857143");
         (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_voltage_rf_bandwidth", saved_rx_bw);
         (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/out_altvoltage0_RX_LO_frequency", saved_rx_lo);
     } else {
+        (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_voltage_sampling_frequency", "3072000");
+        (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_out_voltage_filter_fir_en", "0");
         (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_voltage_rf_bandwidth", saved_rx_bw);
         (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/out_altvoltage0_RX_LO_frequency", saved_rx_lo);
     }
     (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_voltage0_gain_control_mode", saved_gmode0);
     (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_voltage1_gain_control_mode", saved_gmode1);
 
-    // 6. Persist active core metadata, utilization report, and optional boot default (/boot/system_top.bin)
+    // 7. Persist active core metadata, utilization report, and optional boot default (/boot/system_top.bin)
     {
         FILE* af = fopen(FPGA_ACTIVE_FILE, "w");
         if (af) { fprintf(af, "%s\n", target->id); fclose(af); }
@@ -495,15 +540,26 @@ static int fpga_core_execute_hotswap(const FpgaCoreInfo* target, int set_boot_de
     }
     if (set_boot_default) {
         (void)fpga_core_copy_file(target->bin_path, "/boot/system_top.bin");
+        if (access("/boot/tezuka_top.bin", F_OK) == 0) {
+            (void)fpga_core_copy_file(target->bin_path, "/boot/tezuka_top.bin");
+        }
         if (system("sync") < 0) {}
     }
 
-    // 7. Relaunch appropriate board daemons for the newly loaded radio core (zero leaked FDs!)
+    // 8. Relaunch appropriate board daemons for the newly loaded radio core (zero leaked FDs!)
     if (access("/usr/sbin/iiod", X_OK) == 0) {
-        fpga_spawn_daemon("exec /usr/sbin/iiod -D -n 1", NULL);
+        if (access("/dev/iio_ffs", F_OK) == 0) {
+            fpga_spawn_daemon("exec /usr/sbin/iiod -D -n 3 -F /dev/iio_ffs", NULL);
+        } else {
+            fpga_spawn_daemon("exec /usr/sbin/iiod -D -n 1", NULL);
+        }
     }
-    if (target->maia && access("/usr/bin/maia-httpd", X_OK) == 0) {
-        fpga_spawn_daemon("exec /usr/bin/maia-httpd", NULL);
+    if (target->maia) {
+        if (access("/etc/init.d/S60maia-httpd", X_OK) == 0) {
+            if (system("/etc/init.d/S60maia-httpd start >/dev/null 2>&1 || true") < 0) {}
+        } else if (access("/usr/bin/maia-httpd", X_OK) == 0) {
+            fpga_spawn_daemon("exec /usr/bin/maia-httpd --listen 0.0.0.0:80", NULL);
+        }
     }
     if (target->dvbt_rx_axi) {
         const char* rx_bin = (access("/usr/bin/dvbt_rx_daemon", X_OK) == 0)

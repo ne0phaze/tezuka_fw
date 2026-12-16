@@ -128,8 +128,16 @@ SSLEOF
       /usr/bin/dvbt_ssdpd -c /boot/dvbt >/tmp/dvbt_ssdpd.log 2>&1 </dev/null &
     fi
 
-    ASL_MAGIC=$(devmem 0x43C50008 2>/dev/null)
-    TX_MAGIC=$(devmem 0x43C40004 2>/dev/null)
+    ACTIVE_HINT=$(cat /boot/dvbt/active_core.txt 2>/dev/null | tr -d '\r\n ')
+    ASL_MAGIC=""
+    TX_MAGIC=""
+    if [ "$ACTIVE_HINT" = "allstar_fm" ]; then
+      ASL_MAGIC=$(devmem 0x43C50008 2>/dev/null || true)
+      [ "$ASL_MAGIC" = "0x41534C46" ] || TX_MAGIC=$(devmem 0x43C40004 2>/dev/null || true)
+    else
+      TX_MAGIC=$(devmem 0x43C40004 2>/dev/null || true)
+      [ "$TX_MAGIC" = "0x44565458" ] || ASL_MAGIC=$(devmem 0x43C50008 2>/dev/null || true)
+    fi
     if [ "$ASL_MAGIC" = "0x41534C46" ]; then
       # Cold-booted directly into AllStar FPGA NBFM core (1.536 MSPS)
       if [ -d "$SYS" ]; then

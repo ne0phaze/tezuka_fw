@@ -30,6 +30,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -215,6 +216,43 @@ static void vcxo_status_json(char* out, size_t sz) {
              src, (st & 2U) ? "true" : "false", (st & 1U) ? "true" : "false", (unsigned)dac);
 }
 
+static _Thread_local sigjmp_buf g_mmio_jmp;
+static _Thread_local volatile sig_atomic_t g_mmio_guard = 0;
+
+static void fpga_sigbus_handler(int sig) {
+    (void)sig;
+    if (g_mmio_guard) {
+        g_mmio_guard = 0;
+        siglongjmp(g_mmio_jmp, 1);
+    }
+    _exit(128 + SIGBUS);
+}
+
+static void fpga_install_sigbus_guard(void) {
+    static int installed = 0;
+    if (installed) return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = fpga_sigbus_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGBUS, &sa, NULL);
+    installed = 1;
+}
+
+static int fpga_safe_read32(volatile uint32_t* addr, uint32_t* out) {
+    fpga_install_sigbus_guard();
+    if (sigsetjmp(g_mmio_jmp, 1) != 0) {
+        g_mmio_guard = 0;
+        return -1;
+    }
+    g_mmio_guard = 1;
+    uint32_t v = *addr;
+    g_mmio_guard = 0;
+    if (out) *out = v;
+    return 0;
+}
+
 static int tx_fpga_open(TxFpga* f, uint32_t base) {
     memset(f, 0, sizeof(*f));
     f->fd = open("/dev/mem", O_RDWR | O_SYNC);
@@ -223,8 +261,8 @@ static int tx_fpga_open(TxFpga* f, uint32_t base) {
     if (p == MAP_FAILED) { perror("[tx_fpga] mmap"); close(f->fd); f->fd = -1; return -1; }
     f->regs = (volatile uint32_t*)p;
     f->base = base;
-    uint32_t magic = f->regs[TX_REG_MAGIC];
-    if (magic != DVBT_TX_MAGIC) {
+    uint32_t magic = 0;
+    if (fpga_safe_read32(&f->regs[TX_REG_MAGIC], &magic) != 0 || magic != DVBT_TX_MAGIC) {
         fprintf(stderr, "[tx_fpga] Expected MAGIC 0x%08X at 0x%08X, got 0x%08X\n",
                 DVBT_TX_MAGIC, base, magic);
         munmap((void*)f->regs, 0x1000);
@@ -283,21 +321,28 @@ static int is_pluto_board(void) {
     return (strstr(buf, "Pluto") != NULL && strstr(buf, "PlutoSky") == NULL) ? 1 : 0;
 }
 
-static int fpga_read_ctrl_phys(uint32_t phys_base, uint32_t expected_magic, uint32_t* out_val) {
+static int fpga_probe_magic_phys(uint32_t phys_base, size_t magic_word_idx, uint32_t expected_magic, uint32_t* out_ctrl) {
     int fd = open("/dev/mem", O_RDONLY | O_SYNC);
     if (fd < 0) return -1;
     void* map = mmap(NULL, 0x1000, PROT_READ, MAP_SHARED, fd, phys_base);
     close(fd);
     if (map == MAP_FAILED) return -1;
     volatile uint32_t* regs = (volatile uint32_t*)map;
-    uint32_t magic = regs[1];
+    uint32_t magic = 0;
     int rc = -1;
-    if (magic == expected_magic) {
-        if (out_val) *out_val = regs[0];
-        rc = 0;
+    if (fpga_safe_read32(&regs[magic_word_idx], &magic) == 0 && magic == expected_magic) {
+        uint32_t ctrl = 0;
+        if (!out_ctrl || fpga_safe_read32(&regs[0], &ctrl) == 0) {
+            if (out_ctrl) *out_ctrl = ctrl;
+            rc = 0;
+        }
     }
     munmap(map, 0x1000);
     return rc;
+}
+
+static int fpga_read_ctrl_phys(uint32_t phys_base, uint32_t expected_magic, uint32_t* out_val) {
+    return fpga_probe_magic_phys(phys_base, 1, expected_magic, out_val);
 }
 
 static int fpga_write_bypass_phys(uint32_t phys_base, uint32_t expected_magic) {
@@ -307,9 +352,9 @@ static int fpga_write_bypass_phys(uint32_t phys_base, uint32_t expected_magic) {
     close(fd);
     if (map == MAP_FAILED) return -1;
     volatile uint32_t* regs = (volatile uint32_t*)map;
-    uint32_t magic = regs[1];
+    uint32_t magic = 0;
     int rc = -1;
-    if (magic == expected_magic) {
+    if (fpga_safe_read32(&regs[1], &magic) == 0 && magic == expected_magic) {
         regs[0] = 0U; // CTRL[0]=0 -> raw I/Q bypass
         rc = 0;
     }
@@ -3237,10 +3282,10 @@ static void sdr_disarm_for_external(TxDaemon* d) {
         usleep(100000);
     }
 
-    // Force BOTH FPGA DVB-T cores into raw I/Q bypass (devmem 0x43C30000 32 0; devmem 0x43C40000 32 0)
-    if (!is_pluto_board()) (void)fpga_write_bypass_phys(DVBT_RX_BASE, DVBT_RX_MAGIC);
+    // Force active FPGA DVB-T cores into raw I/Q bypass (skip unmapped cores when in AllStar/stock mode)
+    if (g_fpga_has_rx_axi && !is_pluto_board()) (void)fpga_write_bypass_phys(DVBT_RX_BASE, DVBT_RX_MAGIC);
     tx_fpga_disable(d->fpga);
-    (void)fpga_write_bypass_phys(0x43C40000U, DVBT_TX_MAGIC);
+    if (g_fpga_has_tx_axi) (void)fpga_write_bypass_phys(0x43C40000U, DVBT_TX_MAGIC);
 
     // One-time RF safety mute before handing exclusive AD9363A control to external SDR software
     rf_tx_mute();
@@ -3774,9 +3819,11 @@ static void fpga_cores_init_state(void) {
 
 static void fpga_cores_reconcile_hw(const TxFpga* f) {
     if (g_sim_mode_forced) return;
-    uint32_t v = 0;
-    int hw_has_tx      = (f && f->regs != NULL) ? 1 : 0;
-    int hw_has_allstar = (fpga_read_ctrl_phys(ALLSTAR_FPGA_BASE, ALLSTAR_FPGA_MAGIC, &v) == 0) ? 1 : 0;
+    int hw_has_tx = (f && f->regs != NULL) ? 1 : 0;
+    // Never probe unmapped 0x43C50000 when DVB-T TX AXI is already confirmed live!
+    // When DVB-T TX is absent, safely probe AllStar MAGIC at word offset 2 (+0x008).
+    int hw_has_allstar = (!hw_has_tx &&
+                          fpga_probe_magic_phys(ALLSTAR_FPGA_BASE, 2, ALLSTAR_FPGA_MAGIC, NULL) == 0) ? 1 : 0;
     if (hw_has_allstar && !g_fpga_has_allstar_axi) {
         g_fpga_has_allstar_axi = 1;
         g_fpga_has_rx_axi = 0;
@@ -3982,7 +4029,8 @@ static int admin_hotswap_fpga_core(TxDaemon* d, const char* target_id, int set_d
     snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "%.47s", target->id);
     snprintf(g_active_fpga_mode, sizeof(g_active_fpga_mode), "%.23s", fpga_core_infer_mode(target));
 
-    if (target->dvbt_tx_axi && d->fpga && g_tx_fpga_base != 0) {
+    if (target->dvbt_tx_axi && d->fpga) {
+        if (g_tx_fpga_base == 0) g_tx_fpga_base = 0x43C40000U;
         (void)tx_fpga_open(d->fpga, g_tx_fpga_base);
         sdr_arm_dvbt(d);
     } else {
