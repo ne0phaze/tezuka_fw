@@ -1,0 +1,147 @@
+name: Build SDR ARM Firmware & SD Card Images
+
+on:
+  # Disabled automatic push/tag triggers to avoid metered GitHub Actions compute; build locally or trigger manually.
+  workflow_dispatch:
+    inputs:
+      board:
+        description: 'Board SD image(s) to package'
+        required: false
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - libre
+          - plutoskyr2
+      runner:
+        description: 'Runner host (self-hosted = local Linux runner, github = ubuntu-24.04)'
+        required: false
+        default: 'self-hosted'
+        type: choice
+        options:
+          - self-hosted
+          - github
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+env:
+  UPSTREAM_TAG: v0.3.24
+  UPSTREAM_COMMIT: a304a1f
+
+jobs:
+  build-sd-images:
+    runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","linux"]') || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure ARM cross-compiler and packaging tools
+        run: |
+          if ! command -v arm-linux-gnueabihf-gcc >/dev/null 2>&1 || [ ! -d /usr/arm-linux-gnueabihf/include ] || ! command -v xz >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross xz-utils unzip
+          fi
+          arm-linux-gnueabihf-gcc --version | head -n 1
+
+      - name: Cross-compile static ARM Cortex-A9 NEON daemons
+        run: |
+          make arm
+          cp -f sw/dvbt_rx_daemon_arm sw/dvbt_tx_daemon_arm sw/dvbt_ssdpd_arm firmware/bin/
+          ls -lh firmware/bin/
+          file firmware/bin/dvbt_rx_daemon_arm firmware/bin/dvbt_tx_daemon_arm firmware/bin/dvbt_ssdpd_arm
+
+      - name: Cache upstream F5OEO/tezuka_fw base archives
+        uses: actions/cache@v4
+        with:
+          path: .cache/upstream_tezuka
+          key: tezuka-upstream-${{ env.UPSTREAM_TAG }}-${{ env.UPSTREAM_COMMIT }}-v1
+
+      - name: Package SD card release zip(s)
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/upstream_tezuka build/sdimg
+          TAG_LABEL="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            TAG_LABEL="${GITHUB_SHA::7}"
+          fi
+
+          build_board() {
+            local board="$1"
+            local up_zip=".cache/upstream_tezuka/tezuka-${board}-${UPSTREAM_TAG}-${UPSTREAM_COMMIT}.zip"
+            local up_url="https://github.com/F5OEO/tezuka_fw/releases/download/${UPSTREAM_TAG}/tezuka-${board}-${UPSTREAM_TAG}-${UPSTREAM_COMMIT}.zip"
+            if [ ! -f "${up_zip}" ]; then
+              echo "Downloading upstream base ${up_url} ..."
+              curl -fsSL --retry 3 -o "${up_zip}" "${up_url}"
+            fi
+            local up_extract="build/upstream_${board}"
+            rm -rf "${up_extract}"
+            mkdir -p "${up_extract}"
+            unzip -q -o "${up_zip}" -d "${up_extract}"
+            local up_root
+            up_root="$(dirname "$(dirname "$(find "${up_extract}" -name uramdisk.image.xz | head -n 1)")")"
+            local out_zip="build/sdimg/tezuka-${board}-tezuka-${TAG_LABEL}.zip"
+            python3 scripts/build_sd_release.py --board "${board}" "${up_root}" "${out_zip}"
+            # Extract the freshly patched uramdisk for fast SD-card refresh
+            local uram_out="build/sdimg/uramdisk-${board}-${TAG_LABEL}.image.xz"
+            unzip -p "${out_zip}" '*/sdimg/uramdisk.image.xz' > "${uram_out}"
+            test -s "${uram_out}"
+            rm -rf "${up_extract}"
+          }
+
+          TARGET="${{ inputs.board || 'both' }}"
+          if [ "${TARGET}" = "both" ] || [ "${TARGET}" = "libre" ]; then
+            build_board libre
+          fi
+          if [ "${TARGET}" = "both" ] || [ "${TARGET}" = "plutoskyr2" ]; then
+            build_board plutoskyr2
+          fi
+
+          ls -lh build/sdimg/
+          {
+            echo "### SDR Firmware & SD Card Images (${TAG_LABEL})"
+            echo '```'
+            sha256sum build/sdimg/* firmware/bin/dvbt_*_arm
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ARM daemon binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: dvbt-arm-binaries
+          retention-days: 1
+          path: |
+            firmware/bin/dvbt_rx_daemon_arm
+            firmware/bin/dvbt_tx_daemon_arm
+            firmware/bin/dvbt_ssdpd_arm
+
+      - name: Upload LibreSDR SD card release & ramdisk
+        if: inputs.board == '' || inputs.board == 'both' || inputs.board == 'libre'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tezuka-libre-dvbt-sdimg
+          retention-days: 1
+          path: |
+            build/sdimg/tezuka-libre-dvbt-*.zip
+            build/sdimg/uramdisk-libre-*.image.xz
+
+      - name: Upload PlutoSky R2 SD card release & ramdisk
+        if: inputs.board == '' || inputs.board == 'both' || inputs.board == 'plutoskyr2'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tezuka-plutoskyr2-tezuka-sdimg
+          retention-days: 1
+          path: |
+            build/sdimg/tezuka-plutoskyr2-tezuka-*.zip
+            build/sdimg/uramdisk-plutoskyr2-*.image.xz
+
+      - name: Attest SD card release provenance (public repos)
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: build/sdimg/tezuka-*-tezuka-*.zip

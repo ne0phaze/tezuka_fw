@@ -1,4 +1,4 @@
-// dvbt_mux.h - DVB-T transmitter multiplexer: several input programs -> one MPTS with DVB SI
+// dvbt_mux.h - TEZUKA transmitter multiplexer: several input programs -> one MPTS with DVB SI
 //
 // Each source (the RTMP feed, the repeater PC's spectrum + IAX feed over UDP, ...) is one input MPEG-TS
 // program and becomes one output DVB service with its own PCR clock (no re-timing across sources).

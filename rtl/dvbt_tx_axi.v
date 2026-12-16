@@ -111,8 +111,8 @@ module dvbt_tx_axi #(
 );
 
     localparam [31:0] CORE_MAGIC = 32'h4456_5458; // "DVTX"
-    // bit5 = 1x full rate (bit-reversed IFFT + 4-symbol pipeline): 3..8 MHz channels
-    localparam [31:0] CAP_VER    = ((ENABLE_HW_FEC != 0) ? 32'h0008_005F : 32'h0008_000F) | 32'h0000_0020;
+    // v9.1: bit5 = 1x full rate, bit6 = DVB-T2 2K OFDM + P1 TX mode (CTRL[14])
+    localparam [31:0] CAP_VER    = ((ENABLE_HW_FEC != 0) ? 32'h0009_00DF : 32'h0009_006F);
 
     // ------------------------------------------------------------------------
     // AXI4-Lite Control Registers (s_axi_aclk domain)
@@ -126,11 +126,12 @@ module dvbt_tx_axi #(
     reg [1:0]  reg_mod_sel;
     reg        reg_chan2;
     reg        reg_hw_fec_en;
+    reg        reg_t2_mode;
     reg [15:0] reg_tx_gain;
     reg [15:0] reg_fft_cfg;
 
     // CDC Control Shadow Registers (s_axi_aclk -> iq_clk req/ack handshake)
-    reg [13:0] cdc_ctrl_shadow;
+    reg [14:0] cdc_ctrl_shadow;
     reg [15:0] cdc_gain_shadow;
     reg [15:0] cdc_fft_shadow;
     reg        cdc_fft_pulse_shadow;
@@ -197,10 +198,11 @@ module dvbt_tx_axi #(
             reg_mod_sel          <= 2'b00;      // Default QPSK
             reg_chan2            <= 1'b0;       // Default TX1
             reg_hw_fec_en        <= 1'b0;       // Default legacy packed-symbol mode
+            reg_t2_mode          <= 1'b0;       // Default DVB-T mode (1 = DVB-T2 2K OFDM + P1)
             reg_tx_gain          <= 16'd4096;   // 1.0x Q12
             reg_fft_cfg          <= 16'h0AB4;   // FWD_INV=0 (IFFT), SCALE_SCH=/256
 
-            cdc_ctrl_shadow      <= 14'h0030;   // hw_fec=0, chan2=0, mod=QPSK, win=00, fec=001, interp3=1, enable=0
+            cdc_ctrl_shadow      <= 15'h0030;   // t2=0, hw_fec=0, chan2=0, mod=QPSK, win=00, fec=001, interp3=1, enable=0
             cdc_gain_shadow      <= 16'd4096;
             cdc_fft_shadow       <= 16'h0AB4;
             cdc_fft_pulse_shadow <= 1'b0;
@@ -227,7 +229,7 @@ module dvbt_tx_axi #(
 
             // Launch coalesced control shadow transfer when previous req has been acked
             if ((cdc_ctrl_req_tog == cdc_ctrl_ack_s2) && cdc_ctrl_dirty) begin
-                cdc_ctrl_shadow      <= {reg_hw_fec_en, reg_chan2, reg_mod_sel, reg_win_sel, reg_fec_code, reg_interp3, reg_soft_rst, reg_gi_sel, reg_enable};
+                cdc_ctrl_shadow      <= {reg_t2_mode, reg_hw_fec_en, reg_chan2, reg_mod_sel, reg_win_sel, reg_fec_code, reg_interp3, reg_soft_rst, reg_gi_sel, reg_enable};
                 cdc_gain_shadow      <= reg_tx_gain;
                 cdc_fft_shadow       <= reg_fft_cfg;
                 cdc_fft_pulse_shadow <= cdc_fft_dirty;
@@ -277,6 +279,7 @@ module dvbt_tx_axi #(
                             reg_mod_sel   <= wr_data_eff[11:10];
                             reg_chan2     <= wr_data_eff[12];
                             reg_hw_fec_en <= (ENABLE_HW_FEC != 0) ? wr_data_eff[13] : 1'b0;
+                            reg_t2_mode   <= wr_data_eff[14];
                         end
                         if (wr_strb_eff[0] || wr_strb_eff[1]) begin
                             cdc_ctrl_dirty <= 1'b1;
@@ -311,7 +314,7 @@ module dvbt_tx_axi #(
                 s_axi_rvalid  <= 1'b1;
                 s_axi_rresp   <= 2'b00;
                 case (s_axi_araddr[5:2])
-                    4'h0: s_axi_rdata <= {18'd0, reg_hw_fec_en, reg_chan2, reg_mod_sel, reg_win_sel, reg_fec_code, reg_interp3, reg_soft_rst, reg_gi_sel, reg_enable};
+                    4'h0: s_axi_rdata <= {17'd0, reg_t2_mode, reg_hw_fec_en, reg_chan2, reg_mod_sel, reg_win_sel, reg_fec_code, reg_interp3, reg_soft_rst, reg_gi_sel, reg_enable};
                     4'h1: s_axi_rdata <= CORE_MAGIC;
                     4'h2: s_axi_rdata <= {11'd0, axi_stat_snap};
                     4'h3: s_axi_rdata <= axi_sym_snap;
@@ -338,7 +341,7 @@ module dvbt_tx_axi #(
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq1;
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq2;
 
-    reg [13:0] iq_ctrl;
+    reg [14:0] iq_ctrl;
     reg [15:0] iq_gain;
     reg [15:0] iq_fft_cfg;
 
@@ -351,6 +354,7 @@ module dvbt_tx_axi #(
     wire [1:0] iq_mod_sel   = iq_ctrl[11:10];
     wire       iq_chan2     = iq_ctrl[12];
     wire       iq_hw_fec_en = iq_ctrl[13];
+    wire       iq_t2_mode   = iq_ctrl[14];
 
     // Hold Xilinx xfft_dvbt_tx_2k in reset whenever disabled or soft_reset=1!
     assign fft_aresetn = iq_rst_n && iq_enable && !iq_soft_rst;
@@ -401,6 +405,7 @@ module dvbt_tx_axi #(
         .win_sel           (iq_win_sel),
         .mod_sel           (iq_mod_sel),
         .hw_fec_en         (iq_hw_fec_en),
+        .t2_mode           (iq_t2_mode),
         .tx_gain           (iq_gain),
         .upack_rd_en       (upack_rd_en),
         .upack_rd_valid    (upack_rd_valid),
@@ -436,7 +441,7 @@ module dvbt_tx_axi #(
             cdc_ctrl_req_iq1      <= 1'b0;
             cdc_ctrl_req_iq2      <= 1'b0;
             cdc_ctrl_ack_iq       <= 1'b0;
-            iq_ctrl               <= 14'h0030; // hw_fec=0, chan2=0, mod=QPSK, win=00, fec=001, interp3=1, enable=0
+            iq_ctrl               <= 15'h0030; // t2=0, hw_fec=0, chan2=0, mod=QPSK, win=00, fec=001, interp3=1, enable=0
             iq_gain               <= 16'd4096;
             iq_fft_cfg            <= 16'h0AB4;
             m_axis_fft_cfg_tvalid <= 1'b1;

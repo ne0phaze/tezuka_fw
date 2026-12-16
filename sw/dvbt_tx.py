@@ -513,7 +513,7 @@ def main() -> int:
     ap.add_argument("--video-kbps", type=int, default=1400, help="H.264 video bitrate in kbps (max 1500, e.g. 1300..1500)")
     ap.add_argument("--res", default="1280x720", choices=["1920x1080", "1280x720", "960x540", "720x480", "640x360", "auto"],
                     help="Output video resolution (scales test patterns and OBS/UDP streams; 'auto' keeps stream native)")
-    ap.add_argument("--callsign", default="NOCALL", help="Station callsign for testcard / SDT")
+    ap.add_argument("--callsign", default="W7ITL", help="Station callsign for testcard / SDT")
     ap.add_argument("--source", default="testcard", help="testcard | motion | motion_bars | file:<path> | udp:<port> | udp_copy:<port>")
     ap.add_argument("--duplex-6m", action="store_true",
                     help="Force 3x upsample of 2 MHz TX to 6.857143 MSPS (legacy flag; same as --clock-mode duplex6m)")

@@ -4,9 +4,7 @@ name: CI (simulation)
 # the Verilator RTL suites (TX HW FEC on/off, 6 MHz rate matrix, QAM, RX RS(204,188)) and the offline
 # repeater-mux check against TR 101 290. Same commands as scripts/ci/sim_all.sh in WSL.
 on:
-  push:
-    branches: [ main ]
-  pull_request:
+  # Disabled automatic push/PR triggers to avoid metered GitHub Actions compute; run make verify / scripts/ci/sim_all.sh locally.
   workflow_dispatch:
 
 concurrency:
@@ -19,7 +17,7 @@ permissions:
 jobs:
   sim:
     name: ${{ matrix.name }}
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, firmware]
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -63,3 +61,4 @@ jobs:
           name: mux-check
           path: ${{ runner.temp }}/sim/sim_mux/mux_check.json
           if-no-files-found: ignore
+          retention-days: 1

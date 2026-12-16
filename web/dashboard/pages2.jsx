@@ -1660,6 +1660,22 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
   const [sdrBusy, setSdrBusy] = useS2(false);
   const [sdrMsg, setSdrMsg] = useS2("");
   const [sdrErr, setSdrErr] = useS2("");
+  const [fpgaCores, setFpgaCores] = useS2({ loaded: false, supported: false, swapping: false, active_id: "", mgr_state: "", dvbt_rx_axi: true, dvbt_tx_axi: true, last_error: "", cores: [] });
+  const [fpgaSwapBusy, setFpgaSwapBusy] = useS2(false);
+  const [fpgaSwapDefault, setFpgaSwapDefault] = useS2(false);
+  const [fpgaSwapMsg, setFpgaSwapMsg] = useS2("");
+  const [fpgaSwapErr, setFpgaSwapErr] = useS2("");
+  const [arbState, setArbState] = useS2({ loaded: false, auto_swap: false, last_class: "noise", confidence: 0, recommended_core: "", reason: "", last_action: "" });
+  const [arbBusy, setArbBusy] = useS2(false);
+  const [pairEnabled, setPairEnabled] = useS2(true);
+  const [pairDevices, setPairDevices] = useS2([]);
+  const [pairCode, setPairCode] = useS2("");
+  const [pairCodeReq, setPairCodeReq] = useS2(false);
+  const [pairExp, setPairExp] = useS2(0);
+  const [pairBusy, setPairBusy] = useS2(false);
+  const [pairMsg, setPairMsg] = useS2("");
+  const [pairErr, setPairErr] = useS2("");
+  const [pairCopied, setPairCopied] = useS2(false);
   const [sdrPresets, setSdrPresets] = useS2({ rx: [], tx: [] });
   const [rxFreqIn, setRxFreqIn] = useS2("");
   const [rxBwIn, setRxBwIn] = useS2("6");
@@ -1679,7 +1695,7 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
   const hasApi = typeof apiBase === "string";
   React.useEffect(() => {
     try {
-      const lrx = JSON.parse(localStorage.getItem("dvbt_rx_presets_v2") || "[]");
+      const lrx = JSON.parse(localStorage.getItem("libresdr_dvbt_rx_presets_v1") || "[]");
       const ltx = JSON.parse(localStorage.getItem("dvbt_tx_presets_v2") || "[]");
       setBrowserPresets({
         rx: Array.isArray(lrx) ? lrx.filter((p) => p && Number(p.freq_mhz) >= 70 && Number(p.freq_mhz) <= 6000) : [],
@@ -1702,7 +1718,7 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
     const payload = {};
     if (nextRx !== null) {
       payload.rx = nextRx;
-      try { localStorage.setItem("dvbt_rx_presets_v2", JSON.stringify(nextRx)); } catch (e) {}
+      try { localStorage.setItem("libresdr_dvbt_rx_presets_v1", JSON.stringify(nextRx)); } catch (e) {}
     }
     if (nextTx !== null) {
       payload.tx = nextTx;
@@ -1715,10 +1731,7 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
     try {
       if (hasApi) {
         const r = await fetch(apiBase + "/api/presets", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: authHdrs(),
-          body: JSON.stringify(payload),
+          method: "POST", credentials: "same-origin", headers: authHdrs(), body: JSON.stringify(payload),
         });
         const j = await r.json().catch(() => ({}));
         if (!r.ok || !j.ok) {
@@ -1729,7 +1742,7 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
         const savedTx = Array.isArray(j.tx) ? j.tx : (nextTx !== null ? nextTx : sdrPresets.tx);
         setSdrPresets({ rx: savedRx, tx: savedTx });
         try {
-          localStorage.setItem("dvbt_rx_presets_v2", JSON.stringify(savedRx));
+          localStorage.setItem("libresdr_dvbt_rx_presets_v1", JSON.stringify(savedRx));
           localStorage.setItem("dvbt_tx_presets_v2", JSON.stringify(savedTx));
         } catch (e) {}
         setBrowserPresets({ rx: savedRx, tx: savedTx });
@@ -1744,59 +1757,24 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
 
   const addRxPreset = () => {
     const f = parseFloat(rxFreqIn);
-    if (!isFinite(f) || f < 70 || f > 6000) {
-      setPresetErr("Enter a valid RX frequency (70–6000 MHz).");
-      return;
-    }
-    if (sdrPresets.rx.length >= 24) {
-      setPresetErr("Maximum 24 RX presets reached.");
-      return;
-    }
+    if (!isFinite(f) || f < 70 || f > 6000) { setPresetErr("Enter a valid RX frequency (70–6000 MHz)."); return; }
+    if (sdrPresets.rx.length >= 24) { setPresetErr("Maximum 24 RX presets reached."); return; }
     const label = (rxLblIn || "").trim().slice(0, 47) || `${f.toFixed(2)} MHz`;
-    const next = [...sdrPresets.rx, {
-      label,
-      freq_mhz: Number(f.toFixed(3)),
-      bw_mhz: parseFloat(rxBwIn) || 6,
-      fec_rate: rxFecIn === "2/3" ? "2/3" : "1/2",
-      gi_sel: parseInt(rxGiIn, 10) || 0,
-    }];
+    const next = [...sdrPresets.rx, { label, freq_mhz: Number(f.toFixed(3)), bw_mhz: parseFloat(rxBwIn) || 6, fec_rate: rxFecIn === "2/3" ? "2/3" : "1/2", gi_sel: parseInt(rxGiIn, 10) || 0 }];
     setRxFreqIn(""); setRxLblIn("");
     persistPresets(next, null, `Saved RX preset "${label}" (${f.toFixed(3)} MHz) to SDR and browser.`);
   };
-
   const addTxPreset = () => {
     const f = parseFloat(txFreqIn);
-    if (!isFinite(f) || f < 70 || f > 6000) {
-      setPresetErr("Enter a valid TX frequency (70–6000 MHz).");
-      return;
-    }
-    if (sdrPresets.tx.length >= 24) {
-      setPresetErr("Maximum 24 TX presets reached.");
-      return;
-    }
+    if (!isFinite(f) || f < 70 || f > 6000) { setPresetErr("Enter a valid TX frequency (70–6000 MHz)."); return; }
+    if (sdrPresets.tx.length >= 24) { setPresetErr("Maximum 24 TX presets reached."); return; }
     const label = (txLblIn || "").trim().slice(0, 47) || `${f.toFixed(2)} MHz`;
-    const next = [...sdrPresets.tx, {
-      label,
-      freq_mhz: Number(f.toFixed(3)),
-      bw_mhz: parseFloat(txBwIn) || 2,
-      modulation: txModIn || "QPSK",
-      fec_rate: txFecIn || "2/3",
-      gi_sel: parseInt(txGiIn, 10) || 0,
-    }];
+    const next = [...sdrPresets.tx, { label, freq_mhz: Number(f.toFixed(3)), bw_mhz: parseFloat(txBwIn) || 2, modulation: txModIn || "QPSK", fec_rate: txFecIn || "2/3", gi_sel: parseInt(txGiIn, 10) || 0 }];
     setTxFreqIn(""); setTxLblIn("");
     persistPresets(null, next, `Saved TX preset "${label}" (${f.toFixed(3)} MHz) to SDR and browser.`);
   };
-
-  const delRxPreset = (idx) => {
-    const next = sdrPresets.rx.filter((_, i) => i !== idx);
-    persistPresets(next, null, "Removed RX preset from SDR and browser.");
-  };
-
-  const delTxPreset = (idx) => {
-    const next = sdrPresets.tx.filter((_, i) => i !== idx);
-    persistPresets(null, next, "Removed TX preset from SDR and browser.");
-  };
-
+  const delRxPreset = (idx) => persistPresets(sdrPresets.rx.filter((_, i) => i !== idx), null, "Removed RX preset from SDR and browser.");
+  const delTxPreset = (idx) => persistPresets(null, sdrPresets.tx.filter((_, i) => i !== idx), "Removed TX preset from SDR and browser.");
   const importBrowserPresets = () => {
     const nextRx = sdrPresets.rx.length ? sdrPresets.rx : browserPresets.rx;
     const nextTx = sdrPresets.tx.length ? sdrPresets.tx : browserPresets.tx;
@@ -1806,7 +1784,8 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
   const canAdminSdr = isAdmin && (!auth || auth.enabled || !auth.viaCf);
   const curRole = (auth && auth.enabled) ? (auth.role || "viewer") : "admin";
   const canTx = curRole === "admin" || curRole === "operator" || curRole === "operator_maia";
-  const canMaia = curRole === "admin" || curRole === "maia" || curRole === "operator_maia";
+  const maiaAvailable = !auth || auth.maiaAvailable !== false;
+  const canMaia = maiaAvailable && (curRole === "admin" || curRole === "maia" || curRole === "operator_maia");
   const dirty = firstRun
     ? callsign.trim().length > 0
     : (name !== operator.name || callsign !== operator.callsign || locator !== operator.locator);
@@ -2023,7 +2002,179 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
       setSdrBusy(false);
     }
   };
-  useE2(() => { loadUsers(); loadNetLock(); loadAccessLog(); loadNtp(); loadTxRfPolicy(); loadSdrMode(); }, [auth && auth.enabled, auth && auth.role, auth && auth.viaCf]);
+  const loadFpgaCores = async () => {
+    if (!hasApi || !canAdminSdr) return;
+    try {
+      const r = await fetch(apiBase + "/api/admin/fpga_cores", { cache: "no-store", credentials: "same-origin", headers: authHdrs() });
+      if (!r.ok) return;
+      const j = await r.json();
+      if (j.ok) {
+        setFpgaCores({
+          loaded: true,
+          supported: !!j.supported,
+          swapping: !!j.swapping,
+          active_id: j.active_id || "",
+          mgr_state: j.mgr_state || "",
+          dvbt_rx_axi: !!j.dvbt_rx_axi,
+          dvbt_tx_axi: !!j.dvbt_tx_axi,
+          last_error: j.last_error || "",
+          cores: Array.isArray(j.cores) ? j.cores : [],
+        });
+      }
+    } catch (e) {}
+  };
+  const swapFpgaCore = async (core) => {
+    if (!hasApi || !canAdminSdr || !core || !core.id) return;
+    if (sdrMode.tx_on_air) {
+      setFpgaSwapErr("Cannot hot-swap FPGA core while TX is ON AIR — stop transmitting first.");
+      return;
+    }
+    const defNote = fpgaSwapDefault ? "\n\nThis will ALSO overwrite /boot/system_top.bin as the cold-boot default." : "";
+    if (!window.confirm(`Hot-swap Zynq FPGA fabric live (zero reboot) to:\n\n${core.name} (${core.id})?${defNote}`)) return;
+    setFpgaSwapBusy(true); setFpgaSwapMsg(""); setFpgaSwapErr("");
+    try {
+      const r = await fetch(apiBase + "/api/admin/fpga_core", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: authHdrs(),
+        body: JSON.stringify({ id: core.id, set_default: !!fpgaSwapDefault }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) {
+        setFpgaSwapErr(j.error || `HTTP ${r.status}`);
+      } else {
+        setFpgaCores({
+          loaded: true,
+          supported: !!j.supported,
+          swapping: !!j.swapping,
+          active_id: j.active_id || core.id,
+          mgr_state: j.mgr_state || "operating",
+          dvbt_rx_axi: !!j.dvbt_rx_axi,
+          dvbt_tx_axi: !!j.dvbt_tx_axi,
+          last_error: j.last_error || "",
+          cores: Array.isArray(j.cores) ? j.cores : fpgaCores.cores,
+        });
+        setFpgaSwapMsg(`Live hot-swap complete -> ${core.name} (zero reboot, RF muted & AD9363A recalibrated).`);
+        loadSdrMode();
+        loadAccessLog();
+        try { window.dispatchEvent(new Event("dvbt-fpga-core-changed")); } catch (e) {}
+      }
+    } catch (e) {
+      setFpgaSwapErr("Could not reach SDR FPGA hot-swap service on :8089 / :8489.");
+    } finally {
+      setFpgaSwapBusy(false);
+    }
+  };
+  const loadCoreArbiter = async () => {
+    if (!hasApi || !canAdminSdr) return;
+    try {
+      const r = await fetch(apiBase + "/api/admin/core_arbiter", { cache: "no-store", credentials: "same-origin", headers: authHdrs() });
+      if (!r.ok) return;
+      const j = await r.json();
+      if (j.ok) setArbState({ loaded: true, ...j });
+    } catch (e) {}
+  };
+  const updateCoreArbiter = async (payload) => {
+    if (!hasApi || !canAdminSdr) return;
+    setArbBusy(true);
+    try {
+      const r = await fetch(apiBase + "/api/admin/core_arbiter", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: authHdrs(),
+        body: JSON.stringify(payload),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok) {
+        setArbState({ loaded: true, ...j });
+        loadFpgaCores();
+      }
+    } catch (e) {}
+    finally { setArbBusy(false); }
+  };
+  const loadPairing = async () => {
+    if (!hasApi || !isAdmin) return;
+    try {
+      const rd = await fetch(apiBase + "/api/pair/devices", { cache: "no-store", credentials: "same-origin", headers: authHdrs(false) });
+      if (rd.ok) {
+        const jd = await rd.json();
+        if (jd.ok) {
+          setPairEnabled(jd.pairing !== false);
+          setPairDevices(Array.isArray(jd.devices) ? jd.devices : []);
+        }
+      }
+      const rc = await fetch(apiBase + "/api/pair/code", { cache: "no-store", credentials: "same-origin", headers: authHdrs(false) });
+      const jc = await rc.json().catch(() => ({}));
+      if (rc.ok && jc.ok) {
+        setPairCodeReq(!!jc.code_required);
+        setPairCode(jc.code || "");
+        setPairExp(Number(jc.expires_in || 0));
+      } else {
+        setPairCodeReq(false);
+        setPairCode("");
+        setPairExp(0);
+      }
+    } catch (e) {}
+  };
+  const togglePairing = async (wantEn) => {
+    if (!hasApi || !isAdmin) return;
+    setPairBusy(true); setPairMsg(""); setPairErr("");
+    try {
+      const r = await fetch(apiBase + "/api/pair/config", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: authHdrs(),
+        body: JSON.stringify({ pairing: !!wantEn }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) {
+        setPairErr(j.error || `HTTP ${r.status}`);
+      } else {
+        setPairEnabled(!!j.pairing);
+        setPairMsg(j.pairing ? "App pairing enabled." : "App pairing disabled (paired tokens rejected until re-enabled).");
+        loadPairing();
+        loadAccessLog();
+      }
+    } catch (e) {
+      setPairErr("Could not reach SDR pairing service.");
+    } finally {
+      setPairBusy(false);
+    }
+  };
+  const unpairDevice = async (dev) => {
+    if (!hasApi || !isAdmin || !dev || !dev.id) return;
+    if (!window.confirm(`Unpair "${dev.name || dev.id}"? Its permanent token will be revoked immediately.`)) return;
+    setPairBusy(true); setPairMsg(""); setPairErr("");
+    try {
+      const r = await fetch(apiBase + "/api/pair/unpair", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: authHdrs(),
+        body: JSON.stringify({ id: dev.id }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) {
+        setPairErr(j.error || `HTTP ${r.status}`);
+      } else {
+        setPairMsg(`Unpaired "${dev.name || dev.id}".`);
+        loadPairing();
+        loadAccessLog();
+      }
+    } catch (e) {
+      setPairErr("Could not reach SDR pairing service.");
+    } finally {
+      setPairBusy(false);
+    }
+  };
+  const copyPairCode = async () => {
+    if (!pairCode) return;
+    try {
+      await navigator.clipboard.writeText(pairCode);
+      setPairCopied(true);
+      setTimeout(() => setPairCopied(false), 1500);
+    } catch (e) {}
+  };
+  useE2(() => { loadUsers(); loadNetLock(); loadAccessLog(); loadNtp(); loadTxRfPolicy(); loadSdrMode(); loadFpgaCores(); loadCoreArbiter(); loadPairing(); }, [auth && auth.enabled, auth && auth.role, auth && auth.viaCf]);
 
   const lastSyncedRef = useR2({ name: operator.name, callsign: operator.callsign, locator: operator.locator });
   useE2(() => {
@@ -2514,7 +2665,7 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
         </Card>
         )}
 
-        <Card title="Station Identity &amp; Saved Presets" sub="Synced with SDR" className={(firstRun || isAdmin) ? "span-5" : "span-12"}>
+        <Card title="Station Identity &amp; Default Channels" sub="Saved automatically" className={(firstRun || isAdmin) ? "span-5" : "span-12"}>
           <div className="op-card" style={{ marginBottom: 16 }}>
             <div className="op-avatar"><Icon name="user" size={28} /></div>
             <div className="op-id">
@@ -2525,22 +2676,7 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
           </div>
           <table className="kv-tbl" style={{ width: "100%", fontSize: "0.82rem" }}>
             <tbody>
-              <tr>
-                <td className="dim">RX Presets</td>
-                <td className="mono">
-                  {sdrPresets.rx.length
-                    ? sdrPresets.rx.slice(0, 3).map((p) => `${Number(p.freq_mhz).toFixed(3)} MHz (${p.bw_mhz}M)`).join(" · ")
-                    : "None saved yet — add pills in Receiver"}
-                </td>
-              </tr>
-              <tr>
-                <td className="dim">TX Presets</td>
-                <td className="mono">
-                  {sdrPresets.tx.length
-                    ? sdrPresets.tx.slice(0, 3).map((p) => `${Number(p.freq_mhz).toFixed(3)} MHz (${p.bw_mhz}M)`).join(" · ")
-                    : "None saved yet — add pills in Transmitter / Webcam"}
-                </td>
-              </tr>
+              <tr><td className="dim">Channel Presets</td><td className="mono">Configured via RX / TX UI (/boot/dvbt/presets.json)</td></tr>
               <tr><td className="dim">RF Safety</td><td className="mono">TX boots muted (−89 dB, LO off)</td></tr>
               {isAdmin && rtmpKey && (
                 <tr>
@@ -2560,32 +2696,29 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
 
         {(firstRun || canTx) && (
           <Card
-            title={firstRun ? "Initial Frequency Presets (Optional)" : "Saved Frequency Preset Pills"}
-            sub="Saved to this SDR (/boot/dvbt/presets.json) and mirrored to your browser & desktop dvbt-cam"
+            title={firstRun ? "Additional Frequency Presets (Optional)" : "Custom Frequency Preset Pills"}
+            sub="Saved to this SDR (/boot/dvbt/presets.json) and synced with browser & desktop dvbt-cam"
             className="span-12"
           >
             {sdrPresets.rx.length === 0 && sdrPresets.tx.length === 0 && (browserPresets.rx.length > 0 || browserPresets.tx.length > 0) && (
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", padding: "10px 12px", marginBottom: 14, borderRadius: 8, background: "rgba(245,179,1,0.10)", border: "1px solid rgba(245,179,1,0.35)" }}>
                 <span className="mono" style={{ fontSize: "0.8rem" }}>
-                  Found {browserPresets.rx.length} RX and {browserPresets.tx.length} TX preset(s) cached in this browser from a previous session.
+                  Found {browserPresets.rx.length} RX and {browserPresets.tx.length} TX custom preset(s) cached in this browser.
                 </span>
                 <button type="button" className="btn primary" disabled={presetBusy} onClick={importBrowserPresets}>
                   Import Browser Presets to This SDR
                 </button>
               </div>
             )}
-
             <div className="form-grid" style={{ gap: 18 }}>
               <div>
-                <div style={{ fontWeight: 600, fontSize: "0.84rem", marginBottom: 8 }}>RX Preset Pills</div>
+                <div style={{ fontWeight: 600, fontSize: "0.84rem", marginBottom: 8 }}>Custom RX Preset Pills</div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10, minHeight: 28 }}>
                   {sdrPresets.rx.length === 0 ? (
-                    <span className="mono dim" style={{ fontSize: "0.78rem" }}>No RX presets yet</span>
+                    <span className="mono dim" style={{ fontSize: "0.78rem" }}>No custom RX presets yet</span>
                   ) : sdrPresets.rx.map((p, idx) => (
                     <span key={`rx-${idx}-${p.freq_mhz}`} style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "4px 10px", borderRadius: 999, background: "var(--inset)", border: "1px solid var(--border)", fontSize: "0.78rem" }}>
-                      <span className="mono" title={`${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz}M · FEC ${p.fec_rate}`}>
-                        {p.label} ({Number(p.freq_mhz).toFixed(2)}M · {p.bw_mhz}M)
-                      </span>
+                      <span className="mono">{p.label} ({Number(p.freq_mhz).toFixed(2)}M · {p.bw_mhz}M)</span>
                       <button type="button" onClick={() => delRxPreset(idx)} disabled={presetBusy} style={{ background: "none", border: "none", color: "var(--dim)", cursor: "pointer", padding: "0 2px", fontWeight: 700 }} title="Delete RX preset">×</button>
                     </span>
                   ))}
@@ -2593,37 +2726,26 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                   <input className="inp mono" type="number" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)" value={rxFreqIn} onChange={(e) => setRxFreqIn(e.target.value)} style={{ width: 132 }} />
                   <select className="inp" value={rxBwIn} onChange={(e) => setRxBwIn(e.target.value)} style={{ width: 88 }}>
-                    <option value="2">2 MHz</option>
-                    <option value="4">4 MHz</option>
-                    <option value="6">6 MHz</option>
-                    <option value="7">7 MHz</option>
-                    <option value="8">8 MHz</option>
+                    <option value="2">2 MHz</option><option value="4">4 MHz</option><option value="6">6 MHz</option><option value="7">7 MHz</option><option value="8">8 MHz</option>
                   </select>
                   <select className="inp" value={rxFecIn} onChange={(e) => setRxFecIn(e.target.value)} style={{ width: 82 }}>
-                    <option value="1/2">FEC 1/2</option>
-                    <option value="2/3">FEC 2/3</option>
+                    <option value="1/2">FEC 1/2</option><option value="2/3">FEC 2/3</option>
                   </select>
                   <select className="inp" value={rxGiIn} onChange={(e) => setRxGiIn(e.target.value)} style={{ width: 88 }}>
-                    <option value="0">GI 1/32</option>
-                    <option value="1">GI 1/16</option>
-                    <option value="2">GI 1/8</option>
-                    <option value="3">GI 1/4</option>
+                    <option value="0">GI 1/32</option><option value="1">GI 1/16</option><option value="2">GI 1/8</option><option value="3">GI 1/4</option>
                   </select>
                   <input className="inp" type="text" maxLength={47} placeholder="Optional name" value={rxLblIn} onChange={(e) => setRxLblIn(e.target.value)} style={{ flex: 1, minWidth: 120 }} />
                   <button type="button" className="btn" disabled={presetBusy} onClick={addRxPreset}>+ Add RX</button>
                 </div>
               </div>
-
               <div>
-                <div style={{ fontWeight: 600, fontSize: "0.84rem", marginBottom: 8 }}>TX / Webcam Preset Pills</div>
+                <div style={{ fontWeight: 600, fontSize: "0.84rem", marginBottom: 8 }}>Custom TX / Webcam Preset Pills</div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10, minHeight: 28 }}>
                   {sdrPresets.tx.length === 0 ? (
-                    <span className="mono dim" style={{ fontSize: "0.78rem" }}>No TX presets yet</span>
+                    <span className="mono dim" style={{ fontSize: "0.78rem" }}>No custom TX presets yet</span>
                   ) : sdrPresets.tx.map((p, idx) => (
                     <span key={`tx-${idx}-${p.freq_mhz}`} style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "4px 10px", borderRadius: 999, background: "var(--inset)", border: "1px solid var(--border)", fontSize: "0.78rem" }}>
-                      <span className="mono" title={`${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz}M · ${p.modulation || "QPSK"} · FEC ${p.fec_rate}`}>
-                        {p.label} ({Number(p.freq_mhz).toFixed(2)}M · {p.bw_mhz}M)
-                      </span>
+                      <span className="mono">{p.label} ({Number(p.freq_mhz).toFixed(2)}M · {p.bw_mhz}M)</span>
                       <button type="button" onClick={() => delTxPreset(idx)} disabled={presetBusy} style={{ background: "none", border: "none", color: "var(--dim)", cursor: "pointer", padding: "0 2px", fontWeight: 700 }} title="Delete TX preset">×</button>
                     </span>
                   ))}
@@ -2631,40 +2753,22 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                   <input className="inp mono" type="number" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)" value={txFreqIn} onChange={(e) => setTxFreqIn(e.target.value)} style={{ width: 132 }} />
                   <select className="inp" value={txBwIn} onChange={(e) => setTxBwIn(e.target.value)} style={{ width: 88 }}>
-                    <option value="1">1 MHz</option>
-                    <option value="1.7">1.7 MHz</option>
-                    <option value="2">2 MHz</option>
-                    <option value="3">3 MHz</option>
-                    <option value="4">4 MHz</option>
-                    <option value="5">5 MHz</option>
-                    <option value="6">6 MHz</option>
-                    <option value="7">7 MHz</option>
-                    <option value="8">8 MHz</option>
+                    <option value="1">1 MHz</option><option value="1.7">1.7 MHz</option><option value="2">2 MHz</option><option value="3">3 MHz</option><option value="4">4 MHz</option><option value="5">5 MHz</option><option value="6">6 MHz</option><option value="7">7 MHz</option><option value="8">8 MHz</option>
                   </select>
                   <select className="inp" value={txModIn} onChange={(e) => setTxModIn(e.target.value)} style={{ width: 88 }}>
-                    <option value="QPSK">QPSK</option>
-                    <option value="16QAM">16-QAM</option>
-                    <option value="64QAM">64-QAM</option>
+                    <option value="QPSK">QPSK</option><option value="16QAM">16-QAM</option><option value="64QAM">64-QAM</option>
                   </select>
                   <select className="inp" value={txFecIn} onChange={(e) => setTxFecIn(e.target.value)} style={{ width: 82 }}>
-                    <option value="1/2">FEC 1/2</option>
-                    <option value="2/3">FEC 2/3</option>
-                    <option value="3/4">FEC 3/4</option>
-                    <option value="5/6">FEC 5/6</option>
-                    <option value="7/8">FEC 7/8</option>
+                    <option value="1/2">FEC 1/2</option><option value="2/3">FEC 2/3</option><option value="3/4">FEC 3/4</option><option value="5/6">FEC 5/6</option><option value="7/8">FEC 7/8</option>
                   </select>
                   <select className="inp" value={txGiIn} onChange={(e) => setTxGiIn(e.target.value)} style={{ width: 88 }}>
-                    <option value="0">GI 1/32</option>
-                    <option value="1">GI 1/16</option>
-                    <option value="2">GI 1/8</option>
-                    <option value="3">GI 1/4</option>
+                    <option value="0">GI 1/32</option><option value="1">GI 1/16</option><option value="2">GI 1/8</option><option value="3">GI 1/4</option>
                   </select>
                   <input className="inp" type="text" maxLength={47} placeholder="Optional name" value={txLblIn} onChange={(e) => setTxLblIn(e.target.value)} style={{ flex: 1, minWidth: 120 }} />
                   <button type="button" className="btn" disabled={presetBusy} onClick={addTxPreset}>+ Add TX</button>
                 </div>
               </div>
             </div>
-
             {presetMsg && <div style={{ marginTop: 10 }}><Pill tone="ok" dot>{presetMsg}</Pill></div>}
             {presetErr && <div style={{ marginTop: 10 }}><Pill tone="warn" dot>{presetErr}</Pill></div>}
           </Card>
@@ -2967,6 +3071,193 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
                     ))}
                   </tbody>
                 </table>
+              </div>
+            )}
+          </Card>
+        )}
+
+        {!firstRun && hasApi && isAdmin && (
+          <Card
+            title="App Pairing (iOS / Android / Desktop)"
+            sub="Pair native mobile and desktop apps using a one-time 6-digit code; paired devices receive a permanent 256-bit token stored as SHA-256 on the SD card"
+            className="span-12"
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap", marginBottom: 14 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <Pill tone={pairEnabled ? "ok" : "warn"} dot>
+                  {pairEnabled ? `Pairing Enabled (${pairDevices.length} / 16 paired)` : "Pairing Disabled"}
+                </Pill>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "0.84rem", cursor: "pointer" }}>
+                  <input type="checkbox" checked={pairEnabled} disabled={pairBusy} onChange={(e) => togglePairing(e.target.checked)} />
+                  Allow Device App Pairing
+                </label>
+              </div>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <a className="btn ghost sm" href={(apiBase || "") + "/pair"} target="_blank" rel="noreferrer">Open /pair Page &nearr;</a>
+                <button type="button" className="btn ghost sm" disabled={pairBusy} onClick={loadPairing}>Refresh</button>
+              </div>
+            </div>
+
+            {pairEnabled && (
+              <div style={{ display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap", padding: "12px 14px", borderRadius: 8, background: "rgba(245,179,1,0.06)", border: "1px solid rgba(245,179,1,0.28)", marginBottom: 14 }}>
+                <div>
+                  <div className="field-label" style={{ marginBottom: 2 }}>One-Time 6-Digit Pairing Code</div>
+                  <div className="mono" style={{ fontSize: "1.75rem", fontWeight: 700, letterSpacing: "0.22em", color: "var(--accent, #F5B301)" }}>
+                    {pairCodeReq ? (pairCode || "------") : "OPEN"}
+                  </div>
+                </div>
+                <div style={{ flex: "1 1 240px", fontSize: "0.8rem", color: "var(--muted)", lineHeight: 1.45 }}>
+                  {pairCodeReq
+                    ? `Enter this single-use code in your DVB-T app to pair a new device. Rotates every 10 minutes (${Math.max(1, Math.ceil((pairExp || 0) / 60))} min left).`
+                    : "No devices paired yet in LAN open mode — the first app on your local network pairs automatically without a code."}
+                </div>
+                {pairCodeReq && pairCode && (
+                  <button type="button" className="btn primary sm" onClick={copyPairCode}>
+                    {pairCopied ? "Copied!" : "Copy Code"}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {pairMsg && <div style={{ marginBottom: 10 }}><Pill tone="ok" dot>{pairMsg}</Pill></div>}
+            {pairErr && <div style={{ marginBottom: 10 }}><Pill tone="warn" dot>{pairErr}</Pill></div>}
+
+            {pairDevices.length === 0 ? (
+              <div className="mono dim" style={{ fontSize: "0.8rem" }}>No paired app devices yet.</div>
+            ) : (
+              <table className="kv-tbl" style={{ width: "100%", fontSize: "0.82rem" }}>
+                <thead>
+                  <tr><th align="left">Device Name</th><th align="left">ID</th><th align="left">Paired</th><th align="right">Action</th></tr>
+                </thead>
+                <tbody>
+                  {pairDevices.map((dev) => (
+                    <tr key={dev.id}>
+                      <td><b>{dev.name || dev.id}</b>{dev.self ? " (this browser)" : ""}</td>
+                      <td className="mono dim">{dev.id}</td>
+                      <td className="mono dim">{dev.created ? new Date(dev.created * 1000).toLocaleString() : "—"}</td>
+                      <td align="right">
+                        <button type="button" className="btn ghost sm" disabled={pairBusy} onClick={() => unpairDevice(dev)}>Unpair</button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </Card>
+        )}
+
+        {!firstRun && hasApi && canAdminSdr && (
+          <Card
+            title="FPGA Radio Core Hot-Swap (Zero-Reboot)"
+            sub="MiSTer-style live Zynq-7020 PL bitstream switcher — drop any <id>.json + <id>.bin into /boot/dvbt/cores/ to swap between DVB-T/T2, Stock Tezuka (DVB-S/S2 + Maia), or experimental radio cores in ~2s without rebooting"
+            className="span-12"
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 14 }}>
+              <Pill tone={fpgaCores.supported ? "ok" : "warn"} dot>
+                {!fpgaCores.loaded
+                  ? "Scanning /boot/dvbt/cores/..."
+                  : fpgaCores.supported
+                    ? `fpga_manager: ${fpgaCores.mgr_state || "ready"} · Active: ${fpgaCores.active_id || "unknown"}`
+                    : "fpga_manager unavailable on this host"}
+              </Pill>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.82rem", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={fpgaSwapDefault}
+                  disabled={fpgaSwapBusy}
+                  onChange={e => setFpgaSwapDefault(e.target.checked)}
+                />
+                <span>Also save as cold-boot default (/boot/system_top.bin)</span>
+              </label>
+              <button type="button" className="btn ghost sm" disabled={fpgaSwapBusy} onClick={loadFpgaCores}>
+                Rescan Cores
+              </button>
+            </div>
+            {fpgaCores.loaded && fpgaCores.cores.length > 0 && (
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 12 }}>
+                {fpgaCores.cores.map(c => (
+                  <div
+                    key={c.id}
+                    style={{
+                      border: `1px solid ${c.active ? "var(--ok)" : "var(--border)"}`,
+                      borderRadius: 10,
+                      padding: 12,
+                      background: c.active ? "rgba(34,197,94,0.08)" : "rgba(255,255,255,0.02)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <strong style={{ fontSize: "0.92rem" }}>{c.name}</strong>
+                      <Pill tone={c.active ? "ok" : "dim"} dot={c.active}>
+                        {c.active ? "ACTIVE" : c.id}
+                      </Pill>
+                    </div>
+                    {c.description && <div className="dim" style={{ fontSize: "0.8rem", lineHeight: 1.4 }}>{c.description}</div>}
+                    <div className="mono dim" style={{ display: "flex", gap: 6, flexWrap: "wrap", fontSize: "0.74rem" }}>
+                      {Array.isArray(c.rx_modes) && c.rx_modes.length > 0 && (
+                        <span>RX: <b>{c.rx_modes.join(", ").toUpperCase()}</b></span>
+                      )}
+                      {Array.isArray(c.tx_modes) && c.tx_modes.length > 0 && (
+                        <span>· TX: <b>{c.tx_modes.join(", ").toUpperCase()}</b></span>
+                      )}
+                      <span>· Maia: <b>{c.maia ? "Yes" : "No"}</b></span>
+                      {c.size_bytes > 0 && <span>· {(c.size_bytes / (1024 * 1024)).toFixed(2)} MB</span>}
+                    </div>
+                    <div style={{ marginTop: "auto", paddingTop: 4, display: "flex", gap: 8 }}>
+                      <button
+                        type="button"
+                        className={c.active ? "btn ghost sm" : "btn primary sm"}
+                        disabled={fpgaSwapBusy || !fpgaCores.supported || sdrMode.tx_on_air}
+                        onClick={() => swapFpgaCore(c)}
+                      >
+                        {fpgaSwapBusy ? "Hot-Swapping PL..." : (c.active ? "Reload Core" : "Hot-Swap to Core")}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {fpgaCores.loaded && fpgaCores.cores.length === 0 && (
+              <div className="dim" style={{ fontSize: "0.82rem" }}>
+                No plugin FPGA cores found in <code>/boot/dvbt/cores/</code>.
+              </div>
+            )}
+            {fpgaSwapMsg && <div style={{ marginTop: 10 }}><Pill tone="ok" dot>{fpgaSwapMsg}</Pill></div>}
+            {fpgaSwapErr && <div style={{ marginTop: 10 }}><Pill tone="bad" dot>{fpgaSwapErr}</Pill></div>}
+            {arbState.loaded && (
+              <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--border)", display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <strong style={{ fontSize: "0.84rem" }}>Cognitive RX Signal-Classifier &amp; Auto-Core Arbiter</strong>
+                  <Pill tone={arbState.last_class && arbState.last_class !== "noise" ? "ok" : "dim"} dot>
+                    Detected: {(arbState.last_class || "idle").toUpperCase()}
+                    {arbState.confidence > 0 ? ` (${Math.round(arbState.confidence * 100)}%)` : ""}
+                  </Pill>
+                  {arbState.recommended_core && (
+                    <Pill tone="warn">Recommended Core: {arbState.recommended_core}</Pill>
+                  )}
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    disabled={arbBusy || fpgaSwapBusy}
+                    onClick={() => updateCoreArbiter({ action: "probe" })}
+                  >
+                    {arbBusy ? "Probing RF..." : "Probe RF Now"}
+                  </button>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.8rem", cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={!!arbState.auto_swap}
+                      disabled={arbBusy || !fpgaCores.supported}
+                      onChange={e => updateCoreArbiter({ auto_swap: e.target.checked })}
+                    />
+                    <span>Auto-Swap FPGA Core on Signal Detection (TX-Idle Safe)</span>
+                  </label>
+                </div>
+                <div className="mono dim" style={{ fontSize: "0.74rem" }}>
+                  {arbState.reason || arbState.last_action || "Standby (observe-only)"}
+                </div>
               </div>
             )}
           </Card>

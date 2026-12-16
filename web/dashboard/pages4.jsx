@@ -16,7 +16,7 @@ const DOCS = {
       {
         id: 'dvbt_guide',
         icon: 'datv',
-        title: 'DVB-T Guide',
+        title: 'Tezuka DVB-T Guide',
         dvbtOnly: true,
         desc: 'Operating instructions for 2K QPSK DVB-T receive, transmit, browser webcam, and spectrum viewing.',
         groups: [
@@ -32,8 +32,8 @@ const DOCS = {
           {
             title: 'DVB-T Receiver (RX)',
             rows: [
-              ['Channel Presets', 'Add or remove custom RX frequency preset pills (+ Add Preset). Pills are saved both in your browser and on the SDR (/boot/dvbt/presets.json).'],
-              ['Saved Settings', 'Receiver frequency, bandwidth, FEC, guard interval, and gain selections are remembered across sessions.'],
+              ['Channel Presets', 'Save your own RX/TX frequencies, bandwidths, modulations, FEC rates, and guard intervals directly from the Receiver and Transmitter pages.'],
+              ['Custom Presets', 'Save or remove frequency presets; presets are synced to the SDR (/boot/dvbt/presets.json) and remembered across browsers and apps.'],
               ['Video Player', 'In-browser MPEG-TS player with automatic reconnect on signal fade or buffer stall.'],
               ['Net Times', 'During scheduled or active net periods, receiver frequency changes are restricted to administrators.'],
             ],
@@ -803,7 +803,7 @@ const DOCS = {
       {
         id: 'dvbt_guide',
         icon: 'datv',
-        title: 'DVB-T Guide',
+        title: 'Tezuka DVB-T Guide',
         dvbtOnly: true,
         desc: 'Operating instructions for 2K QPSK DVB-T receive, transmit, browser webcam, and spectrum viewing.',
         groups: [
@@ -819,8 +819,8 @@ const DOCS = {
           {
             title: 'DVB-T Receiver (RX)',
             rows: [
-              ['Channel Presets', 'Add or remove custom RX frequency preset pills (+ Add Preset). Pills are saved both in your browser and on the SDR (/boot/dvbt/presets.json).'],
-              ['Saved Settings', 'Receiver frequency, bandwidth, FEC, guard interval, and gain selections are remembered across sessions.'],
+              ['Channel Presets', 'Save your own RX/TX frequencies, bandwidths, modulations, FEC rates, and guard intervals directly from the Receiver and Transmitter pages.'],
+              ['Custom Presets', 'Save or remove frequency presets; presets are synced to the SDR (/boot/dvbt/presets.json) and remembered across browsers and apps.'],
               ['Video Player', 'In-browser MPEG-TS player with automatic reconnect on signal fade or buffer stall.'],
               ['Net Times', 'During scheduled or active net periods, receiver frequency changes are restricted to administrators.'],
             ],

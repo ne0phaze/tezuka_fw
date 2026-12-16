@@ -605,7 +605,10 @@ static void* perf_thread_fn(void* arg) {
                     tx_busy = busy;
                     f_und_total += (txund >= f_txund0) ? (txund - f_txund0) : txund;   // FPGA counter reset -> restart
                 }
-                tx_fifo = 100.0 * perf_jnum(fp, "fifo_level", 0) / 512.0;
+                double fl = perf_jnum(fp, "fifo_level", 0);
+                double fcap = (tx_hwfec || fl > 512.0) ? 1024.0 : 512.0;
+                tx_fifo = 100.0 * fl / fcap;
+                if (tx_fifo > 100.0) tx_fifo = 100.0;
                 tx_err = (long long)f_und_total;
                 PERF_FADD("\"tx_fifo_pct\":%.1f", tx_fifo);
                 PERF_FADD("\"underflows\":%llu", f_und_total);

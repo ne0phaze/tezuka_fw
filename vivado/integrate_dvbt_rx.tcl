@@ -26,7 +26,10 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
     add_files -norecurse [list \
         "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" \
         "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" \
+        "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh" \
+        "${dvbt_rtl_dir}/dvbt2_qsin_lut.vh" \
         "${dvbt_rtl_dir}/decim3_fir.v" \
+        "${dvbt_rtl_dir}/dvbt2_p1_sync.v" \
         "${dvbt_rtl_dir}/dvbt_rx_axi.v" \
         "${dvbt_rtl_dir}/dvbt_rx_core.v" \
         "${dvbt_rtl_dir}/dvbt_rx_depunc.v" \
@@ -34,11 +37,14 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt_rx_sync_forney.v" \
         "${dvbt_rtl_dir}/dvbt_rx_rs204.v" \
         "${dvbt_rtl_dir}/dvbt_rx_fec.v" \
+        "${dvbt_rtl_dir}/dvbt_async_fifo.v" \
+        "${dvbt_rtl_dir}/dvbt_cdc_bus.v" \
         "${dvbt_rtl_dir}/gi_sync.v" \
         "${dvbt_rtl_dir}/pilot_eq.v" \
+        "${dvbt_rtl_dir}/dvbt_qam_demap.v" \
         "${dvbt_rtl_dir}/sym_deinterleaver.v" \
     ]
-    set_property file_type {Verilog Header} [get_files [list "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh"]]
+    set_property file_type {Verilog Header} [get_files [list "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh" "${dvbt_rtl_dir}/dvbt2_qsin_lut.vh"]]
     set_property include_dirs [concat [get_property include_dirs [current_fileset]] [list "${dvbt_rtl_dir}"]] [current_fileset]
     update_compile_order -fileset sources_1
 
@@ -88,7 +94,10 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
     connect_bd_net [get_bd_pins xfft_dvbt_2k/m_axis_data_tlast]  [get_bd_pins dvbt_rx_0/s_axis_fft_tlast]
     connect_bd_net [get_bd_pins dvbt_rx_0/s_axis_fft_tready] [get_bd_pins xfft_dvbt_2k/m_axis_data_tready]
 
-    # 6. Splice dvbt_rx_0 inline between dvbs2_symfront (or mux_decim_{i,q}) and cs12_8mux_chan0/1
+    # 6. Splice dvbt_rx_0 inline on RX Channel 0:
+    #    - With dvbs2_symfront (fishball7020): dvbs2_symfront -> dvbt_rx_0 -> cs12_8mux_chan0
+    #    - With Maia (stock libre/plutoskyr2): mux_decim_{i,q} -> dvbt_rx_0 -> cs12_8mux_chan0
+    #    - Maia-free (DISABLE_MAIA=1):         util_ad9361_adc_fifo -> dvbt_rx_0 -> util_ad9361_adc_pack
     if {[llength [get_bd_cells -quiet dvbs2_symfront]] > 0} {
         ad_disconnect dvbs2_symfront/re_out     cs12_8mux_chan0/I0
         ad_disconnect dvbs2_symfront/im_out     cs12_8mux_chan0/Q0
@@ -99,7 +108,14 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         ad_connect dvbs2_symfront/re_out     dvbt_rx_0/re_in
         ad_connect dvbs2_symfront/im_out     dvbt_rx_0/im_in
         ad_connect dvbs2_symfront/strobe_out dvbt_rx_0/strobe_in
-    } else {
+
+        ad_connect dvbt_rx_0/re_out     cs12_8mux_chan0/I0
+        ad_connect dvbt_rx_0/im_out     cs12_8mux_chan0/Q0
+        ad_connect dvbt_rx_0/strobe_out cs12_8mux_chan0/valid_in
+        if {[llength [get_bd_cells -quiet cs12_8mux_chan1]] > 0} {
+            ad_connect dvbt_rx_0/strobe_out cs12_8mux_chan1/valid_in
+        }
+    } elseif {[llength [get_bd_cells -quiet mux_decim_i]] > 0} {
         ad_disconnect mux_decim_i/data_out  cs12_8mux_chan0/I0
         ad_disconnect mux_decim_q/data_out  cs12_8mux_chan0/Q0
         ad_disconnect mux_decim_i/valid_out cs12_8mux_chan0/valid_in
@@ -109,19 +125,49 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         ad_connect mux_decim_i/data_out  dvbt_rx_0/re_in
         ad_connect mux_decim_q/data_out  dvbt_rx_0/im_in
         ad_connect mux_decim_i/valid_out dvbt_rx_0/strobe_in
+
+        ad_connect dvbt_rx_0/re_out     cs12_8mux_chan0/I0
+        ad_connect dvbt_rx_0/im_out     cs12_8mux_chan0/Q0
+        ad_connect dvbt_rx_0/strobe_out cs12_8mux_chan0/valid_in
+        if {[llength [get_bd_cells -quiet cs12_8mux_chan1]] > 0} {
+            ad_connect dvbt_rx_0/strobe_out cs12_8mux_chan1/valid_in
+        }
+    } elseif {[llength [get_bd_cells -quiet iq_xo_corrector]] > 0} {
+        # Maia-free LibreSDR path: iq_xo_corrector -> dvbt_rx_0 -> util_ad9361_adc_pack
+        ad_disconnect iq_xo_corrector/rx_i0_out   util_ad9361_adc_pack/fifo_wr_data_0
+        ad_disconnect iq_xo_corrector/rx_q0_out   util_ad9361_adc_pack/fifo_wr_data_1
+        ad_disconnect iq_xo_corrector/rx_valid_out util_ad9361_adc_pack/fifo_wr_en
+
+        ad_connect iq_xo_corrector/rx_i0_out    dvbt_rx_0/re_in
+        ad_connect iq_xo_corrector/rx_q0_out    dvbt_rx_0/im_in
+        ad_connect iq_xo_corrector/rx_valid_out dvbt_rx_0/strobe_in
+
+        ad_connect dvbt_rx_0/re_out     util_ad9361_adc_pack/fifo_wr_data_0
+        ad_connect dvbt_rx_0/im_out     util_ad9361_adc_pack/fifo_wr_data_1
+        ad_connect dvbt_rx_0/strobe_out util_ad9361_adc_pack/fifo_wr_en
+    } else {
+        # Maia-free direct path (e.g. plutoskyr2): util_ad9361_adc_fifo -> dvbt_rx_0 -> util_ad9361_adc_pack
+        ad_disconnect util_ad9361_adc_fifo/dout_data_0 util_ad9361_adc_pack/fifo_wr_data_0
+        ad_disconnect util_ad9361_adc_fifo/dout_data_1 util_ad9361_adc_pack/fifo_wr_data_1
+        ad_disconnect util_ad9361_adc_fifo/dout_valid_0 util_ad9361_adc_pack/fifo_wr_en
+
+        ad_connect util_ad9361_adc_fifo/dout_data_0  dvbt_rx_0/re_in
+        ad_connect util_ad9361_adc_fifo/dout_data_1  dvbt_rx_0/im_in
+        ad_connect util_ad9361_adc_fifo/dout_valid_0 dvbt_rx_0/strobe_in
+
+        ad_connect dvbt_rx_0/re_out     util_ad9361_adc_pack/fifo_wr_data_0
+        ad_connect dvbt_rx_0/im_out     util_ad9361_adc_pack/fifo_wr_data_1
+        ad_connect dvbt_rx_0/strobe_out util_ad9361_adc_pack/fifo_wr_en
     }
 
     # RX2 samples (AD9363 channel 2, same divclk strobe as channel 1) for the
-    # CTRL[5] channel select. The pins are also used by cs12_8mux_chan1;
-    # this only adds a load.
-    ad_connect util_ad9361_adc_fifo/dout_data_2 dvbt_rx_0/re2_in
-    ad_connect util_ad9361_adc_fifo/dout_data_3 dvbt_rx_0/im2_in
-
-    ad_connect dvbt_rx_0/re_out     cs12_8mux_chan0/I0
-    ad_connect dvbt_rx_0/im_out     cs12_8mux_chan0/Q0
-    ad_connect dvbt_rx_0/strobe_out cs12_8mux_chan0/valid_in
-    if {[llength [get_bd_cells -quiet cs12_8mux_chan1]] > 0} {
-        ad_connect dvbt_rx_0/strobe_out cs12_8mux_chan1/valid_in
+    # CTRL[5] channel select.
+    if {[llength [get_bd_cells -quiet iq_xo_corrector]] > 0 && [llength [get_bd_cells -quiet mux_decim_i]] == 0} {
+        ad_connect iq_xo_corrector/rx_i1_out dvbt_rx_0/re2_in
+        ad_connect iq_xo_corrector/rx_q1_out dvbt_rx_0/im2_in
+    } else {
+        ad_connect util_ad9361_adc_fifo/dout_data_2 dvbt_rx_0/re2_in
+        ad_connect util_ad9361_adc_fifo/dout_data_3 dvbt_rx_0/im2_in
     }
 
     # 7. Attach AXI4-Lite slave to PS7 GP0 interconnect at 0x43C30000 via ADI helper

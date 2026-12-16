@@ -120,10 +120,21 @@ def main():
               "device.json identity (callsign from operator.json, not tx_callsign.txt)")
         check(dj["friendly_name"].startswith("N0CALL DVB-T"), f"friendly name ({dj['friendly_name']})")
         au = dj.get("auth", {})
-        check(au.get("type") == "session" and au.get("enabled") is True
+        check(au.get("type") == "pairing" and au.get("enabled") is True and au.get("pairing") is True
+              and au.get("pair", "").endswith(":18089/api/pair")
+              and au.get("status", "").endswith(":18089/api/pair/status")
+              and au.get("code_page", "").endswith(":18089/pair")
               and au.get("login", "").endswith(":18089/api/auth/login")
-              and au.get("status", "").endswith(":18089/api/auth/status"),
-              "auth: session login advertised, enabled flag from auth.json")
+              and au.get("auth_status", "").endswith(":18089/api/auth/status"),
+              "auth: pairing + session endpoints advertised by default")
+        open(os.path.join(cfg, "auth.json"), "w").write('{"enabled":true,"allow_register":false,"pairing":false}\n')
+        dj2 = json.loads(urllib.request.urlopen("http://127.0.0.1:8087/device.json", timeout=2).read())
+        au2 = dj2.get("auth", {})
+        check(au2.get("type") == "session" and au2.get("enabled") is True and au2.get("pairing") is False
+              and au2.get("login", "").endswith(":18089/api/auth/login")
+              and au2.get("status", "").endswith(":18089/api/auth/status"),
+              "auth: session fallback advertised when pairing:false")
+        open(os.path.join(cfg, "auth.json"), "w").write('{"enabled":true,"allow_register":false}\n')
         check("X-TX-Token" not in json.dumps(dj), "no legacy X-TX-Token auth advertised")
         check(dj["services"]["tx"]["present"] is True, "TX present (daemon running)")
         check(dj["services"]["rx"]["present"] is False, "RX not present (no daemon)")

@@ -18,8 +18,9 @@
 //   DNS-SD: writes /etc/avahi/services/tezuka-dvbt.service (_tezuka-dvbt._tcp,
 //           port 8087) and SIGHUPs avahi-daemon, if avahi is present.
 //
-// No secrets are ever published: only whether login is enabled and where the
-// upstream session-auth endpoints are (/api/auth/login, /api/auth/status).
+// No secrets are ever published: only whether login/pairing is enabled and
+// where the auth/pairing endpoints are (/api/pair, /api/pair/status, /pair,
+// and /api/auth/login, /api/auth/status).
 //
 // Build (ARM): arm-linux-gnueabihf-gcc -O2 -static -Wall -Wextra -Werror
 //                  sw/dvbt_ssdpd.c -o sw/dvbt_ssdpd_arm   (or: make arm)
@@ -48,6 +49,8 @@
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "dvbt_devname.h"
 
 #define SSDP_ADDR "239.255.255.250"
 #define SSDP_PORT 1900
@@ -247,8 +250,9 @@ static void station_callsign(char* out, size_t sz) {
     if (read_line_file(p, cs, sizeof(cs)) == 0) sanitize(cs, out, sz);
 }
 
-// Whether the daemons require a login (upstream session auth, auth.json).
-// Only the enabled flag is read; nothing from auth.json is published.
+// Whether the daemons require authentication (auth.json: "enabled") and
+// whether device pairing is enabled (auth.json: "pairing", default true).
+// Only those flags are read; nothing sensitive from auth.json is published.
 static int auth_enabled(void) {
     char p[300], buf[512];
     int en = 0;
@@ -257,9 +261,19 @@ static int auth_enabled(void) {
     return en;
 }
 
+static int pairing_enabled(void) {
+    char p[300], buf[512];
+    int pr = 1;
+    snprintf(p, sizeof(p), "%s/auth.json", O.cfg_dir);
+    if (read_small_file(p, buf, sizeof(buf)) == 0) (void)json_bool(buf, "pairing", &pr);
+    return pr;
+}
+
 static void friendly_name(char* out, size_t sz, char* callsign, size_t csz) {
     station_callsign(callsign, csz);
     if (O.name_override[0]) { sanitize(O.name_override, out, sz); return; }
+    char dn[DVBT_DEVNAME_MAX + 1];
+    if (dvbt_device_name(dn, sizeof(dn))) { snprintf(out, sz, "%s", dn); return; }
     char host[64] = "libresdr";
     gethostname(host, sizeof(host) - 1);
     char h2[64];
@@ -458,7 +472,7 @@ static void build_description(char* out, size_t sz, const char* ip) {
              "  <device>\n"
              "    <deviceType>" DEV_TYPE "</deviceType>\n"
              "    <friendlyName>%s</friendlyName>\n"
-             "    <manufacturer>ne0phaze/tezuka_fw (DVB-T)</manufacturer>\n"
+             "    <manufacturer>tezuka_fw</manufacturer>\n"
              "    <manufacturerURL>https://github.com/ne0phaze/tezuka_fw</manufacturerURL>\n"
              "    <modelDescription>DVB-T 2K transceiver on Tezuka firmware</modelDescription>\n"
              "    <modelName>%s</modelName>\n"
@@ -496,8 +510,28 @@ static void build_device_json(char* out, size_t sz, const char* ip) {
     gethostname(h, sizeof(h) - 1);
     sanitize(h, host, sizeof(host));
     int rx = port_open(O.rx_port), tx = port_open(O.tx_port);
+    int a_en = auth_enabled(), p_en = pairing_enabled();
+    char auth_blk[512];
+    if (p_en) {
+        snprintf(auth_blk, sizeof(auth_blk),
+                 "\"auth\":{\"type\":\"pairing\",\"enabled\":%s,\"pairing\":true,"
+                 "\"pair\":\"http://%s:%d/api/pair\",\"status\":\"http://%s:%d/api/pair/status\","
+                 "\"code_page\":\"http://%s:%d/pair\",\"login\":\"http://%s:%d/api/auth/login\","
+                 "\"auth_status\":\"http://%s:%d/api/auth/status\","
+                 "\"header\":\"Authorization: Bearer\",\"cookie\":\"dvbt_auth\"}",
+                 a_en ? "true" : "false", ip, O.tx_port, ip, O.tx_port,
+                 ip, O.tx_port, ip, O.tx_port, ip, O.tx_port);
+    } else {
+        snprintf(auth_blk, sizeof(auth_blk),
+                 "\"auth\":{\"type\":\"session\",\"enabled\":%s,\"pairing\":false,"
+                 "\"login\":\"http://%s:%d/api/auth/login\",\"status\":\"http://%s:%d/api/auth/status\","
+                 "\"header\":\"Authorization: Bearer\",\"cookie\":\"dvbt_auth\"}",
+                 a_en ? "true" : "false", ip, O.tx_port, ip, O.tx_port);
+    }
+    char dev_name[DVBT_DEVNAME_MAX + 1];
+    dvbt_device_name(dev_name, sizeof(dev_name));
     snprintf(out, sz,
-             "{\"schema\":1,\"uuid\":\"%s\",\"friendly_name\":\"%s\",\"callsign\":\"%s\","
+             "{\"schema\":1,\"uuid\":\"%s\",\"friendly_name\":\"%s\",\"device_name\":\"%s\",\"callsign\":\"%s\","
              "\"model\":\"%s\",\"hostname\":\"%s\",\"ip\":\"%s\",\"boot_id\":%u,"
              "\"software\":{\"dvbt\":\"%s\",\"tezuka_fw\":\"%s\"},"
              "\"services\":{"
@@ -507,14 +541,13 @@ static void build_device_json(char* out, size_t sz, const char* ip) {
              "\"tx\":{\"present\":%s,\"port\":%d,\"status\":\"http://%s:%d/api/tx/status\","
              "\"api_base\":\"http://%s:%d/api/tx/\",\"auth_header\":\"Authorization\",\"web\":\"http://%s/DVB-T/tx.html\"},"
              "\"ingest\":{\"rtmp\":\"rtmp://%s:1935/live\",\"udp\":\"udp://%s:5000\"}},"
-             "\"auth\":{\"type\":\"session\",\"enabled\":%s,\"login\":\"http://%s:%d/api/auth/login\","
-             "\"status\":\"http://%s:%d/api/auth/status\",\"header\":\"Authorization: Bearer\",\"cookie\":\"dvbt_auth\"}}",
-             g_uuid, name, cs, model, host, ip, g_bootid, DVBT_SW_VERSION, fw,
+             "%s}",
+             g_uuid, name, dev_name, cs, model, host, ip, g_bootid, DVBT_SW_VERSION, fw,
              ip,
              rx ? "true" : "false", O.rx_port, ip, O.rx_port, ip, O.rx_port, ip, O.rx_port, ip,
              tx ? "true" : "false", O.tx_port, ip, O.tx_port, ip, O.tx_port, ip,
              ip, ip,
-             auth_enabled() ? "true" : "false", ip, O.tx_port, ip, O.tx_port);
+             auth_blk);
 }
 
 static void handle_http(int cfd) {

@@ -25,6 +25,9 @@ module gi_sync #(
     //   2'b00 = 1/32 (64), 2'b01 = 1/16 (128), 2'b10 = 1/8 (256), 2'b11 = 1/4 (512)
     input  wire [1:0]  gi_sel,
 
+    // Closed-loop circular CP wrap step from pilot_eq (+1 / -1 / 0 samples)
+    input  wire signed [1:0] cp_wrap_step,
+
     // Raw baseband IQ input (signed 16-bit)
     input  wire        in_valid,
     input  wire signed [15:0] in_i,
@@ -53,10 +56,10 @@ module gi_sync #(
 
     always @(*) begin
         case (gi_sel)
-            2'b00: begin gi_len = 10'd64;  n_sym = 12'd2112; cp_backoff = 7'd8;  end
+            2'b00: begin gi_len = 10'd64;  n_sym = 12'd2112; cp_backoff = 7'd16; end
             2'b01: begin gi_len = 10'd128; n_sym = 12'd2176; cp_backoff = 7'd16; end
             2'b10: begin gi_len = 10'd256; n_sym = 12'd2304; cp_backoff = 7'd32; end
-            default: begin gi_len = 10'd512; n_sym = 12'd2560; cp_backoff = 7'd64; end
+            default: begin gi_len = 10'd512; n_sym = 12'd2560; cp_backoff = 7'd48; end
         endcase
     end
 
@@ -260,8 +263,8 @@ module gi_sync #(
     wire [35:0] mag_min = (abs_pre >= abs_pim) ? abs_pim : abs_pre;
     // |P| ~= max + 3/8 * min
     wire [36:0] p_mag_w = {1'b0, mag_max} + {3'b0, mag_min[35:2]} + {4'b0, mag_min[35:3]};
-    // van de Beek ML metric: |P| - 0.25 * E (acquires cleanly down to Es/N0 ~ -2 dB)
-    wire signed [37:0] ml_metric_w = $signed({1'b0, p_mag_w}) - $signed({4'b0, sum_pwr[35:2]});
+    // van de Beek ML metric: |P| - 0.5 * E
+    wire signed [37:0] ml_metric_w = $signed({1'b0, p_mag_w}) - $signed({3'b0, sum_pwr[35:1]});
     /* verilator lint_on UNUSEDSIGNAL */
 
     reg        s4_valid;
@@ -360,17 +363,12 @@ module gi_sync #(
                                (prev_max_idx + n_sym - cur_max_idx);
     wire        idx_consistent = (idx_diff_fwd <= 12'd2) || (idx_diff_rev <= 12'd2);
 
-    // Correlation quality gate: |P| > 0.25 * E and E > minimum noise floor
-    wire [35:0] thresh_search = {2'b0, cur_max_epwr[35:2]};
+    // Correlation quality gate: |P| > 0.375 * E and E > minimum noise floor
+    wire [35:0] thresh_search = {2'b0, cur_max_epwr[35:2]} + {3'b0, cur_max_epwr[35:3]};
     wire        peak_strong   = (cur_max_val > 32'sd0) && (cur_max_epwr > 36'd256) && (cur_max_pmag > thresh_search);
 
-    wire [35:0] thresh_track  = {2'b0, trk_center_epwr[35:2]};
+    wire [35:0] thresh_track  = {2'b0, trk_center_epwr[35:2]} + {3'b0, trk_center_epwr[35:3]};
     wire        track_strong  = (trk_center_epwr > 36'd256) && (trk_center_pmag > thresh_track);
-
-    // Hysteresis gate for +/-1 sample SFO tracker (prevents flat-multipath ping-pong)
-    wire signed [31:0] trk_hyst_margin = (trk_prof[4] > 32'sd0) ? (trk_prof[4] >>> 4) : 32'sd0;
-    wire               trk_slip_ok     = (trk_best_tap <= 4'd2) || (trk_best_tap >= 4'd6) ||
-                                         (trk_best_val > (trk_prof[4] + trk_hyst_margin));
 
     // Combinational argmax over the 9-tap tracking window
     reg [3:0]         trk_best_tap;
@@ -574,13 +572,8 @@ module gi_sync #(
                             12'd3: trk_prof[3] <= trk_prof[3] - (trk_prof[3] >>> 4) + s5_metric;
                             12'd4: begin
                                 trk_prof[4]     <= trk_prof[4] - (trk_prof[4] >>> 4) + s5_metric;
-                                if (!peak_iir_init) begin
-                                    trk_center_pmag <= s5_pmag;
-                                    trk_center_epwr <= s5_epwr;
-                                end else begin
-                                    trk_center_pmag <= trk_center_pmag - {3'b0, trk_center_pmag[35:3]} + {3'b0, s5_pmag[35:3]};
-                                    trk_center_epwr <= trk_center_epwr - {3'b0, trk_center_epwr[35:3]} + {3'b0, s5_epwr[35:3]};
-                                end
+                                trk_center_pmag <= s5_pmag;
+                                trk_center_epwr <= s5_epwr;
                                 corr_peak_mag   <= (|s5_pmag[35:32]) ? 32'hFFFF_FFFF : s5_pmag[31:0];
 
                                 // Update complex peak IIR & trigger CORDIC atan2
@@ -622,13 +615,13 @@ module gi_sync #(
                             end
                         end else begin
                             miss_cnt <= 5'd0;
-                            // Schedule +/-1 sample slip if peak moved clearly off center tap 4
-                            if (trk_best_tap > 4'd4 && trk_slip_ok) begin
+                            // Schedule +/-1 sample slip if peak moved off center tap 4
+                            if (trk_best_tap > 4'd4) begin
                                 pending_slip <= 2'sd1; // peak is late -> stretch symbol
                                 for (k_i = 0; k_i < 8; k_i = k_i + 1)
                                     trk_prof[k_i] <= trk_prof[k_i + 1];
                                 trk_prof[8] <= 32'sd0;
-                            end else if (trk_best_tap < 4'd4 && trk_slip_ok) begin
+                            end else if (trk_best_tap < 4'd4) begin
                                 pending_slip <= -2'sd1; // peak is early -> shrink symbol
                                 for (k_i = 8; k_i > 0; k_i = k_i - 1)
                                     trk_prof[k_i] <= trk_prof[k_i - 1];
@@ -825,18 +818,20 @@ module gi_sync #(
         end
     endfunction
 
-    // Stage 9: Circular shift by cp_backoff (8/16/32/64 samples) before RX FFT.
-    // Preserves full post-cursor ISI backoff protection while removing the linear
-    // exp(-j*2*pi*k*cp_backoff/2048) carrier phase ramp across all GIs (0.000 deg slope!).
+    // Stage 9: Adaptive circular shift by cp_wrap (0..60 samples) before RX FFT.
+    // Preserves full post-cursor ISI backoff protection while tracking any TX
+    // edge-window shift (win_sel=0/1/2) or multipath centroid to 0.0 deg slope!
     (* ram_style = "distributed" *) reg [31:0] cp_buf [0:63];
+    reg [1:0]  cp_prev_gi;
+    reg [5:0]  cp_wrap;
     reg [10:0] cp_in_cnt;
     reg [6:0]  cp_sym_bo;
     reg        cp_drain;
     reg [6:0]  cp_drain_cnt;
 
     wire [31:0] rot_out_iq = {sat16(rnd_y), sat16(rnd_x)};
-    wire [6:0]  cur_bo     = rot_s[16] ? cp_backoff : cp_sym_bo;
-    wire [10:0] cur_in_pos = rot_s[16] ? 11'd0      : cp_in_cnt;
+    wire [6:0]  cur_bo     = rot_s[16] ? {1'b0, cp_wrap} : cp_sym_bo;
+    wire [10:0] cur_in_pos = rot_s[16] ? 11'd0           : cp_in_cnt;
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -844,8 +839,10 @@ module gi_sync #(
             m_axis_tdata  <= 32'd0;
             m_axis_tlast  <= 1'b0;
             sym_start     <= 1'b0;
+            cp_prev_gi    <= 2'd0;
+            cp_wrap       <= 6'd16;
             cp_in_cnt     <= 11'd0;
-            cp_sym_bo     <= 7'd8;
+            cp_sym_bo     <= 7'd16;
             cp_drain      <= 1'b0;
             cp_drain_cnt  <= 7'd0;
         end else begin
@@ -853,26 +850,44 @@ module gi_sync #(
             m_axis_tlast  <= 1'b0;
             sym_start     <= 1'b0;
 
+            cp_prev_gi <= gi_sel;
+            if (!locked || (gi_sel != cp_prev_gi)) begin
+                cp_wrap <= cp_backoff[5:0];
+            end else if (cp_wrap_step == 2'sd1) begin
+                if (cp_wrap < 6'd60)
+                    cp_wrap <= cp_wrap + 6'd1;
+            end else if (cp_wrap_step == -2'sd1) begin
+                if (cp_wrap > 6'd0)
+                    cp_wrap <= cp_wrap - 6'd1;
+            end
+
             if (rot_v[16]) begin
                 if (rot_s[16]) begin
-                    cp_sym_bo <= cp_backoff;
+                    cp_sym_bo <= {1'b0, cp_wrap};
                     cp_in_cnt <= 11'd1;
                     cp_drain  <= 1'b0;
                 end else begin
                     cp_in_cnt <= cp_in_cnt + 11'd1;
                 end
 
-                if (cur_in_pos < {4'd0, cur_bo}) begin
-                    cp_buf[cur_in_pos[5:0]] <= rot_out_iq;
-                end else begin
+                if (cur_bo == 7'd0) begin
                     m_axis_tvalid <= 1'b1;
                     m_axis_tdata  <= rot_out_iq;
-                    sym_start     <= (cur_in_pos == {4'd0, cur_bo});
-                end
+                    sym_start     <= rot_s[16];
+                    m_axis_tlast  <= rot_l[16];
+                end else begin
+                    if (cur_in_pos < {4'd0, cur_bo}) begin
+                        cp_buf[cur_in_pos[5:0]] <= rot_out_iq;
+                    end else begin
+                        m_axis_tvalid <= 1'b1;
+                        m_axis_tdata  <= rot_out_iq;
+                        sym_start     <= (cur_in_pos == {4'd0, cur_bo});
+                    end
 
-                if (rot_l[16]) begin
-                    cp_drain     <= 1'b1;
-                    cp_drain_cnt <= 7'd0;
+                    if (rot_l[16]) begin
+                        cp_drain     <= 1'b1;
+                        cp_drain_cnt <= 7'd0;
+                    end
                 end
             end else if (cp_drain) begin
                 m_axis_tvalid <= 1'b1;

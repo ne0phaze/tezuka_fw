@@ -22,3 +22,18 @@ set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvb
 
 # 3. Telemetry snapshot buses (iq_clk -> s_axi_aclk, held static while ack == req)
 set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_*_0*/cdc_snap_*_iq_reg*}] -to [get_cells -hier -filter {NAME =~ *dvbt_*_0*/axi_*_snap_reg*}] 8.0
+
+# 4. RX HW FEC clock (50 MHz, MMCM u_fec_mmcm in dvbt_rx_axi) <-> iq_clk, named by register
+#    (no clock lookup: the MMCM's derived clock may not exist yet when this file is read).
+#    Each crossing ends in a 2-FF synchronizer (ASYNC_REG) or, for the cdc_bus hold register
+#    and the TS FIFO's LUT-RAM, is stable for 2+ destination cycles before it is used.
+#    15 ns < 1 fec_clk period bounds the gray-pointer skew. These rules take precedence over
+#    the sample-rate multicycle in dvbt_timing.xdc.
+set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/*_fifo/wgray_reg*}] -to [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/*_fifo/fifo_wgray_r1_reg*}] 15.0
+set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/*_fifo/rgray_reg*}] -to [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/*_fifo/fifo_rgray_w1_reg*}] 15.0
+set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/u_ts_fifo/gen_lutram.mem_reg*}] -to [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/u_ts_fifo/gen_lutram.r_data_reg*}] 15.0
+set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/u_cdc_*/cdcbus_hold_reg*}] -to [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/u_cdc_*/dst_data_reg*}] 15.0
+set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/u_cdc_*/cdcbus_req_reg}] -to [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/u_cdc_*/cdcbus_req_s1_reg}] 15.0
+set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/u_cdc_*/cdcbus_ack_reg}] -to [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/u_cdc_*/cdcbus_ack_s1_reg}] 15.0
+set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/rst_q_reg}] -to [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/fec_rst_sync_reg*}] 15.0
+set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/fec_rst_sync_reg[1]}] -to [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/fec_ready_iq_reg[0]}] 15.0

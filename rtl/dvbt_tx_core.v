@@ -38,6 +38,7 @@ module dvbt_tx_core #(
     input  wire [1:0]  win_sel,      // Symbol-edge RC window: 00=off, 01=8-samp, 10/11=16-samp
     input  wire [1:0]  mod_sel,      // Constellation: 00=QPSK, 01=16-QAM, 10=64-QAM
     input  wire        hw_fec_en,    // 0 = packed 32b symbol words, 1 = raw 188B MPEG-TS HW TX FEC
+    input  wire        t2_mode,      // 0 = DVB-T 2K, 1 = DVB-T2 2K (0x5432 framed P1 + 1705-carrier OFDM)
     input  wire [15:0] tx_gain,      // Q12 digital output scale (4096 = 1.0x)
 
     // Upstream interface from util_ad9361_dac_upack
@@ -88,16 +89,37 @@ module dvbt_tx_core #(
 
     wire core_rst_n = rst_n & enable;
 
-    // GI length decode
-    reg [9:0] gi_len;
-    always @(*) begin
-        case (gi_sel)
-            2'b00:   gi_len = 10'd64;
-            2'b01:   gi_len = 10'd128;
-            2'b10:   gi_len = 10'd256;
-            default: gi_len = 10'd512;
-        endcase
-    end
+    // GI length decode (supports DVB-T 1/32..1/4 and all 7 ETSI EN 302 755 DVB-T2 2K GIs!)
+    function [9:0] decode_gi_len;
+        input [2:0] gsel;
+        begin
+            case (gsel)
+                3'd0:    decode_gi_len = 10'd64;  // 1/32
+                3'd1:    decode_gi_len = 10'd128; // 1/16
+                3'd2:    decode_gi_len = 10'd256; // 1/8
+                3'd3:    decode_gi_len = 10'd512; // 1/4
+                3'd4:    decode_gi_len = 10'd16;  // 1/128 (DVB-T2)
+                3'd5:    decode_gi_len = 10'd152; // 19/256 (DVB-T2)
+                3'd6:    decode_gi_len = 10'd304; // 19/128 (DVB-T2)
+                default: decode_gi_len = 10'd64;
+            endcase
+        end
+    endfunction
+
+    reg [3:0]  t_bank_has_p1;       // 1 = stream p1_mem[0..2047] immediately BEFORE reading this time_mem bank
+    reg [1:0]  freq_bank_has_p1;    // carries P1-before-symbol tag from freq_mem -> IFFT -> time_mem
+    reg [3:0]  ifft_p1_fifo;        // 4-entry FIFO matching up to 4 in-flight IFFT frames
+    reg        p1_buf_busy;         // 1 = p1_mem holds an unread P1 preamble (blocks next P1 write)
+    reg        p1_attach_next;      // 1 = next MP_T2_FREQ symbol carries t_bank_has_p1=1
+    reg        t_rd_in_p1;          // 1 = currently streaming p1_mem[0..2047] ahead of t_rd_bank
+    reg [2:0]  t_bank_gi   [0:3];   // per-bank GI code (3-bit for all 7 DVB-T2 GIs)
+    reg [2:0]  freq_bank_gi[0:1];   // carries T2 header GI code from freq_mem -> IFFT -> time_mem
+    reg [2:0]  ifft_gi_fifo[0:3];   // tiny 4-entry FIFO matching up to 4 in-flight IFFT frames
+    reg [1:0]  ifft_gi_wr, ifft_gi_rd;
+
+    wire       cur_bank_p1 = t2_mode && t_rd_in_p1;
+    wire [9:0] gi_len      = cur_bank_p1 ? 10'd0 :
+                             (t2_mode ? decode_gi_len(t_bank_gi[t_rd_bank]) : decode_gi_len({1'b0, gi_sel}));
 
     // Modulation framing decode (words/symbol and symbols/word - 1)
     reg [8:0] sym_words;
@@ -168,10 +190,10 @@ module dvbt_tx_core #(
 
     generate
         if (ENABLE_HW_FEC != 0) begin : gen_hw_tx_fec
-            assign use_hw_fec = hw_fec_en;
+            assign use_hw_fec = hw_fec_en && !t2_mode;
             dvbt_tx_fec u_dvbt_tx_fec (
                 .clk            (clk),
-                .rst_n          (core_rst_n & hw_fec_en),
+                .rst_n          (core_rst_n & hw_fec_en & ~t2_mode),
                 .fec_code       (fec_code),
                 .mod_sel        (mod_sel),
                 .upack_rd_en    (fec_upack_req),
@@ -236,11 +258,14 @@ module dvbt_tx_core #(
             freq_mem[init_i] = 32'd0;
     end
 
-    localparam [1:0] MP_IDLE   = 2'd0;
-    localparam [1:0] MP_W0_USE = 2'd1;
-    localparam [1:0] MP_RUN    = 2'd2;
+    localparam [2:0] MP_IDLE    = 3'd0;
+    localparam [2:0] MP_W0_USE  = 3'd1;
+    localparam [2:0] MP_RUN     = 3'd2;
+    localparam [2:0] MP_T2_FREQ = 3'd3; // DVB-T2: stream 1705 complex IQ carriers -> freq_mem
+    localparam [2:0] MP_T2_P1   = 3'd4; // DVB-T2: stream 2048 time-domain P1 IQ -> time_mem direct
 
-    reg [1:0]  mp_state;
+    reg [2:0]  mp_state;
+    reg [10:0] t2_p1_cnt;       // 0 .. 2047 direct P1 time-sample counter
     reg        freq_wr_bank;
     reg        freq_rd_bank;
     reg [1:0]  freq_avail;      // 0, 1, or 2 mapped symbols ready for IFFT
@@ -342,22 +367,26 @@ module dvbt_tx_core #(
             freq_rd_data <= freq_mem[{freq_rd_bank, iff_cnt}];
     end
 
-    wire mp_hdr_sync  = (fifo_rd_data[31:16] == 16'hD7BF);
-    wire mp_hdr_norm  = (fifo_rd_data[31:16] == 16'hD7B7);
-    wire mp_hdr_valid = mp_hdr_sync || mp_hdr_norm;
+    wire mp_hdr_sync   = (fifo_rd_data[31:16] == 16'hD7BF);
+    wire mp_hdr_norm   = (fifo_rd_data[31:16] == 16'hD7B7);
+    wire mp_t2_p1_hdr  = (fifo_rd_data[31:16] == 16'h5432) && (fifo_rd_data[1:0] == 2'b01);
+    wire mp_t2_frq_hdr = (fifo_rd_data[31:16] == 16'h5432) && (fifo_rd_data[1:0] == 2'b10);
+    wire mp_hdr_valid  = t2_mode ? (mp_t2_p1_hdr || mp_t2_frq_hdr) : (mp_hdr_sync || mp_hdr_norm);
 
-    // Combinational next-pop request for FWFT in_fifo (96/190/304 words exact per symbol, with header resync)
-    // Require fifo_cnt >= 2 before checking !mp_hdr_valid so BRAM read-before-write latency
-    // on the 0 -> 1 empty transition never discards a valid word[0] header!
+    // Combinational next-pop request for FWFT in_fifo (DVB-T: 96/190/304w; DVB-T2: 1+1705w OFDM or 1+2048w P1)
     always @(*) begin
         fifo_pop = 1'b0;
         if (core_rst_n) begin
             case (mp_state)
                 MP_IDLE: begin
                     if ((fifo_cnt >= 11'd2) && !mp_hdr_valid)
-                        fifo_pop = 1'b1; // discard misaligned word until 0xD7BF/0xD7B7 header resyncs
-                    else if (mp_hdr_valid && (fifo_cnt >= {2'b0, sym_words}) && (freq_avail < 2'd2))
-                        fifo_pop = 1'b1; // pop word[0] (header) -> fifo_rd_data becomes word[1]
+                        fifo_pop = 1'b1; // discard misaligned word until valid header resyncs
+                    else if (!t2_mode && mp_hdr_valid && (fifo_cnt >= {2'b0, sym_words}) && (freq_avail < 2'd2))
+                        fifo_pop = 1'b1; // DVB-T: pop word[0] (header) -> fifo_rd_data becomes word[1]
+                    else if (t2_mode && mp_t2_frq_hdr && (fifo_cnt >= 11'd2) && (freq_avail < 2'd2))
+                        fifo_pop = 1'b1; // DVB-T2 OFDM: pop 0x5432_xx02 header -> word[1] is carrier k=0
+                    else if (t2_mode && mp_t2_p1_hdr && (fifo_cnt >= 11'd2) && !p1_buf_busy && !p1_attach_next)
+                        fifo_pop = 1'b1; // DVB-T2 P1: stream directly into dedicated p1_mem with zero IFFT bubble!
                 end
                 MP_W0_USE: begin
                     fifo_pop = 1'b1; // pop word[1] -> fifo_rd_data becomes word[2]
@@ -365,6 +394,14 @@ module dvbt_tx_core #(
                 MP_RUN: begin
                     // Pop remaining data words on the last constellation symbol of each 32-bit word
                     if (mp_is_data && (mp_dibit_rem == 4'd0) && (mp_words_popped < sym_words))
+                        fifo_pop = 1'b1;
+                end
+                MP_T2_FREQ: begin
+                    if (fifo_cnt > 11'd0)
+                        fifo_pop = 1'b1;
+                end
+                MP_T2_P1: begin
+                    if (fifo_cnt > 11'd0)
                         fifo_pop = 1'b1;
                 end
                 default: ;
@@ -454,7 +491,16 @@ module dvbt_tx_core #(
         end
     endfunction
 
-    // Dedicated reset-free Simple Dual-Port BRAM block for time_mem
+    // Dedicated reset-free Simple Dual-Port BRAM blocks for time_mem (4 banks) and p1_mem (1 bank)
+    // Keeping p1_mem separate eliminates the IFFT pipeline drain bubble around P1 at 6 MHz 1x!
+    (* ram_style = "block" *) reg [31:0] p1_mem [0:2047];
+    initial begin
+        for (init_i = 0; init_i < 2048; init_i = init_i + 1)
+            p1_mem[init_i] = 32'd0;
+    end
+    reg [31:0] p1_rd_data;
+    wire       t2_p1_wr_en = (mp_state == MP_T2_P1) && (fifo_cnt > 11'd0);
+
     always @(posedge clk) begin
         if (core_rst_n && s_axis_fft_tvalid)
             time_mem[{t_wr_bank, t_wr_addr}] <= s_axis_fft_tdata;
@@ -462,11 +508,19 @@ module dvbt_tx_core #(
             t_rd_data <= time_mem[{t_rd_bank, t_rd_addr}];
     end
 
-    // Raised-cosine symbol-edge blend + programmable Q12 digital output gain (4096 = 1.0x)
-    wire signed [15:0] gi_raw_i = gi_p1_zero ? 16'sd0 : $signed(t_rd_data[15:0]);
-    wire signed [15:0] gi_raw_q = gi_p1_zero ? 16'sd0 : $signed(t_rd_data[31:16]);
+    always @(posedge clk) begin
+        if (core_rst_n && t2_p1_wr_en)
+            p1_mem[t2_p1_cnt] <= fifo_rd_data;
+        if (core_rst_n && interp_in_req)
+            p1_rd_data <= p1_mem[t_rd_pos[10:0]];
+    end
 
-    wire win_active_samp = !gi_p1_zero && (
+    // Raised-cosine symbol-edge blend + programmable Q12 digital output gain (4096 = 1.0x)
+    reg  gi_p1_is_p1;
+    wire [31:0]        gi_raw_word = gi_p1_is_p1 ? p1_rd_data : t_rd_data;
+    wire signed [15:0] gi_raw_i    = gi_p1_zero ? 16'sd0 : $signed(gi_raw_word[15:0]);
+    wire signed [15:0] gi_raw_q    = gi_p1_zero ? 16'sd0 : $signed(gi_raw_word[31:16]);
+    wire win_active_samp = !gi_p1_zero && !gi_p1_is_p1 && (
         ((win_sel == 2'd1) && (gi_p1_pos < 12'd8)) ||
         ((win_sel >= 2'd2) && (gi_p1_pos < 12'd16))
     );
@@ -537,13 +591,19 @@ module dvbt_tx_core #(
     // ------------------------------------------------------------------------
     // Main Sequential Control Logic
     // ------------------------------------------------------------------------
-    wire freq_push_done = (mp_state == MP_RUN) && (mp_k == K_MAX[10:0]);
+    wire freq_push_done = ((mp_state == MP_RUN) && (mp_k == K_MAX[10:0])) ||
+                          ((mp_state == MP_T2_FREQ) && (fifo_cnt > 11'd0) && (mp_k == K_MAX[10:0]));
     wire iff_start      = !iff_active && (freq_avail > 2'd0) && (time_pipeline_load < 4'd4);
     wire iff_step       = iff_active && (!m_axis_fft_tvalid || m_axis_fft_tready);
     wire iff_finish     = iff_step && (iff_cnt == 11'd2047);
 
-    wire t_wr_done = s_axis_fft_tvalid && (s_axis_fft_tlast || (t_wr_cnt == 11'd2047));
-    wire t_rd_done = t_rd_active && interp_in_req && (t_rd_pos == sym_total_m1);
+    wire t_wr_fft_done  = s_axis_fft_tvalid && (s_axis_fft_tlast || (t_wr_cnt == 11'd2047));
+    wire t_wr_done      = t_wr_fft_done;
+    wire t_rd_done      = t_rd_active && !t_rd_in_p1 && interp_in_req && (t_rd_pos == sym_total_m1);
+    wire [1:0] t_rd_bank_next = t_rd_bank + 2'd1;
+    wire       next_bank_has_p1 = t2_mode && (
+        (t_wr_fft_done && (t_wr_bank == t_rd_bank_next)) ? ifft_p1_fifo[ifft_gi_rd] : t_bank_has_p1[t_rd_bank_next]
+    );
 
     /* verilator lint_off UNUSEDSIGNAL */
     wire [11:0] gi_post_off = gi_p1_pos - {2'b0, gi_len};
@@ -553,6 +613,19 @@ module dvbt_tx_core #(
     always @(posedge clk) begin
         if (!core_rst_n) begin
             mp_state         <= MP_IDLE;
+            t2_p1_cnt        <= 11'd0;
+            t_bank_has_p1    <= 4'b0000;
+            freq_bank_has_p1 <= 2'b00;
+            ifft_p1_fifo     <= 4'b0000;
+            p1_buf_busy      <= 1'b0;
+            p1_attach_next   <= 1'b0;
+            t_rd_in_p1       <= 1'b0;
+            t_bank_gi[0]     <= 3'd0; t_bank_gi[1] <= 3'd0; t_bank_gi[2] <= 3'd0; t_bank_gi[3] <= 3'd0;
+            freq_bank_gi[0]  <= 3'd0; freq_bank_gi[1] <= 3'd0;
+            ifft_gi_fifo[0]  <= 3'd0; ifft_gi_fifo[1] <= 3'd0; ifft_gi_fifo[2] <= 3'd0; ifft_gi_fifo[3] <= 3'd0;
+            ifft_gi_wr       <= 2'd0;
+            ifft_gi_rd       <= 2'd0;
+            gi_p1_is_p1      <= 1'b0;
             freq_wr_bank     <= 1'b0;
             freq_rd_bank     <= 1'b0;
             freq_avail       <= 2'd0;
@@ -615,7 +688,7 @@ module dvbt_tx_core #(
                     if ((fifo_cnt >= 11'd2) && !mp_hdr_valid) begin
                         // Misaligned DMA word discarded during header resync
                         hdr_err_count <= hdr_err_count + 16'd1;
-                    end else if (mp_hdr_valid && (fifo_cnt >= {2'b0, sym_words}) && (freq_avail < 2'd2)) begin
+                    end else if (!t2_mode && mp_hdr_valid && (fifo_cnt >= {2'b0, sym_words}) && (freq_avail < 2'd2)) begin
                         // FWFT: fifo_rd_data ALREADY holds valid word[0] (header)!
                         if (mp_seen_first && (fifo_rd_data[8:2] != cur_sym_idx))
                             seq_err_count <= seq_err_count + 16'd1;
@@ -630,6 +703,16 @@ module dvbt_tx_core #(
                         end
                         mp_words_popped <= 9'd1;
                         mp_state        <= MP_W0_USE;
+                    end else if (t2_mode && mp_t2_frq_hdr && (fifo_cnt >= 11'd2) && (freq_avail < 2'd2)) begin
+                        freq_bank_gi[freq_wr_bank]     <= fifo_rd_data[6:4];
+                        freq_bank_has_p1[freq_wr_bank] <= p1_attach_next;
+                        p1_attach_next                 <= 1'b0;
+                        mp_k                           <= 11'd0;
+                        mp_state                       <= MP_T2_FREQ;
+                    end else if (t2_mode && mp_t2_p1_hdr && (fifo_cnt >= 11'd2) && !p1_buf_busy && !p1_attach_next) begin
+                        t2_p1_cnt   <= 11'd0;
+                        p1_buf_busy <= 1'b1;
+                        mp_state    <= MP_T2_P1;
                     end
                 end
 
@@ -689,6 +772,33 @@ module dvbt_tx_core #(
                     end
                 end
 
+                MP_T2_FREQ: begin
+                    if (fifo_cnt > 11'd0) begin
+                        freq_wr_en     <= 1'b1;
+                        freq_wr_bank_d <= freq_wr_bank;
+                        freq_wr_addr   <= mp_fft_bin;
+                        freq_wr_data   <= fifo_rd_data; // Pre-mapped complex carrier {Q[15:0], I[15:0]}
+                        if (mp_k == K_MAX[10:0]) begin
+                            freq_wr_bank <= ~freq_wr_bank;
+                            mp_state     <= MP_IDLE;
+                        end else begin
+                            mp_k <= mp_k + 11'd1;
+                        end
+                    end
+                end
+
+                MP_T2_P1: begin
+                    if (fifo_cnt > 11'd0) begin
+                        if (t2_p1_cnt == 11'd2047) begin
+                            t2_p1_cnt      <= 11'd0;
+                            p1_attach_next <= 1'b1;
+                            mp_state       <= MP_IDLE;
+                        end else begin
+                            t2_p1_cnt <= t2_p1_cnt + 11'd1;
+                        end
+                    end
+                end
+
                 default: mp_state <= MP_IDLE;
             endcase
 
@@ -711,8 +821,11 @@ module dvbt_tx_core #(
             end
 
             if (iff_start) begin
-                iff_active <= 1'b1;
-                iff_cnt    <= 11'd0;
+                iff_active              <= 1'b1;
+                iff_cnt                 <= 11'd0;
+                ifft_gi_fifo[ifft_gi_wr] <= freq_bank_gi[freq_rd_bank];
+                ifft_p1_fifo[ifft_gi_wr] <= freq_bank_has_p1[freq_rd_bank];
+                ifft_gi_wr              <= ifft_gi_wr + 2'd1;
             end else if (iff_step) begin
                 iff_p1_valid <= 1'b1;
                 iff_p1_last  <= (iff_cnt == 11'd2047);
@@ -726,7 +839,7 @@ module dvbt_tx_core #(
             end
 
             // Track IFFT in-flight frames
-            case ({iff_start, t_wr_done})
+            case ({iff_start, t_wr_fft_done})
                 2'b10: ifft_inflight <= ifft_inflight + 3'd1;
                 2'b01: ifft_inflight <= ifft_inflight - 3'd1;
                 default: ;
@@ -737,8 +850,11 @@ module dvbt_tx_core #(
             // ----------------------------------------------------------------
             if (s_axis_fft_tvalid) begin
                 if (s_axis_fft_tlast || (t_wr_cnt == 11'd2047)) begin
-                    t_wr_cnt  <= 11'd0;
-                    t_wr_bank <= t_wr_bank + 2'd1;
+                    t_bank_has_p1[t_wr_bank] <= ifft_p1_fifo[ifft_gi_rd];
+                    t_bank_gi[t_wr_bank]     <= ifft_gi_fifo[ifft_gi_rd];
+                    ifft_gi_rd               <= ifft_gi_rd + 2'd1;
+                    t_wr_cnt                 <= 11'd0;
+                    t_wr_bank                <= t_wr_bank + 2'd1;
                 end else begin
                     t_wr_cnt <= t_wr_cnt + 11'd1;
                 end
@@ -757,17 +873,27 @@ module dvbt_tx_core #(
             if (interp_in_req) begin
                 gi_p1_valid <= 1'b1;
                 if (t_rd_active) begin
-                    gi_p1_zero <= 1'b0;
-                    gi_p1_pos  <= t_rd_pos;
-                    if (t_rd_pos == sym_total_m1) begin
+                    gi_p1_is_p1 <= cur_bank_p1;
+                    gi_p1_zero  <= 1'b0;
+                    gi_p1_pos   <= t_rd_pos;
+                    if (t_rd_in_p1 && (t_rd_pos == 12'd2047)) begin
+                        // Finished streaming P1 preamble from p1_mem -> immediately stream P2[0] from t_rd_bank!
+                        sym_count                 <= sym_count + 32'd1;
+                        t_rd_in_p1                <= 1'b0;
+                        t_bank_has_p1[t_rd_bank]  <= 1'b0;
+                        p1_buf_busy               <= 1'b0;
+                        t_rd_pos                  <= 12'd0;
+                    end else if (!t_rd_in_p1 && (t_rd_pos == sym_total_m1)) begin
                         sym_count <= sym_count + 32'd1;
-                        t_rd_bank <= t_rd_bank + 2'd1;
+                        t_rd_bank <= t_rd_bank_next;
                         t_rd_pos  <= 12'd0;
                         // Stay active if another symbol is already buffered (or arriving right now)
                         if (time_avail > 3'd1 || t_wr_done) begin
                             t_rd_active <= 1'b1;
+                            t_rd_in_p1  <= next_bank_has_p1;
                         end else begin
                             t_rd_active      <= 1'b0;
+                            t_rd_in_p1       <= 1'b0;
                             underrun_latched <= 1'b1;
                             underrun_count   <= underrun_count + 32'd1;
                         end
@@ -775,15 +901,18 @@ module dvbt_tx_core #(
                         t_rd_pos <= t_rd_pos + 12'd1;
                     end
                 end else begin
-                    // Pre-check next-cycle startup without emitting an extra silent sample
-                    if (time_avail > 3'd0) begin
+                    // Pre-check next-cycle startup without emitting an extra silent sample.
+                    if (time_avail >= (t2_mode ? 3'd2 : 3'd1)) begin
                         t_rd_active <= 1'b1;
+                        t_rd_in_p1  <= t2_mode && t_bank_has_p1[t_rd_bank];
+                        gi_p1_is_p1 <= t2_mode && t_bank_has_p1[t_rd_bank];
                         t_rd_pos    <= 12'd1; // sample 0 is being read right now!
                         gi_p1_pos   <= 12'd0;
                         gi_p1_zero  <= 1'b0;
                     end else begin
-                        gi_p1_pos  <= 12'd0;
-                        gi_p1_zero <= 1'b1;
+                        gi_p1_is_p1 <= 1'b0;
+                        gi_p1_pos   <= 12'd0;
+                        gi_p1_zero  <= 1'b1;
                     end
                 end
             end

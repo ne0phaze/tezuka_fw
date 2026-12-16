@@ -1,178 +1,235 @@
 `timescale 1ns / 1ps
 
 // ============================================================================
-// Block 4: DVB-T 2K Symbol De-interleaver + QPSK Bit De-interleaver + DMA Pack
+// Block 4: DVB-T 2K Symbol + Bit De-interleaver and Demux (QPSK / 16-QAM / 64-QAM)
 // ============================================================================
-// Accepts 1512 equalized QPSK soft pairs (in_re[7:0], in_im[7:0]) per OFDM
-// symbol from pilot_eq.v and performs in a single ping-pong BRAM pass:
-//   1. 2K Symbol De-interleaver (ETSI EN 300 744 Section 4.3.4.2, Table 6):
-//        Even symbol: v[q] = y[H(q)]
-//        Odd  symbol: v[q] = y[H_inv(q)]
-//   2. QPSK Bit De-interleaver (ETSI EN 300 744 Section 4.3.4.1):
-//        Stream X (Re, I0): H0(w) = w (identity)
-//        Stream Y (Im, I1): H1(w) = (w + 63) mod 126 within each 126-bit block
-//   3. 32-bit DMA Packer compatible with Tezuka util_ad9361_adc_pack / axi_dmac:
-//        Packs two (X, Y) soft pairs into {Y1, X1, Y0, X0} -> {out_q, out_i}
-//        (756 words = 3024 bytes per OFDM symbol, little-endian byte stream
-//         [X0, Y0, X1, Y1, ...] directly consumable by ARM NEON Viterbi).
+// Accepts 1512 carriers per OFDM symbol from pilot_eq.v, each with its v LLRs
+// y0..y(v-1) (v = 2, 4, 6; 8-bit signed, positive = bit 0), and undoes, in one
+// ping-pong BRAM pass, everything between the transmitter's inner coder and its
+// mapper (ETSI EN 300 744 4.3.4, non-hierarchical):
+//   1. Symbol de-interleaver: carrier q of an even symbol came from interleaver
+//      input slot w = H_inv(q), of an odd symbol from w = H(q).
+//   2. Bit de-interleaver, per block of 126 slots: the transmitter sent
+//      y_e[w] = b_e[H_e(w)], H_e(w) = (w + OFF_e) mod 126,
+//      OFF = {0, 63, 105, 42, 21, 84} for e = 0..5.
+//   3. Demux: the coded bits x come back in the order
+//        QPSK b0 b1, 16-QAM b0 b2 b1 b3, 64-QAM b0 b2 b4 b1 b3 b5.
+// Both permutations are applied on the WRITE side: y_e of the carrier goes to
+// bank e at {blk, (r + OFF_e) mod 126}, where {blk, r} = {w / 126, w % 126} comes
+// straight from a ROM (dvbt_2k_slot_init.vh, no divider). The read side then
+// walks address {blk, j} = 0 .. 1511 once, reading all banks at the same
+// address: one position j gives the v coded bits x0..x(v-1) in transmitted order.
+// Golden model: fpga/dvbt/sim/dvbt_qam_softbits_ref.py (deinterleave_perm).
+//
+// Outputs (read side, one group per clock, 1512 per symbol):
+//   grp_valid / grp_llr = {x5, x4, x3, x2, x1, x0} (8-bit each; unused = 0) -> dvbt_rx_fec
+//   out_valid / out_i / out_q: legacy 32-bit DMA packing of two QPSK pairs
+//     {Y1, X1, Y0, X0} (756 words per symbol), QPSK only: the soft-bit DMA mode
+//     has no QAM format (QAM decodes with the hardware FEC only).
+// The constellation is latched per symbol at the bank switch.
 // ============================================================================
 
 module sym_deinterleaver (
     input  wire        clk,
     input  wire        rst_n,
+    input  wire [1:0]  constel,      // 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM (3 = QPSK)
 
     // From pilot_eq.v (1512 data carriers per symbol)
     input  wire        in_valid,
-    input  wire signed [7:0] in_re,
-    input  wire signed [7:0] in_im,
+    input  wire [47:0] in_llr,       // {y5, y4, y3, y2, y1, y0}
     input  wire [10:0] in_q,
     input  wire        in_sym_odd,
     input  wire        in_last,
 
-    // Packed 32-bit soft-bit words -> Tezuka util_ad9361_adc_pack (I0, Q0)
+    // Packed 32-bit soft-bit words -> Tezuka util_ad9361_adc_pack (I0, Q0), QPSK only
     // Little-endian byte order in DDR3: X0, Y0, X1, Y1
     output reg         out_valid,
     output reg  [15:0] out_i,  // {Y0[7:0], X0[7:0]}
     output reg  [15:0] out_q,  // {Y1[7:0], X1[7:0]}
 
-    // Direct 1-pair-per-clock soft-bit tap for on-chip HW FEC (dvbt_rx_fec)
-    output wire        pair_valid,
-    output wire signed [7:0] pair_x,
-    output wire signed [7:0] pair_y
+    // Coded-bit groups for the on-chip HW FEC (dvbt_rx_fec): v/2 soft pairs per group
+    output reg         grp_valid,
+    output reg  [47:0] grp_llr,     // {x5, x4, x3, x2, x1, x0}
+    output reg  [1:0]  grp_constel  // constellation of this group
 );
 
     localparam integer N_DATA = 1512;
 
     // ------------------------------------------------------------------------
-    // Dual-port 2K Permutation Block ROMs (H_even and H_odd = H_inv)
+    // Write-slot ROM: {odd, q} -> {w / 126, w % 126}
     // ------------------------------------------------------------------------
-    (* rom_style = "block" *) reg [10:0] h_even_rom [0:2047];
-    (* rom_style = "block" *) reg [10:0] h_odd_rom  [0:2047];
-    `include "dvbt_2k_perm_init.vh"
+    (* rom_style = "block" *) reg [10:0] slot_rom [0:4095];
+    `include "dvbt_2k_slot_init.vh"
 
     // ------------------------------------------------------------------------
-    // Ping-pong 1512 x 8-bit soft-bit Block RAMs (combined 4K x 8 SDP BRAMs)
+    // Six ping-pong banks of 2 x 2048 x 8-bit LLRs (one 4K x 8 SDP BRAM each);
+    // address {bank, blk[3:0], pos[6:0]} (12 x 128 of the 16 x 128 used)
     // ------------------------------------------------------------------------
-    (* ram_style = "block" *) reg signed [7:0] re_mem [0:4095];
-    (* ram_style = "block" *) reg signed [7:0] im_mem [0:4095];
+    (* ram_style = "block" *) reg [7:0] bank0 [0:4095];
+    (* ram_style = "block" *) reg [7:0] bank1 [0:4095];
+    (* ram_style = "block" *) reg [7:0] bank2 [0:4095];
+    (* ram_style = "block" *) reg [7:0] bank3 [0:4095];
+    (* ram_style = "block" *) reg [7:0] bank4 [0:4095];
+    (* ram_style = "block" *) reg [7:0] bank5 [0:4095];
 
     integer init_i;
     initial begin
         for (init_i = 0; init_i < 4096; init_i = init_i + 1) begin
-            re_mem[init_i] = 8'sd0;
-            im_mem[init_i] = 8'sd0;
+            bank0[init_i] = 8'd0; bank1[init_i] = 8'd0; bank2[init_i] = 8'd0;
+            bank3[init_i] = 8'd0; bank4[init_i] = 8'd0; bank5[init_i] = 8'd0;
         end
     end
 
+    // (r + off) mod 126, r < 126, off < 126
+    function [6:0] mod126_add;
+        input [6:0] r;
+        input [6:0] off;
+        reg   [7:0] s;
+        begin
+            s = {1'b0, r} + {1'b0, off};
+            mod126_add = (s >= 8'd126) ? (s[6:0] - 7'd126) : s[6:0];   // s - 126 < 128
+        end
+    endfunction
+
+    // ------------------------------------------------------------------------
+    // Write side: stage 0 = ROM lookup, stage 1 = bank writes
+    // ------------------------------------------------------------------------
     reg        wr_bank;
+    reg [10:0] w1_slot;            // ROM output {blk, r}
+    reg        w1_valid;
+    reg        w1_last;
+    reg [47:0] w1_llr;
+
+    always @(posedge clk) begin
+        if (in_valid) w1_slot <= slot_rom[{in_sym_odd, in_q}];
+    end
+
+    wire [3:0] w1_blk = w1_slot[10:7];
+    wire [6:0] w1_r   = w1_slot[6:0];
+    wire [11:0] wa0 = {wr_bank, w1_blk, w1_r};
+    wire [11:0] wa1 = {wr_bank, w1_blk, mod126_add(w1_r, 7'd63)};
+    wire [11:0] wa2 = {wr_bank, w1_blk, mod126_add(w1_r, 7'd105)};
+    wire [11:0] wa3 = {wr_bank, w1_blk, mod126_add(w1_r, 7'd42)};
+    wire [11:0] wa4 = {wr_bank, w1_blk, mod126_add(w1_r, 7'd21)};
+    wire [11:0] wa5 = {wr_bank, w1_blk, mod126_add(w1_r, 7'd84)};
+
+    always @(posedge clk) begin
+        if (rst_n && w1_valid) begin
+            bank0[wa0] <= w1_llr[7:0];
+            bank1[wa1] <= w1_llr[15:8];
+            bank2[wa2] <= w1_llr[23:16];
+            bank3[wa3] <= w1_llr[31:24];
+            bank4[wa4] <= w1_llr[39:32];
+            bank5[wa5] <= w1_llr[47:40];
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // Read side: stage 1 = address, stage 2 = BRAM data, stage 3 = demux/outputs
+    // ------------------------------------------------------------------------
     reg        rd_bank;
-    reg        rd_sym_odd;
     reg        rd_active;
-    reg [10:0] rd_q;
-    reg [6:0]  rd_w;       // 0 .. 125 within each 126-bit block
+    reg [1:0]  rd_constel;
+    reg [3:0]  rd_blk;
+    reg [6:0]  rd_j;
+    reg [10:0] rd_cnt;
 
-    // QPSK I1 bit de-interleaver index: (w + 63) mod 126 within the current 126-bit block
-    wire [10:0] rd_q_i1 = (rd_w < 7'd63) ? (rd_q + 11'd63) : (rd_q - 11'd63);
-
-    // Stage 1: Block ROM lookup (1 cycle latency, reset-free so Vivado infers RAMB36E1!)
     reg        r1_valid;
-    reg        r1_bank;
-    reg        r1_sym_odd;
-    reg [10:0] h_even_re_q, h_even_im_q;
-    reg [10:0] h_odd_re_q,  h_odd_im_q;
-    wire [10:0] r1_re_addr = r1_sym_odd ? h_odd_re_q : h_even_re_q;
-    wire [10:0] r1_im_addr = r1_sym_odd ? h_odd_im_q : h_even_im_q;
+    reg [1:0]  r1_constel;
+    reg [7:0]  rb0, rb1, rb2, rb3, rb4, rb5;
 
-    // Stage 2: Ping-pong BRAM read (1 cycle latency, reset-free!)
-    reg        r2_valid;
-    reg signed [7:0] r2_x;
-    reg signed [7:0] r2_y;
+    always @(posedge clk) begin
+        if (rd_active) begin
+            rb0 <= bank0[{rd_bank, rd_blk, rd_j}];
+            rb1 <= bank1[{rd_bank, rd_blk, rd_j}];
+            rb2 <= bank2[{rd_bank, rd_blk, rd_j}];
+            rb3 <= bank3[{rd_bank, rd_blk, rd_j}];
+            rb4 <= bank4[{rd_bank, rd_blk, rd_j}];
+            rb5 <= bank5[{rd_bank, rd_blk, rd_j}];
+        end
+    end
 
-    assign pair_valid = r2_valid;
-    assign pair_x     = r2_x;
-    assign pair_y     = r2_y;
+    // Demux order of the coded bits: x0 x1 x2 x3 x4 x5
+    reg [47:0] r1_grp;
+    always @(*) begin
+        case (r1_constel)
+            2'd1:    r1_grp = {16'd0, rb3, rb1, rb2, rb0};            // b0 b2 b1 b3
+            2'd2:    r1_grp = {rb5, rb3, rb1, rb4, rb2, rb0};         // b0 b2 b4 b1 b3 b5
+            default: r1_grp = {32'd0, rb1, rb0};                      // b0 b1
+        endcase
+    end
 
-    // Stage 3: Pack 2 consecutive (X, Y) pairs -> 32-bit {out_q, out_i}
+    // Legacy QPSK DMA packing
     reg        pack_half;
     reg [15:0] pack_lo;
 
-    // Dedicated reset-free Block ROM dual-port reads
-    always @(posedge clk) begin
-        if (rd_active) begin
-            h_even_re_q <= h_even_rom[rd_q];
-            h_even_im_q <= h_even_rom[rd_q_i1];
-            h_odd_re_q  <= h_odd_rom[rd_q];
-            h_odd_im_q  <= h_odd_rom[rd_q_i1];
-        end
-    end
-
-    // Dedicated reset-free Simple Dual-Port Block RAMs for Re & Im ping-pong banks
-    always @(posedge clk) begin
-        if (rst_n && in_valid) begin
-            re_mem[{wr_bank, in_q}] <= in_re;
-            im_mem[{wr_bank, in_q}] <= in_im;
-        end
-        if (r1_valid) begin
-            r2_x <= re_mem[{r1_bank, r1_re_addr}];
-            r2_y <= im_mem[{r1_bank, r1_im_addr}];
-        end
-    end
-
     always @(posedge clk) begin
         if (!rst_n) begin
-            wr_bank    <= 1'b0;
-            rd_bank    <= 1'b0;
-            rd_sym_odd <= 1'b0;
-            rd_active  <= 1'b0;
-            rd_q       <= 11'd0;
-            rd_w       <= 7'd0;
-            r1_valid   <= 1'b0;
-            r1_bank    <= 1'b0;
-            r1_sym_odd <= 1'b0;
-            r2_valid   <= 1'b0;
-            pack_half  <= 1'b0;
-            pack_lo    <= 16'd0;
-            out_valid  <= 1'b0;
-            out_i      <= 16'd0;
-            out_q      <= 16'd0;
+            wr_bank     <= 1'b0;
+            w1_valid    <= 1'b0;
+            w1_last     <= 1'b0;
+            w1_llr      <= 48'd0;
+            rd_bank     <= 1'b0;
+            rd_active   <= 1'b0;
+            rd_constel  <= 2'd0;
+            rd_blk      <= 4'd0;
+            rd_j        <= 7'd0;
+            rd_cnt      <= 11'd0;
+            r1_valid    <= 1'b0;
+            r1_constel  <= 2'd0;
+            grp_valid   <= 1'b0;
+            grp_llr     <= 48'd0;
+            grp_constel <= 2'd0;
+            pack_half   <= 1'b0;
+            pack_lo     <= 16'd0;
+            out_valid   <= 1'b0;
+            out_i       <= 16'd0;
+            out_q       <= 16'd0;
         end else begin
-            // Write side: advance ping-pong bank at end of 1512 carriers
-            if (in_valid) begin
-                if (in_last || (in_q == 11'd1511)) begin
-                    wr_bank    <= ~wr_bank;
-                    rd_bank    <= wr_bank;
-                    rd_sym_odd <= in_sym_odd;
-                    rd_active  <= 1'b1;
-                    rd_q       <= 11'd0;
-                    rd_w       <= 7'd0;
-                end
-            end
+            // Write stage 1 registers (the ROM read runs alongside)
+            w1_valid <= in_valid;
+            w1_last  <= in_valid && (in_last || (in_q == N_DATA[10:0] - 11'd1));
+            if (in_valid) w1_llr <= in_llr;
 
-            // Read Stage 1: Look up de-interleaved carrier addresses for X (I0) and Y (I1)
-            r1_valid   <= rd_active;
-            r1_bank    <= rd_bank;
-            r1_sym_odd <= rd_sym_odd;
-            if (rd_active) begin
-                if (rd_q == (N_DATA[10:0] - 11'd1)) begin
+            // Bank switch once the symbol's last carrier is written
+            if (w1_valid && w1_last) begin
+                wr_bank    <= ~wr_bank;
+                rd_bank    <= wr_bank;
+                rd_constel <= (constel == 2'd3) ? 2'd0 : constel;
+                rd_active  <= 1'b1;
+                rd_blk     <= 4'd0;
+                rd_j       <= 7'd0;
+                rd_cnt     <= 11'd0;
+            end else if (rd_active) begin
+                if (rd_cnt == N_DATA[10:0] - 11'd1) begin
                     rd_active <= 1'b0;
                 end else begin
-                    rd_q <= rd_q + 11'd1;
-                    rd_w <= (rd_w == 7'd125) ? 7'd0 : (rd_w + 7'd1);
+                    rd_cnt <= rd_cnt + 11'd1;
+                    if (rd_j == 7'd125) begin
+                        rd_j   <= 7'd0;
+                        rd_blk <= rd_blk + 4'd1;
+                    end else begin
+                        rd_j <= rd_j + 7'd1;
+                    end
                 end
             end
 
-            // Read Stage 2: Fetch soft bits from inactive ping-pong BRAM
-            r2_valid <= r1_valid;
+            r1_valid   <= rd_active;
+            r1_constel <= rd_constel;
 
-            // Read Stage 3: Pack two (X, Y) pairs -> 32-bit word {out_q, out_i}
+            grp_valid   <= r1_valid;
+            grp_constel <= r1_constel;
+            if (r1_valid) grp_llr <= r1_grp;
+
+            // Legacy QPSK DMA packing: two (X, Y) pairs -> {out_q, out_i}
             out_valid <= 1'b0;
-            if (r2_valid) begin
+            if (r1_valid && r1_constel == 2'd0) begin
                 if (!pack_half) begin
-                    pack_lo   <= {r2_y, r2_x};
+                    pack_lo   <= {rb1, rb0};
                     pack_half <= 1'b1;
                 end else begin
                     out_i     <= pack_lo;
-                    out_q     <= {r2_y, r2_x};
+                    out_q     <= {rb1, rb0};
                     out_valid <= 1'b1;
                     pack_half <= 1'b0;
                 end
