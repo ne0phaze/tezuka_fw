@@ -1,13 +1,15 @@
 use crate::json::Json;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::fs::OpenOptions;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct ViscaCfg {
@@ -28,80 +30,80 @@ impl Default for ViscaCfg {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const XU_UNIT: u8 = 0x02;
 const XU_VENDOR_SELECTOR: u8 = 0x02;
 const XU_SETTINGS_SELECTOR: u8 = 0x06;
 const XU_FRAME_LEN: usize = 60;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub const VIDIOC_QUERYCAP: u64 = 0x80685600;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub const VIDIOC_ENUM_FMT: u64 = 0xc0405602;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const VIDIOC_QUERYCTRL: u64 = 0xc0445624;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const VIDIOC_G_CTRL: u64 = 0xc008561b;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const VIDIOC_S_CTRL: u64 = 0xc008561c;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const UVCIOC_CTRL_QUERY: u64 = 0xc0107521;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const UVC_SET_CUR: u8 = 0x01;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const UVC_GET_CUR: u8 = 0x81;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x00000001;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub const V4L2_CAP_DEVICE_CAPS: u32 = 0x80000000;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub const V4L2_PIX_FMT_MJPEG: u32 = 0x47504a4d;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_CTRL_FLAG_DISABLED: u32 = 0x0001;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_CID_PAN_ABSOLUTE: u32 = 0x009a0908;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_CID_TILT_ABSOLUTE: u32 = 0x009a0909;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_CID_ZOOM_ABSOLUTE: u32 = 0x009a090d;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_CID_AUTO_WHITE_BALANCE: u32 = 0x0098090c;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_CID_WHITE_BALANCE_TEMPERATURE: u32 = 0x0098091a;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_CID_EXPOSURE_AUTO: u32 = 0x009a0901;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_CID_BRIGHTNESS: u32 = 0x00980900;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_CID_BACKLIGHT_COMPENSATION: u32 = 0x0098091c;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_CID_EXPOSURE_ABSOLUTE: u32 = 0x009a0902;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_CID_GAIN: u32 = 0x00980913;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_CID_FOCUS_AUTO: u32 = 0x009a090c;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_CID_FOCUS_ABSOLUTE: u32 = 0x009a090a;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_EXPOSURE_AUTO: i32 = 0;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_EXPOSURE_MANUAL: i32 = 1;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const V4L2_EXPOSURE_APERTURE_PRIORITY: i32 = 3;
 
 static G_XU_SEQ: AtomicU16 = AtomicU16::new(0);
 static G_VISCA_SEQ: AtomicU32 = AtomicU32::new(0);
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 extern "C" {
     pub fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct UvcXuControlQuery {
     unit: u8,
@@ -113,16 +115,18 @@ struct UvcXuControlQuery {
     data: *mut u8,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct V4l2Control {
     id: u32,
     value: i32,
 }
 
+#[allow(dead_code)]
 #[derive(Default, Clone, Copy)]
 struct CtrlRange {
     supported: bool,
+    cur_valid: bool,
     min_v: i32,
     max_v: i32,
     step: i32,
@@ -132,6 +136,88 @@ struct CtrlRange {
     is_auto: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PtzPos {
+    pan: Option<i32>,
+    tilt: Option<i32>,
+    updated: Instant,
+}
+
+fn ptz_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn ptz_cache() -> &'static Mutex<BTreeMap<String, PtzPos>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, PtzPos>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn obsbot_ai_stopped() -> &'static Mutex<BTreeMap<String, bool>> {
+    static MAP: OnceLock<Mutex<BTreeMap<String, bool>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[allow(dead_code)]
+fn ptz_cache_get(video_dev: &str, is_tilt: bool) -> Option<i32> {
+    let m = ptz_cache().lock().ok()?;
+    let p = m.get(video_dev)?;
+    if p.updated.elapsed() < Duration::from_secs(2) {
+        if is_tilt { p.tilt } else { p.pan }
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
+fn ptz_cache_set(video_dev: &str, is_tilt: bool, val: i32) {
+    if let Ok(mut m) = ptz_cache().lock() {
+        let entry = m.entry(video_dev.to_string()).or_insert(PtzPos {
+            pan: None,
+            tilt: None,
+            updated: Instant::now(),
+        });
+        if is_tilt { entry.tilt = Some(val); } else { entry.pan = Some(val); }
+        entry.updated = Instant::now();
+    }
+}
+
+fn ptz_cache_clear(video_dev: &str) {
+    if let Ok(mut m) = ptz_cache().lock() {
+        m.remove(video_dev);
+    }
+}
+
+#[allow(dead_code)]
+fn ptz_step_delta(r: CtrlRange) -> i32 {
+    let step = r.step.max(1);
+    let span = (r.max_v - r.min_v).max(1);
+    if span >= 100_000 {
+        // UVC arcseconds scale (e.g. OBSBOT Tiny SE: -468000..+468000, step=3600): crisp 5 deg step
+        ((18000 / step).max(1)) * step
+    } else {
+        // Degrees or digital PTZ scale (e.g. Windows DirectShow -130..+130): ~5 deg step
+        ((span / 36 / step).max(1)) * step
+    }
+}
+
+#[allow(dead_code)]
+fn ptz_safe_bounds(video_dev: &str, is_tilt: bool, r: CtrlRange) -> (i32, i32) {
+    let mut lo = r.min_v;
+    let hi = r.max_v;
+    if is_tilt && is_obsbot_device(video_dev) {
+        // OBSBOT Tiny series auto-stows into hardware sleep when tilted straight down (-60..-90 deg).
+        // Clamp manual tilt_down to -45 deg so clicking Down can never accidentally sleep the camera.
+        if lo <= -180_000 {
+            lo = lo.max(-162_000);
+        } else if lo <= -50 && lo > -1_000 {
+            lo = lo.max(-45);
+        }
+    }
+    (lo.min(hi), hi)
+}
+
+#[allow(dead_code)]
 struct UvcState {
     ok: bool,
     has_ptz: bool,
@@ -174,16 +260,16 @@ fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
     v.max(lo).min(hi)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn read_u32_le(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn read_i32_le(b: &[u8], off: usize) -> i32 {
     i32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn c_str_from_bytes(b: &[u8]) -> String {
     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     String::from_utf8_lossy(&b[..end]).to_string()
@@ -241,7 +327,7 @@ fn settings_buf(tag: u8, val: u8) -> Vec<u8> {
     b
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn xu_transfer(video_dev: &str, selector: u8, buf: &mut [u8], is_set: bool) -> bool {
     if video_dev.is_empty() || buf.is_empty() {
         return false;
@@ -262,7 +348,7 @@ fn xu_transfer(video_dev: &str, selector: u8, buf: &mut [u8], is_set: bool) -> b
     unsafe { ioctl(f.as_raw_fd(), UVCIOC_CTRL_QUERY, &mut q as *mut UvcXuControlQuery) == 0 }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn linux_query_ctrl(fd: i32, id: u32) -> Option<CtrlRange> {
     let mut qc = [0u8; 68];
     qc[0..4].copy_from_slice(&id.to_le_bytes());
@@ -276,13 +362,14 @@ fn linux_query_ctrl(fd: i32, id: u32) -> Option<CtrlRange> {
     let step = read_i32_le(&qc, 48).max(1);
     let def_v = read_i32_le(&qc, 52);
     let mut c = V4l2Control { id, value: 0 };
-    let cur_v = if unsafe { ioctl(fd, VIDIOC_G_CTRL, &mut c as *mut V4l2Control) } == 0 {
-        c.value
+    let (cur_v, cur_valid) = if unsafe { ioctl(fd, VIDIOC_G_CTRL, &mut c as *mut V4l2Control) } == 0 {
+        (c.value, true)
     } else {
-        def_v
+        (def_v, false)
     };
     Some(CtrlRange {
         supported: true,
+        cur_valid,
         min_v: read_i32_le(&qc, 40),
         max_v: read_i32_le(&qc, 44),
         step,
@@ -291,13 +378,13 @@ fn linux_query_ctrl(fd: i32, id: u32) -> Option<CtrlRange> {
     })
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn linux_get_ctrl(video_dev: &str, id: u32) -> Option<CtrlRange> {
     let f = OpenOptions::new().read(true).write(true).open(video_dev).ok()?;
     linux_query_ctrl(f.as_raw_fd(), id)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn linux_set_ctrl(video_dev: &str, id: u32, val: i32) -> bool {
     let f = match OpenOptions::new().read(true).write(true).open(video_dev) {
         Ok(f) => f,
@@ -307,7 +394,7 @@ fn linux_set_ctrl(video_dev: &str, id: u32, val: i32) -> bool {
     unsafe { ioctl(f.as_raw_fd(), VIDIOC_S_CTRL, &mut c as *mut V4l2Control) == 0 }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn read_uvc_state(video_dev: &str) -> UvcState {
     let mut st = UvcState::default();
     if video_dev.is_empty() {
@@ -336,16 +423,28 @@ fn read_uvc_state(video_dev: &str) -> UvcState {
     st
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn apply_uvc_action(video_dev: &str, action: &str, val: &Json) -> bool {
-    let nudge = |id: u32, dir: i32| -> bool {
+    let nudge = |id: u32, dir: i32, is_tilt: bool| -> bool {
         let r = match linux_get_ctrl(video_dev, id) {
             Some(r) if r.supported => r,
             _ => return false,
         };
-        let span = (r.max_v - r.min_v).max(1);
-        let delta = ((span / 24 / r.step) * r.step).max(r.step);
-        linux_set_ctrl(video_dev, id, clamp_i32(r.cur_v + dir * delta, r.min_v, r.max_v))
+        let cur = if let Some(cached) = ptz_cache_get(video_dev, is_tilt) {
+            cached
+        } else if r.cur_valid {
+            r.cur_v
+        } else {
+            return false;
+        };
+        let delta = ptz_step_delta(r);
+        let (lo, hi) = ptz_safe_bounds(video_dev, is_tilt, r);
+        let target = clamp_i32(cur + dir * delta, lo, hi);
+        let ok = linux_set_ctrl(video_dev, id, target);
+        if ok {
+            ptz_cache_set(video_dev, is_tilt, target);
+        }
+        ok
     };
     let set_clamped = |id: u32, mut v: i32| -> bool {
         if let Some(r) = linux_get_ctrl(video_dev, id) {
@@ -366,15 +465,17 @@ fn apply_uvc_action(video_dev: &str, action: &str, val: &Json) -> bool {
     };
 
     match action {
-        "pan_left" => nudge(V4L2_CID_PAN_ABSOLUTE, -1),
-        "pan_right" => nudge(V4L2_CID_PAN_ABSOLUTE, 1),
-        "tilt_up" => nudge(V4L2_CID_TILT_ABSOLUTE, 1),
-        "tilt_down" => nudge(V4L2_CID_TILT_ABSOLUTE, -1),
+        "pan_left" => nudge(V4L2_CID_PAN_ABSOLUTE, -1, false),
+        "pan_right" => nudge(V4L2_CID_PAN_ABSOLUTE, 1, false),
+        "tilt_up" => nudge(V4L2_CID_TILT_ABSOLUTE, 1, true),
+        "tilt_down" => nudge(V4L2_CID_TILT_ABSOLUTE, -1, true),
         "ptz_center" => {
             for id in [V4L2_CID_PAN_ABSOLUTE, V4L2_CID_TILT_ABSOLUTE, V4L2_CID_ZOOM_ABSOLUTE] {
                 if let Some(r) = linux_get_ctrl(video_dev, id) {
                     if r.supported {
                         linux_set_ctrl(video_dev, id, r.def_v);
+                        if id == V4L2_CID_PAN_ABSOLUTE { ptz_cache_set(video_dev, false, r.def_v); }
+                        if id == V4L2_CID_TILT_ABSOLUTE { ptz_cache_set(video_dev, true, r.def_v); }
                     }
                 }
             }
@@ -442,7 +543,10 @@ fn apply_uvc_action(video_dev: &str, action: &str, val: &Json) -> bool {
 
 #[cfg(windows)]
 mod win_cam {
-    use super::{clamp_i32, CtrlRange, UvcState};
+    use super::{
+        clamp_i32, ptz_cache_get, ptz_cache_set, ptz_safe_bounds, ptz_step_delta, CtrlRange,
+        UvcState,
+    };
     use crate::json::Json;
     use std::collections::BTreeMap;
     use std::ffi::c_void;
@@ -588,6 +692,7 @@ mod win_cam {
                 std::mem::transmute(vtbl_slot(p_enum, 3));
             let friendly_w: Vec<u16> = "FriendlyName\0".encode_utf16().collect();
             let mut handled = false;
+            let mut fallback_mon: *mut c_void = ptr::null_mut();
 
             loop {
                 let mut p_mon: *mut c_void = ptr::null_mut();
@@ -614,7 +719,7 @@ mod win_cam {
                 }
 
                 let fl = fname.to_ascii_lowercase();
-                if fl == target || fl.contains(&target) {
+                if fl == target {
                     let mut p_flt: *mut c_void = ptr::null_mut();
                     let bind_obj: extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const Guid, *mut *mut c_void) -> i32 =
                         std::mem::transmute(vtbl_slot(p_mon, 8));
@@ -627,8 +732,24 @@ mod win_cam {
                             break;
                         }
                     }
+                    com_release(&mut p_mon);
+                } else if fallback_mon.is_null() && fl.contains(&target) {
+                    fallback_mon = p_mon;
+                } else {
+                    com_release(&mut p_mon);
                 }
-                com_release(&mut p_mon);
+            }
+            if !handled && !fallback_mon.is_null() {
+                let mut p_flt: *mut c_void = ptr::null_mut();
+                let bind_obj: extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(vtbl_slot(fallback_mon, 8));
+                if bind_obj(fallback_mon, ptr::null_mut(), ptr::null_mut(), &IID_IBASE_FILTER, &mut p_flt) >= 0 && !p_flt.is_null() {
+                    handled = f(p_flt);
+                    com_release(&mut p_flt);
+                }
+            }
+            if !fallback_mon.is_null() {
+                com_release(&mut fallback_mon);
             }
 
             com_release(&mut p_enum);
@@ -712,9 +833,11 @@ mod win_cam {
         let (mut cur, mut fl) = (def, 0i32);
         if get_val(iface, prop, &mut cur, &mut fl) >= 0 {
             out.cur_v = cur;
+            out.cur_valid = true;
             out.is_auto = (fl & 1) != 0;
         } else {
             out.cur_v = def;
+            out.cur_valid = false;
         }
         true
     }
@@ -770,24 +893,38 @@ mod win_cam {
             let _ = com_qi(p_flt, &IID_IAM_CAMERA_CONTROL, &mut p_cam);
             let _ = com_qi(p_flt, &IID_IAM_VIDEO_PROC_AMP, &mut p_amp);
 
-            let nudge = |iface: *mut c_void, prop: i32, dir: i32| -> bool {
+            let nudge = |iface: *mut c_void, prop: i32, dir: i32, is_tilt: bool| -> bool {
                 let mut r = CtrlRange::default();
                 if !ds_read_prop(iface, prop, &mut r) { return false; }
-                let span = (r.max_v - r.min_v).max(1);
-                let delta = ((span / 24 / r.step) * r.step).max(r.step);
-                ds_set_prop(iface, prop, r.cur_v + dir * delta, 2)
+                let cur = if let Some(cached) = ptz_cache_get(video_dev, is_tilt) {
+                    cached
+                } else if r.cur_valid {
+                    r.cur_v
+                } else {
+                    return false;
+                };
+                let delta = ptz_step_delta(r);
+                let (lo, hi) = ptz_safe_bounds(video_dev, is_tilt, r);
+                let target = clamp_i32(cur + dir * delta, lo, hi);
+                let res = ds_set_prop(iface, prop, target, 2);
+                if res {
+                    ptz_cache_set(video_dev, is_tilt, target);
+                }
+                res
             };
 
             ok = match action {
-                "pan_left" => nudge(p_cam, 0, -1),
-                "pan_right" => nudge(p_cam, 0, 1),
-                "tilt_up" => nudge(p_cam, 1, 1),
-                "tilt_down" => nudge(p_cam, 1, -1),
+                "pan_left" => nudge(p_cam, 0, -1, false),
+                "pan_right" => nudge(p_cam, 0, 1, false),
+                "tilt_up" => nudge(p_cam, 1, 1, true),
+                "tilt_down" => nudge(p_cam, 1, -1, true),
                 "ptz_center" => {
                     for prop in [0, 1, 3] {
                         let mut r = CtrlRange::default();
                         if ds_read_prop(p_cam, prop, &mut r) {
                             ds_set_prop(p_cam, prop, r.def_v, 2);
+                            if prop == 0 { ptz_cache_set(video_dev, false, r.def_v); }
+                            if prop == 1 { ptz_cache_set(video_dev, true, r.def_v); }
                         }
                     }
                     true
@@ -842,10 +979,10 @@ mod win_cam {
                     true
                 }
                 "exp_reset" => {
-                    for (iface, prop) in [(p_amp, 0), (p_amp, 8), (p_cam, 4), (p_amp, 9)] {
+                    for (iface, prop, flag) in [(p_amp, 0, 2), (p_amp, 8, 2), (p_cam, 4, 1), (p_amp, 9, 2)] {
                         let mut r = CtrlRange::default();
                         if ds_read_prop(iface, prop, &mut r) {
-                            ds_set_prop(iface, prop, r.def_v, 2);
+                            ds_set_prop(iface, prop, r.def_v, flag);
                         }
                     }
                     true
@@ -863,6 +1000,139 @@ mod win_cam {
 
 #[cfg(windows)]
 use win_cam::{apply_uvc_action, read_uvc_state, xu_transfer};
+
+#[cfg(target_os = "macos")]
+mod mac_cam {
+    use super::{CtrlRange, UvcState};
+    use crate::json::Json;
+    use std::ffi::{c_char, CString};
+
+    const XU_UNIT: u8 = 0x02;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct MacCtrlRange {
+        supported: i32,
+        min_v: i32,
+        max_v: i32,
+        step: i32,
+        def_v: i32,
+        cur_v: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct MacUvcState {
+        ok: i32,
+        has_ptz: i32,
+        pan: MacCtrlRange,
+        tilt: MacCtrlRange,
+        zoom: MacCtrlRange,
+        wb_temp: MacCtrlRange,
+        brightness: MacCtrlRange,
+        backlight: MacCtrlRange,
+        exposure: MacCtrlRange,
+        gain: MacCtrlRange,
+        focus: MacCtrlRange,
+        wb_auto: i32,
+        exp_auto: i32,
+        focus_auto: i32,
+    }
+
+    extern "C" {
+        fn dvbt_macos_uvc_xu_transfer(
+            video_dev: *const c_char,
+            unit: u8,
+            selector: u8,
+            buf: *mut u8,
+            len: u16,
+            is_set: bool,
+        ) -> bool;
+        fn dvbt_macos_uvc_read_state(video_dev: *const c_char, st: *mut MacUvcState);
+        fn dvbt_macos_uvc_apply_action(
+            video_dev: *const c_char,
+            action: *const c_char,
+            ival: i32,
+            bval: bool,
+        ) -> bool;
+    }
+
+    fn conv_range(r: MacCtrlRange) -> CtrlRange {
+        CtrlRange {
+            supported: r.supported != 0,
+            cur_valid: r.supported != 0,
+            min_v: r.min_v,
+            max_v: r.max_v,
+            step: r.step.max(1),
+            def_v: r.def_v,
+            cur_v: r.cur_v,
+        }
+    }
+
+    pub fn xu_transfer(video_dev: &str, selector: u8, buf: &mut [u8], is_set: bool) -> bool {
+        if video_dev.is_empty() || buf.is_empty() || buf.len() > u16::MAX as usize {
+            return false;
+        }
+        let Ok(c_dev) = CString::new(video_dev) else { return false };
+        unsafe {
+            dvbt_macos_uvc_xu_transfer(c_dev.as_ptr(), XU_UNIT, selector, buf.as_mut_ptr(), buf.len() as u16, is_set)
+        }
+    }
+
+    pub fn read_uvc_state(video_dev: &str) -> UvcState {
+        let mut st = UvcState::default();
+        if video_dev.is_empty() {
+            return st;
+        }
+        let Ok(c_dev) = CString::new(video_dev) else { return st };
+        let mut raw = MacUvcState::default();
+        unsafe { dvbt_macos_uvc_read_state(c_dev.as_ptr(), &mut raw as *mut MacUvcState) };
+        st.ok = raw.ok != 0;
+        st.has_ptz = raw.has_ptz != 0;
+        st.pan = conv_range(raw.pan);
+        st.tilt = conv_range(raw.tilt);
+        st.zoom = conv_range(raw.zoom);
+        st.wb_temp = conv_range(raw.wb_temp);
+        st.brightness = conv_range(raw.brightness);
+        st.backlight = conv_range(raw.backlight);
+        st.exposure = conv_range(raw.exposure);
+        st.gain = conv_range(raw.gain);
+        st.focus = conv_range(raw.focus);
+        st.wb_auto = raw.wb_auto != 0;
+        st.exp_auto = raw.exp_auto != 0;
+        st.focus_auto = raw.focus_auto != 0;
+        st
+    }
+
+    pub fn apply_uvc_action(video_dev: &str, action: &str, val: &Json) -> bool {
+        if video_dev.is_empty() || action.is_empty() {
+            return false;
+        }
+        let Ok(c_dev) = CString::new(video_dev) else { return false };
+        let Ok(c_act) = CString::new(action) else { return false };
+        let ival = val.as_int(0) as i32;
+        let bval = val.as_bool(false);
+        unsafe { dvbt_macos_uvc_apply_action(c_dev.as_ptr(), c_act.as_ptr(), ival, bval) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+use mac_cam::{apply_uvc_action, read_uvc_state, xu_transfer};
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+fn xu_transfer(_video_dev: &str, _selector: u8, _buf: &mut [u8], _is_set: bool) -> bool {
+    false
+}
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+fn read_uvc_state(_video_dev: &str) -> UvcState {
+    UvcState::default()
+}
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+fn apply_uvc_action(_video_dev: &str, _action: &str, _val: &Json) -> bool {
+    false
+}
 
 fn send_visca(cfg: &ViscaCfg, payload: &[u8]) -> bool {
     if !cfg.enabled || cfg.host.is_empty() {
@@ -1031,7 +1301,7 @@ pub fn is_obsbot_device(video_dev: &str) -> bool {
     if video_dev.to_ascii_lowercase().contains("obsbot") {
         return true;
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let f = match OpenOptions::new().read(true).write(true).open(video_dev) {
             Ok(f) => f,
@@ -1045,10 +1315,13 @@ pub fn is_obsbot_device(video_dev: &str) -> bool {
     false
 }
 
+static WAKE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
 pub fn ensure_awake(video_dev: &str) -> bool {
     if !is_obsbot_device(video_dev) {
         return false;
     }
+    let _guard = WAKE_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
     let xu = get_xu_status(video_dev);
     if !xu.get("xu_ok").as_bool(false) || !xu.get("awake").as_bool(true) {
         if set_xu_sleep(video_dev, false) {
@@ -1099,11 +1372,19 @@ pub fn get_camera_state(video_dev: &str, visca: &ViscaCfg) -> Json {
     st.set("is_obsbot", obsbot);
     st.set("xu", xu);
     let ctrl_tag = if obsbot {
-        if cfg!(windows) { "OBSBOT XU + DirectShow" } else { "OBSBOT XU + V4L2" }
+        if cfg!(windows) {
+            "OBSBOT XU + DirectShow"
+        } else if cfg!(target_os = "macos") {
+            "OBSBOT XU + IOKit UVC"
+        } else {
+            "OBSBOT XU + V4L2"
+        }
     } else if visca.enabled && !visca.host.is_empty() {
         "VISCA-over-IP"
     } else if cfg!(windows) {
         "UVC PTZ (DirectShow)"
+    } else if cfg!(target_os = "macos") {
+        "UVC PTZ (IOKit)"
     } else {
         "UVC PTZ (V4L2)"
     };
@@ -1139,15 +1420,44 @@ pub fn get_camera_state(video_dev: &str, visca: &ViscaCfg) -> Json {
 }
 
 pub fn apply_camera_action(video_dev: &str, visca: &ViscaCfg, action: &str, value: &Json) -> Json {
+    let _ptz_guard = ptz_lock().lock().unwrap_or_else(|e| e.into_inner());
     let is_xu = matches!(
         action,
         "wake" | "sleep" | "ai_mode" | "track_sport" | "fov" | "hdr" | "face_ae" | "face_focus"
     );
+    let is_ptz_move = matches!(
+        action,
+        "pan_left" | "pan_right" | "tilt_up" | "tilt_down" | "ptz_center"
+    );
     let is_visca_only = matches!(action, "preset_recall" | "preset_set" | "zoom_in" | "zoom_out");
+    let is_obsbot = is_obsbot_device(video_dev);
+
+    // On OBSBOT gimbals, active AI Tracking fights manual PTZ clicks and pulls the camera back
+    // in the opposite direction. Automatically pause AI Tracking once when manual PTZ begins.
+    if is_ptz_move && is_obsbot {
+        let already_stopped = obsbot_ai_stopped()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(video_dev).copied())
+            .unwrap_or(false);
+        if !already_stopped {
+            let stop_val = Json::from("stop");
+            let _ = apply_xu_action(video_dev, "ai_mode", &stop_val);
+            if let Ok(mut m) = obsbot_ai_stopped().lock() {
+                m.insert(video_dev.to_string(), true);
+            }
+        }
+    } else if action == "ai_mode" || action == "wake" || action == "sleep" {
+        ptz_cache_clear(video_dev);
+        if let Ok(mut m) = obsbot_ai_stopped().lock() {
+            let is_stop = action == "ai_mode" && value.as_str("") == "stop";
+            m.insert(video_dev.to_string(), is_stop);
+        }
+    }
 
     let ok = if is_visca_only {
         apply_visca_action(visca, action, value)
-    } else if visca.enabled && !visca.host.is_empty() && !is_obsbot_device(video_dev) {
+    } else if visca.enabled && !visca.host.is_empty() && !is_obsbot {
         apply_visca_action(visca, action, value) || (!is_xu && apply_uvc_action(video_dev, action, value))
     } else if is_xu {
         apply_xu_action(video_dev, action, value) || (visca.enabled && !visca.host.is_empty() && apply_visca_action(visca, action, value))
