@@ -11,9 +11,9 @@ Operates at **`Fs = 1.536 MSPS`** (exact `32 × 48 kSPS = 192 × 8 kSPS`) while 
 - **`rtl/allstar_ctcss_dcs.v`**: Hardware Goertzel CTCSS decoder (all 50 EIA PL tones `67.0–254.1 Hz`, `N = 800` / 100 ms window + band-dominance rejection) & hardware `134.4 bps` DCS Golay(23,12) decoder with zero-crossing CDR and turn-off burst unkey.
 - **`rtl/allstar_dtmf_hw.v`**: Hardware 8-tone ITU-T Q.24 Goertzel DTMF decoder (`N = 205` @ `8 kSPS`, 1 shared DSP48) with twist/harmonic/broadband voice rejection, 16-entry hardware DTMF FIFO, and RF-to-network DTMF audio muting gate.
 - **`rtl/allstar_tone_cw_gen.v`**: Hardware CTCSS TX DDS (with `180°` reverse-burst squelch-tail elimination), DCS TX Golay(23,12) encoder, programmable courtesy tone DDS, and hardware Morse CW ID generator (32-char ASCII buffer, raised-ramp envelope).
-- **`rtl/allstar_fm_mod.v`**: `8 kSPS → 48 kSPS → 1.536 MSPS` NBFM modulator with `3.5 kHz` splatter LPF (flat within `1.1 dB` across `1–3 kHz` voice), `750 µs` pre-emphasis, deviation limiter, and hard zero-leakage PTT mute (`I = 0, Q = 0` when unkeyed).
+- **`rtl/allstar_fm_mod.v`**: `8 kSPS → 48 kSPS → 1.536 MSPS` NBFM modulator with `3.5 kHz` splatter LPF (flat within `1.1 dB` across `1–3 kHz` voice), `750 µs` pre-emphasis, deviation limiter, **16-bit linearly interpolated sin/cos FM NCO** (`-82 dB` SFDR), and hard zero-leakage PTT mute (`I = 0, Q = 0` when unkeyed).
 - **`rtl/allstar_fm_axi.v`**: Top-level AXI4-Lite slave (`0x43C50000`) with dual-clock Gray-pointer 512-deep RX/TX audio FIFOs and RX1/RX2 + TX1/TX2 inline AD9363A splice.
-- **`sw/allstar_audio_dsp.h`**: 8 kSPS biquad audio DSP chain (4th-order `300 Hz` Butterworth RX CTCSS washout HPF `> 55 dB` rejection, post-HPF `750 µs` de-emphasis, `3.0 kHz` voice LPF, matched TX pre-emphasis, and `tanh()` soft limiter).
+- **`sw/allstar_audio_dsp.h`**: 8 kSPS biquad audio DSP chain calibrated to AllStar broadcast levels (`Avg -22 dBFS / Peak -7 dBFS`): 4th-order `275 Hz` Butterworth RX CTCSS washout HPF (`-50 dB` @ `67 Hz` while preserving `300–500 Hz` voice warmth), exact matched `750 µs` de-emphasis & pre-emphasis (`a = 0.8465`), `3.0 kHz` voice LPF, and zero-THD linear peak-envelope limiters.
 
 ### 2. Standalone Native AllStar (IAX2) & EchoLink Daemon (`sw/allstar_daemon.c`)
 Zero-Asterisk static ARM Cortex-A9 NEON daemon (`sw/allstar_daemon_arm`, ~646 KB) with pure-UDP RFC 1035 DNS (zero glibc NSS runtime dependency):
@@ -34,10 +34,10 @@ Zero-Asterisk static ARM Cortex-A9 NEON daemon (`sw/allstar_daemon_arm`, ~646 KB
 
 | Board | Bitstream | Size | SHA-256 | Timing (WNS / WHS / WPWS) | Full Util (LUT / FF / BRAM / DSP) |
 |---|---|---:|---|---|---|
-| **LibreSDR Rev.5** (`xc7z020clg400-2`) | `firmware/allstar_fm.bin` | `2,665,664` B | `f49ae9d6cc5483b8f602192ea2600d6971cfa51a174f7db52b4f289514097575` | `+0.585 ns` / `+0.035 ns` / `+0.264 ns` (`0 / 73,061` failing) | `47.0%` / `26.8%` / `26.4%` / `55.0%` |
-| **PlutoSky R2** (`xc7z020clg400-2`) | `firmware/allstar_fm_plutoskyr2.bin` | `2,653,824` B | `249ab276fcfccbebcb56518ee37ff9518010edd5b42c055cd5fd0e7d8f7519d6` | `+0.100 ns` / `+0.013 ns` / `+0.264 ns` (`0 / 66,837` failing) | `40.9%` / `24.3%` / `26.4%` / `49.5%` |
+| **LibreSDR Rev.5** (`xc7z020clg400-2`) | `firmware/allstar_fm.bin` | `2,726,848` B | `0bb9264970e0a9fbbc97ddfae87b58877e02e839a9630f89367697926abd6296` | `+0.546 ns` / `+0.016 ns` / `+0.264 ns` (`0 / 73,104` failing) | `47.3%` / `26.8%` / `26.4%` / `55.9%` |
+| **PlutoSky R2** (`xc7z020clg400-2`) | `firmware/allstar_fm_plutoskyr2.bin` | `2,690,560` B | `465f99dc8420ff64e2c74d958ec315d412232f63872ff65ff4b7aa22d72d80a4` | `+0.100 ns` / `+0.038 ns` / `+0.264 ns` (`0 / 66,812` failing) | `41.1%` / `24.3%` / `26.4%` / `50.5%` |
 
-- **`allstar_fm_0` Core Footprint**: `11.7%` LUTs, `3.2%` FFs, `0.0%` BRAMs, `19.5%` DSPs
+- **`allstar_fm_0` Core Footprint**: `11.9%` LUTs, `3.2%` FFs, `0.0%` BRAMs, `20.5%` DSPs
 - **PlutoSky R2 Notes**: Preserves the upstream ADF4001 10 MHz reference clock supervisor (re-applied automatically via `/etc/init.d/S22refclk` after zero-reboot hot-swap) and mutes both `TX1` & `TX2` at `-89.75 dB` when idle for always-on PA boards.
 
 ## Verification & RF QA Benchmarks

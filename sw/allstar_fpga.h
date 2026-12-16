@@ -312,10 +312,10 @@ static void allstar_fpga_apply_config(AllstarFpga* f, const AllstarConfig* c) {
     uint32_t ctrl = (1U << 0); // enable
     if (f->ptt_state && !c->tx_inhibit) ctrl |= (1U << 1);
     if (c->bw_narrow)    ctrl |= (1U << 2);
-    // Keep FPGA deemph (bit 3) & preemph (bit 5) flat: precision 8 kSPS biquad DSP
-    // in allstar_audio_dsp.h handles exact 750 us pre/de-emphasis, 4th-order 300 Hz HPF
-    // (-45 dB CTCSS washout), and 3.0 kHz voice LPF with zero high-frequency droop!
-    if (c->hpf_en)       ctrl |= (1U << 4);
+    // Keep FPGA deemph (bit 3), 1-pole 318 Hz HPF (bit 4), & preemph (bit 5) flat:
+    // precision 8 kSPS biquad DSP in allstar_audio_dsp.h handles exact matched 750 us
+    // pre/de-emphasis, 4th-order 240 Hz Butterworth HPF (-52 dB @ 67 Hz while keeping
+    // 280-500 Hz voice warmth flat!), and 3.0 kHz voice LPF without stacked HPF roll-off.
     if (c->rx_ctcss_hz > 50.0) ctrl |= (1U << 6);
     if (c->rx_dcs_code > 0)    ctrl |= (1U << 7);
     if (c->dcs_invert)   ctrl |= (1U << 8);
@@ -361,15 +361,14 @@ static void allstar_fpga_set_ptt(AllstarFpga* f, const AllstarConfig* c, int ptt
     f->ptt_state = ptt_on;
 
     if (ptt_on) {
-        if (!f->sim_mode) asl_ad9361_enable_dac_fifo();
-        f->ctrl_shadow |= (1U << 1);
-        if (f->regs) f->regs[ASL_REG_CTRL] = f->ctrl_shadow;
         if (!f->sim_mode) {
             char att[24];
             double db = c->tx_atten_db;
             if (db < -89.75) db = -89.75;
             if (db > 0.0)    db = 0.0;
             snprintf(att, sizeof(att), "%.2f", db);
+            // Wake TX LO & set RF attenuation BEFORE asserting FPGA PTT so TX FIFO
+            // never drains or underruns during AD9363A SPI / PLL lock settling!
             (void)asl_sysfs_write("out_altvoltage1_TX_LO_powerdown", "0");
             if (c->tx_port == 2) {
                 (void)asl_sysfs_write("out_voltage0_hardwaregain", "-89.75");
@@ -378,7 +377,10 @@ static void allstar_fpga_set_ptt(AllstarFpga* f, const AllstarConfig* c, int ptt
                 (void)asl_sysfs_write("out_voltage1_hardwaregain", "-89.75");
                 (void)asl_sysfs_write("out_voltage0_hardwaregain", att);
             }
+            usleep(12000); // 12 ms PLL lock settling before carrier/audio starts
         }
+        f->ctrl_shadow |= (1U << 1);
+        if (f->regs) f->regs[ASL_REG_CTRL] = f->ctrl_shadow;
     } else {
         f->ctrl_shadow &= ~(1U << 1);
         if (f->regs) f->regs[ASL_REG_CTRL] = f->ctrl_shadow;

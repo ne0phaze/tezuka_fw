@@ -67,6 +67,8 @@ typedef struct {
     int16_t*        parrot_buf;
     int             parrot_len;
     int             parrot_pos;
+    int             parrot_prekey_done;
+    uint16_t        parrot_tx_underrun_start;
 
     // PTT / TOT / Hang / CW ID timers
     time_t          tx_start_ts;
@@ -319,13 +321,30 @@ static void allstar_exec_dtmf_locked(AllstarDaemon* d, const char* source, const
     snprintf(d->status_msg, sizeof(d->status_msg), "%.127s", msg);
 }
 
+static void asl_write_wav_8k(const char* path, const int16_t* pcm, int n) {
+    if (!path || !*path || !pcm || n <= 0) return;
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    uint32_t data_sz = (uint32_t)n * 2U;
+    uint32_t riff_sz = 36U + data_sz;
+    uint32_t sr = 8000U, br = 16000U, fmt_sz = 16U;
+    uint16_t pcm_fmt = 1U, ch = 1U, align = 2U, bps = 16U;
+    fwrite("RIFF", 1, 4, f); fwrite(&riff_sz, 4, 1, f); fwrite("WAVE", 1, 4, f);
+    fwrite("fmt ", 1, 4, f); fwrite(&fmt_sz, 4, 1, f); fwrite(&pcm_fmt, 2, 1, f);
+    fwrite(&ch, 2, 1, f); fwrite(&sr, 4, 1, f); fwrite(&br, 4, 1, f);
+    fwrite(&align, 2, 1, f); fwrite(&bps, 2, 1, f);
+    fwrite("data", 1, 4, f); fwrite(&data_sz, 4, 1, f);
+    fwrite(pcm, 2, (size_t)n, f);
+    fclose(f);
+}
+
 // ----------------------------------------------------------------------------
 // Real-Time DSP / Audio / PTT / DTMF Worker Thread (10 ms tick = 80 samples)
 // ----------------------------------------------------------------------------
 static void* allstar_dsp_thread(void* arg) {
     AllstarDaemon* d = (AllstarDaemon*)arg;
     int16_t rx_pcm[240];
-    int16_t tx_pcm[240];
+    int16_t tx_pcm[384];
     int rx_accum = 0;
 
     while (!g_stop) {
@@ -403,11 +422,28 @@ static void* allstar_dsp_thread(void* arg) {
         if (!rx_blanked && d->prev_cor && !eff_cor) {
             if (d->parrot_recording && d->parrot_len > 1200) {
                 // Trim 50 ms head & tail squelch transient and wait 220 ms for HT TX->RX turnaround
-                d->parrot_recording = 0;
-                d->parrot_playing   = 1;
-                d->parrot_pos       = 400;
-                d->parrot_len      -= 400;
-                d->parrot_due_ms    = now_ms + 220;
+                d->parrot_recording   = 0;
+                d->parrot_playing     = 1;
+                d->parrot_prekey_done = 0;
+                d->parrot_pos         = 400;
+                d->parrot_len        -= 400;
+                d->parrot_due_ms      = now_ms + 220;
+                // Compute RMS & peak stats (and optionally dump WAV for bench audio inspection)
+                int pcnt = d->parrot_len - d->parrot_pos;
+                if (pcnt > 0 && d->parrot_buf) {
+                    double acc = 0.0; int pk = 0;
+                    for (int i = 0; i < pcnt; ++i) {
+                        int v = d->parrot_buf[d->parrot_pos + i];
+                        int av = v < 0 ? -v : v;
+                        if (av > pk) pk = av;
+                        acc += (double)v * (double)v;
+                    }
+                    double rms = sqrt(acc / (double)pcnt);
+                    fprintf(stderr, "allstar: parrot RX %.2fs (%d smp) rms=%.0f peak=%d (%.1f dBFS)\n",
+                            pcnt / 8000.0, pcnt, rms, pk, 20.0 * log10(fmax(1.0, rms) / 32768.0));
+                    const char* dump_path = getenv("ALLSTAR_DUMP_PARROT");
+                    if (dump_path && *dump_path) asl_write_wav_8k(dump_path, d->parrot_buf + d->parrot_pos, pcnt);
+                }
             } else if (d->parrot_recording) {
                 d->parrot_recording = 0;
                 d->parrot_len       = 0;
@@ -418,39 +454,52 @@ static void* allstar_dsp_thread(void* arg) {
         }
         d->prev_cor = eff_cor;
 
-        // 4. TX Audio Pump (240-sample / 30 ms FPGA FIFO watermark -> zero underruns / zero 100 Hz buzz!)
+        // 4. TX Audio Pump (380-sample / 47.5 ms FPGA FIFO watermark -> zero underruns / zero clicks!)
         int want_tx = 0;
-        int tx_fill_room = 240 - d->hw_st.tx_fifo_lvl;
+        int tx_fill_room = 380 - d->hw_st.tx_fifo_lvl;
         if (tx_fill_room < 0) tx_fill_room = 0;
-        if (tx_fill_room > 240) tx_fill_room = 240;
+        if (tx_fill_room > 380) tx_fill_room = 380;
 
         if (d->parrot_playing && d->parrot_buf) {
             if ((int32_t)(now_ms - d->parrot_due_ms) >= 0) {
-                int rem = d->parrot_len - d->parrot_pos;
-                if (rem > 0) {
-                    int chunk = (rem < tx_fill_room) ? rem : tx_fill_room;
-                    if (chunk > 0) {
-                        int16_t tx_proc[240];
-                        allstar_audio_dsp_tx(&d->adsp, d->parrot_buf + d->parrot_pos, tx_proc, chunk,
-                                             d->cfg.tx_audio_gain, d->cfg.hpf_en, d->cfg.preemph_en);
-                        allstar_fpga_push_tx_audio(&d->fpga, tx_proc, chunk, 1.0);
-                        d->parrot_pos += chunk;
-                    }
-                    want_tx = 1;
-                    d->last_tx_audio_ms = now_ms;
-                } else if (d->hw_st.tx_fifo_lvl > 0) {
+                if (!d->parrot_prekey_done) {
+                    // Key TX LO first & prime 40 ms clean carrier lead-in so HT CTCSS opens smoothly
+                    static const int16_t zeros[320] = {0};
+                    allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
+                    allstar_fpga_push_tx_audio(&d->fpga, zeros, 320, 1.0);
+                    d->parrot_prekey_done = 1;
+                    d->parrot_tx_underrun_start = d->hw_st.tx_underruns;
                     want_tx = 1;
                     d->last_tx_audio_ms = now_ms;
                 } else {
-                    d->parrot_playing = 0;
-                    allstar_audio_dsp_reset_tx(&d->adsp);
+                    int rem = d->parrot_len - d->parrot_pos;
+                    if (rem > 0) {
+                        int chunk = (rem < tx_fill_room) ? rem : tx_fill_room;
+                        if (chunk > 0) {
+                            int16_t tx_proc[384];
+                            allstar_audio_dsp_tx(&d->adsp, d->parrot_buf + d->parrot_pos, tx_proc, chunk,
+                                                 d->cfg.tx_audio_gain, d->cfg.hpf_en, d->cfg.preemph_en);
+                            allstar_fpga_push_tx_audio(&d->fpga, tx_proc, chunk, 1.0);
+                            d->parrot_pos += chunk;
+                        }
+                        want_tx = 1;
+                        d->last_tx_audio_ms = now_ms;
+                    } else if (d->hw_st.tx_fifo_lvl > 0) {
+                        want_tx = 1;
+                        d->last_tx_audio_ms = now_ms;
+                    } else {
+                        uint16_t ur_delta = (uint16_t)(d->hw_st.tx_underruns - d->parrot_tx_underrun_start);
+                        fprintf(stderr, "allstar: parrot TX done (tx_underruns_delta=%u)\n", (unsigned)ur_delta);
+                        d->parrot_playing = 0;
+                        allstar_audio_dsp_reset_tx(&d->adsp);
+                    }
                 }
             }
         } else if (!eff_cor) {
             // Simplex priority: only transmit remote network audio when local HT is not transmitting!
             int got_tx = (tx_fill_room > 0) ? allstar_net_mix_rx_audio(&d->net, tx_pcm, tx_fill_room) : 0;
             if (got_tx > 0) {
-                int16_t tx_proc[240];
+                int16_t tx_proc[384];
                 allstar_audio_dsp_tx(&d->adsp, tx_pcm, tx_proc, got_tx,
                                      d->cfg.tx_audio_gain, d->cfg.hpf_en, d->cfg.preemph_en);
                 allstar_fpga_push_tx_audio(&d->fpga, tx_proc, got_tx, 1.0);

@@ -197,6 +197,13 @@ fi
 grep -q 'set_dvbt_rx_synth_options' "$PRJ_TCL" || { echo "ERROR: failed to patch system_project.tcl" >&2; exit 1; }
 
 # 3. Build (skip the upstream 'install' target: it copies to a hard-coded path)
+# Purge cached OOC checkpoints for our custom module_reference cores (Vivado ipcache
+# hashes only the top-level module file, not Verilog submodules like allstar_fm_mod.v!).
+IPCACHE_DIR="$MAIA_DIR/maia-hdl/adi-hdl/ipcache"
+if [ -d "$IPCACHE_DIR" ]; then
+    find "$IPCACHE_DIR" -maxdepth 5 -type f \( -name "system_allstar_*" -o -name "system_dvbt_*" \) \
+        -exec dirname {} \; 2>/dev/null | sort -u | xargs -r rm -rf
+fi
 # PROJECT_NAME must come from the environment: ADI's project-xilinx.mk moves
 # the project into a renamed subdirectory for make command-line variables.
 # The .xsa target depends on ip_cores (Amaranth IP) and the ADI libraries.

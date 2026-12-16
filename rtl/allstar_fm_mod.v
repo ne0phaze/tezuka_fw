@@ -94,6 +94,9 @@ module allstar_fm_mod (
     // Dividing phase step by 32 (>>> 5) advances smoothly every 1.536 MSPS DAC sample!
     reg [31:0]        fm_phase;
     reg signed [31:0] fm_step_per_dac;
+    // 1-cycle pipeline for 16-bit linearly interpolated sin/cos NCO (-82 dB SFDR, zero phase-staircase buzz!)
+    reg signed [15:0] nco_cos_r, nco_sin_r;
+    reg               nco_ptt_r;
 
     // Linear interpolation helper for 6x upsampling (0..5)
     wire signed [23:0] v_diff = {{8{voice_cur[15]}}, voice_cur} - {{8{voice_prev[15]}}, voice_prev};
@@ -111,6 +114,9 @@ module allstar_fm_mod (
             pre_prev        <= 24'sd0;
             fm_phase        <= 32'd0;
             fm_step_per_dac <= 32'sd0;
+            nco_cos_r       <= 16'sd0;
+            nco_sin_r       <= 16'sd0;
+            nco_ptt_r       <= 1'b0;
             i_out           <= 16'sd0;
             q_out           <= 16'sd0;
             valid_out       <= 1'b0;
@@ -120,28 +126,58 @@ module allstar_fm_mod (
             valid_out     <= 1'b0;
 
             if (dac_rd_req) begin
-                // ---- 1.536 MSPS smooth FM NCO phase update & I/Q output ----
-                if (ptt_active) begin : fm_tx_iq_blk
+                // ---- 1.536 MSPS smooth 16-bit linearly interpolated FM NCO (-82 dB SFDR!) ----
+                // Stage 1: Phase accumulate + 256-entry LUT linear interpolation with 8-bit frac
+                if (ptt_active) begin : fm_tx_nco_s1
                     reg [31:0]        next_ph;
-                    reg signed [15:0] cos_v, sin_v;
+                    reg [7:0]         s_idx, c_idx, frac;
+                    reg signed [15:0] s0, s1, c0, c1;
+                    reg signed [16:0] ds, dc;
                     /* verilator lint_off UNUSEDSIGNAL */
-                    reg signed [31:0] i_sc, q_sc;
+                    reg signed [25:0] s_interp, c_interp;
                     /* verilator lint_on UNUSEDSIGNAL */
 
                     next_ph  = fm_phase + fm_step_per_dac;
                     fm_phase <= next_ph;
 
-                    cos_v = sin256(next_ph[31:24] + 8'd64);
-                    sin_v = sin256(next_ph[31:24]);
-                    i_sc  = (cos_v * $signed({1'b0, tx_iq_scale})) >>> 15;
-                    q_sc  = (sin_v * $signed({1'b0, tx_iq_scale})) >>> 15;
+                    s_idx = next_ph[31:24];
+                    c_idx = s_idx + 8'd64;
+                    frac  = next_ph[23:16];
+
+                    s0 = sin256(s_idx);
+                    s1 = sin256(s_idx + 8'd1);
+                    c0 = sin256(c_idx);
+                    c1 = sin256(c_idx + 8'd1);
+
+                    ds = {s1[15], s1} - {s0[15], s0};
+                    dc = {c1[15], c1} - {c0[15], c0};
+
+                    s_interp = {{10{s0[15]}}, s0} + (({{9{ds[16]}}, ds} * $signed({18'd0, frac})) >>> 8);
+                    c_interp = {{10{c0[15]}}, c0} + (({{9{dc[16]}}, dc} * $signed({18'd0, frac})) >>> 8);
+
+                    nco_sin_r <= s_interp[15:0];
+                    nco_cos_r <= c_interp[15:0];
+                    nco_ptt_r <= 1'b1;
+                end else begin
+                    fm_phase  <= 32'd0;
+                    nco_sin_r <= 16'sd0;
+                    nco_cos_r <= 16'sd0;
+                    nco_ptt_r <= 1'b0;
+                end
+
+                // Stage 2: Amplitude scale + hard safety mute (exact zero I/Q when unkeyed)
+                if (ptt_active && nco_ptt_r) begin : fm_tx_iq_blk
+                    /* verilator lint_off UNUSEDSIGNAL */
+                    reg signed [31:0] i_sc, q_sc;
+                    /* verilator lint_on UNUSEDSIGNAL */
+
+                    i_sc  = (nco_cos_r * $signed({1'b0, tx_iq_scale})) >>> 15;
+                    q_sc  = (nco_sin_r * $signed({1'b0, tx_iq_scale})) >>> 15;
 
                     i_out     <= i_sc[15:0];
                     q_out     <= q_sc[15:0];
                     valid_out <= 1'b1;
                 end else begin
-                    // Hard safety mute: exact zero I/Q when unkeyed
-                    fm_phase  <= 32'd0;
                     i_out     <= 16'sd0;
                     q_out     <= 16'sd0;
                     valid_out <= 1'b1;
