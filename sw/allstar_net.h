@@ -695,32 +695,33 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
     }
 }
 
-// Mix up to nsamples of incoming peer audio into dst; returns 1 if any peer contributed audio
+// Mix up to nsamples of incoming peer audio into dst; returns actual sample count (0 if none)
 static int allstar_net_mix_rx_audio(AllstarNet* net, int16_t* dst, int nsamples) {
-    int32_t acc[160];
-    if (nsamples > 160) nsamples = 160;
+    int32_t acc[240];
+    if (nsamples <= 0) return 0;
+    if (nsamples > 240) nsamples = 240;
     memset(acc, 0, sizeof(int32_t) * (size_t)nsamples);
-    int any = 0;
+    int max_take = 0;
     for (int i = 0; i < ASL_MAX_PEERS; ++i) {
         AllstarPeer* p = &net->peers[i];
         if (!p->active) continue;
         int avail = (p->rx_head - p->rx_tail + 640) % 640;
         if (avail <= 0) continue;
-        any = 1;
         int take = (avail < nsamples) ? avail : nsamples;
+        if (take > max_take) max_take = take;
         for (int k = 0; k < take; ++k) {
             acc[k] += (int32_t)p->rx_buf[p->rx_tail];
             p->rx_tail = (p->rx_tail + 1) % 640;
         }
     }
-    if (!any) return 0;
-    for (int k = 0; k < nsamples; ++k) {
+    if (max_take <= 0) return 0;
+    for (int k = 0; k < max_take; ++k) {
         int32_t v = acc[k];
         if (v > 32767) v = 32767;
         if (v < -32768) v = -32768;
         dst[k] = (int16_t)v;
     }
-    return 1;
+    return max_take;
 }
 
 #endif // ALLSTAR_NET_H

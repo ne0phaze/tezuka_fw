@@ -74,6 +74,7 @@ typedef struct {
     int             prev_cor;
     int             courtesy_pending;
     uint32_t        courtesy_due_ms;
+    uint32_t        parrot_due_ms;
     uint32_t        tx_hold_until_ms;
     uint32_t        rx_blank_until_ms;
     char            status_msg[128];
@@ -321,12 +322,12 @@ static void allstar_exec_dtmf_locked(AllstarDaemon* d, const char* source, const
 // ----------------------------------------------------------------------------
 static void* allstar_dsp_thread(void* arg) {
     AllstarDaemon* d = (AllstarDaemon*)arg;
-    int16_t rx_pcm[160];
-    int16_t tx_pcm[160];
+    int16_t rx_pcm[240];
+    int16_t tx_pcm[240];
     int rx_accum = 0;
 
     while (!g_stop) {
-        usleep(10000); // 10 ms tick
+        usleep(5000); // 5 ms tick (40 samples @ 8 kSPS -> smooth zero-underrun FIFO pumping)
         pthread_mutex_lock(&d->lock);
         uint32_t now_ms = asl_now_ms();
         time_t now = time(NULL);
@@ -396,10 +397,16 @@ static void* allstar_dsp_thread(void* arg) {
 
         // Detect HT unkey (COR falling edge, never triggered by our own TX!)
         if (!rx_blanked && d->prev_cor && !eff_cor) {
-            if (d->parrot_recording && d->parrot_len > 800) {
+            if (d->parrot_recording && d->parrot_len > 1200) {
+                // Trim 50 ms head & tail squelch transient and wait 220 ms for HT TX->RX turnaround
                 d->parrot_recording = 0;
                 d->parrot_playing   = 1;
-                d->parrot_pos       = 0;
+                d->parrot_pos       = 400;
+                d->parrot_len      -= 400;
+                d->parrot_due_ms    = now_ms + 220;
+            } else if (d->parrot_recording) {
+                d->parrot_recording = 0;
+                d->parrot_len       = 0;
             } else if (d->cfg.courtesy_en) {
                 d->courtesy_pending = 1;
                 d->courtesy_due_ms  = now_ms + 120;
@@ -407,23 +414,38 @@ static void* allstar_dsp_thread(void* arg) {
         }
         d->prev_cor = eff_cor;
 
-        // 4. TX Audio Pump (Parrot playback OR AllStar/EchoLink mixed audio) + Simplex PTT Logic
+        // 4. TX Audio Pump (240-sample / 30 ms FPGA FIFO watermark -> zero underruns / zero 100 Hz buzz!)
         int want_tx = 0;
+        int tx_fill_room = 240 - d->hw_st.tx_fifo_lvl;
+        if (tx_fill_room < 0) tx_fill_room = 0;
+        if (tx_fill_room > 240) tx_fill_room = 240;
+
         if (d->parrot_playing && d->parrot_buf) {
-            int rem = d->parrot_len - d->parrot_pos;
-            int chunk = (rem > 80) ? 80 : rem;
-            if (chunk > 0) {
-                allstar_fpga_push_tx_audio(&d->fpga, d->parrot_buf + d->parrot_pos, chunk, d->cfg.tx_audio_gain);
-                d->parrot_pos += chunk;
-                want_tx = 1;
-                d->last_tx_audio_ms = now_ms;
-            } else {
-                d->parrot_playing = 0;
+            if ((int32_t)(now_ms - d->parrot_due_ms) >= 0) {
+                int rem = d->parrot_len - d->parrot_pos;
+                if (rem > 0) {
+                    int chunk = (rem < tx_fill_room) ? rem : tx_fill_room;
+                    if (chunk > 0) {
+                        allstar_fpga_push_tx_audio(&d->fpga, d->parrot_buf + d->parrot_pos, chunk, d->cfg.tx_audio_gain);
+                        d->parrot_pos += chunk;
+                    }
+                    want_tx = 1;
+                    d->last_tx_audio_ms = now_ms;
+                } else if (d->hw_st.tx_fifo_lvl > 0) {
+                    want_tx = 1;
+                    d->last_tx_audio_ms = now_ms;
+                } else {
+                    d->parrot_playing = 0;
+                }
             }
         } else if (!eff_cor) {
             // Simplex priority: only transmit remote network audio when local HT is not transmitting!
-            if (allstar_net_mix_rx_audio(&d->net, tx_pcm, 80)) {
-                allstar_fpga_push_tx_audio(&d->fpga, tx_pcm, 80, d->cfg.tx_audio_gain);
+            int got_tx = (tx_fill_room > 0) ? allstar_net_mix_rx_audio(&d->net, tx_pcm, tx_fill_room) : 0;
+            if (got_tx > 0) {
+                allstar_fpga_push_tx_audio(&d->fpga, tx_pcm, got_tx, d->cfg.tx_audio_gain);
+                want_tx = 1;
+                d->last_tx_audio_ms = now_ms;
+            } else if (d->fpga.ptt_state && d->hw_st.tx_fifo_lvl > 0) {
                 want_tx = 1;
                 d->last_tx_audio_ms = now_ms;
             }
@@ -598,7 +620,8 @@ static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
         d->hw_st.dcs_lock ? "true" : "false", d->hw_st.dtmf_active ? "true" : "false",
         d->hw_st.cw_busy ? "true" : "false", d->hw_st.beep_busy ? "true" : "false",
         d->tot_tripped ? "true" : "false", (d->parrot_armed || d->parrot_recording) ? "true" : "false",
-        d->hw_st.rssi_raw, d->hw_st.rssi_dbm, d->hw_st.noise_raw, d->hw_st.peak_dev_khz,
+        d->hw_st.rssi_raw, d->hw_st.rssi_dbm, d->hw_st.noise_raw,
+        (d->hw_st.sql_open || d->hw_st.ptt_active) ? d->hw_st.peak_dev_khz : 0.0,
         d->hw_st.rx_fifo_lvl, d->hw_st.tx_fifo_lvl, d->hw_st.tx_underruns,
         d->cfg.allstar_enabled ? "true" : "false", e_node, e_cs,
         d->net.iax_registered ? "true" : "false", e_iax,

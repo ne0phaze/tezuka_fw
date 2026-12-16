@@ -367,8 +367,8 @@ static void allstar_config_defaults(AllstarConfig* c) {
     c->bench_allow_oob    = 0;
 
     snprintf(c->sql_mode, sizeof(c->sql_mode), "ctcss");
-    c->rssi_open_th       = 1200;
-    c->rssi_close_th      = 800;
+    c->rssi_open_th       = 250;
+    c->rssi_close_th      = 150;
     c->noise_open_th      = 2800;
     c->noise_close_th     = 4200;
     c->rx_ctcss_hz        = 100.0;
