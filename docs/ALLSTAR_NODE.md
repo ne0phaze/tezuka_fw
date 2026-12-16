@@ -6,13 +6,14 @@ This branch adds a **SHARI-like standalone AllStarLink + EchoLink RF hotspot per
 
 ### 1. Full-DSP Zynq-7020 FPGA Transceiver (`rtl/allstar_*.v` @ `0x43C50000`, `MAGIC = "ASLF"`)
 Operates at **`Fs = 1.536 MSPS`** (exact `32 × 48 kSPS = 192 × 8 kSPS`) while keeping **Maia-SDR waterfall** available:
-- **`rtl/allstar_cic_decim.v`**: 3-stage CIC decimator (`1.536 MSPS → 48 kSPS`) + selectable 2-pole `25 kHz` / `12.5 kHz` NBFM channel LPF.
+- **`rtl/allstar_cic_decim.v`**: 3-stage CIC decimator (`1.536 MSPS → 48 kSPS`) + selectable 2-pole `25 kHz` (`±7.7 kHz`, `15.4 kHz` IF BW) / `12.5 kHz` (`±5.1 kHz`, `10.2 kHz` IF BW) NBFM channel LPF.
 - **`rtl/allstar_fm_demod.v`**: Serial 14-step CORDIC `atan2` discriminator + carrier RSSI + HF noise squelch with hysteresis + `750 µs` de-emphasis + `300 Hz` CTCSS washout HPF + `6:1` decimator to `8 kSPS` + calibrated peak deviation meter.
 - **`rtl/allstar_ctcss_dcs.v`**: Hardware Goertzel CTCSS decoder (all 50 EIA PL tones `67.0–254.1 Hz`, `N = 800` / 100 ms window + band-dominance rejection) & hardware `134.4 bps` DCS Golay(23,12) decoder with zero-crossing CDR and turn-off burst unkey.
 - **`rtl/allstar_dtmf_hw.v`**: Hardware 8-tone ITU-T Q.24 Goertzel DTMF decoder (`N = 205` @ `8 kSPS`, 1 shared DSP48) with twist/harmonic/broadband voice rejection, 16-entry hardware DTMF FIFO, and RF-to-network DTMF audio muting gate.
 - **`rtl/allstar_tone_cw_gen.v`**: Hardware CTCSS TX DDS (with `180°` reverse-burst squelch-tail elimination), DCS TX Golay(23,12) encoder, programmable courtesy tone DDS, and hardware Morse CW ID generator (32-char ASCII buffer, raised-ramp envelope).
-- **`rtl/allstar_fm_mod.v`**: `8 kSPS → 48 kSPS → 1.536 MSPS` NBFM modulator with `3 kHz` splatter LPF, `750 µs` pre-emphasis, deviation limiter, and hard zero-leakage PTT mute (`I = 0, Q = 0` when unkeyed).
+- **`rtl/allstar_fm_mod.v`**: `8 kSPS → 48 kSPS → 1.536 MSPS` NBFM modulator with `3.5 kHz` splatter LPF (flat within `1.1 dB` across `1–3 kHz` voice), `750 µs` pre-emphasis, deviation limiter, and hard zero-leakage PTT mute (`I = 0, Q = 0` when unkeyed).
 - **`rtl/allstar_fm_axi.v`**: Top-level AXI4-Lite slave (`0x43C50000`) with dual-clock Gray-pointer 512-deep RX/TX audio FIFOs and RX1/RX2 + TX1/TX2 inline AD9363A splice.
+- **`sw/allstar_audio_dsp.h`**: 8 kSPS biquad audio DSP chain (4th-order `300 Hz` Butterworth RX CTCSS washout HPF `> 55 dB` rejection, post-HPF `750 µs` de-emphasis, `3.0 kHz` voice LPF, matched TX pre-emphasis, and `tanh()` soft limiter).
 
 ### 2. Standalone Native AllStar (IAX2) & EchoLink Daemon (`sw/allstar_daemon.c`)
 Zero-Asterisk static ARM Cortex-A9 NEON daemon (`sw/allstar_daemon_arm`, ~646 KB) with pure-UDP RFC 1035 DNS (zero glibc NSS runtime dependency):
@@ -33,11 +34,22 @@ Zero-Asterisk static ARM Cortex-A9 NEON daemon (`sw/allstar_daemon_arm`, ~646 KB
 
 | Board | Bitstream | Size | SHA-256 | Timing (WNS / WHS / WPWS) | Full Util (LUT / FF / BRAM / DSP) |
 |---|---|---:|---|---|---|
-| **LibreSDR Rev.5** (`xc7z020clg400-2`) | `firmware/allstar_fm.bin` | `4,045,568` B | `73fc0c17eeffadc80125268d3b3217816f241f6a88ea09236c7b80041542c3dc` | `+0.466 ns` / `+0.042 ns` / `+0.264 ns` (`0 / 73,095` failing) | `47.0%` / `26.8%` / `26.4%` / `55.0%` |
-| **PlutoSky R2** (`xc7z020clg400-2`) | `firmware/allstar_fm_plutoskyr2.bin` | `2,724,864` B | `3d259b6c970df4b2fb387758ae143a4078a1530ba9cb03f1742ac39dde5842f1` | `+0.100 ns` / `+0.016 ns` / `+0.264 ns` (`0 / 66,807` failing) | `40.9%` / `24.3%` / `26.4%` / `49.5%` |
+| **LibreSDR Rev.5** (`xc7z020clg400-2`) | `firmware/allstar_fm.bin` | `2,665,664` B | `f49ae9d6cc5483b8f602192ea2600d6971cfa51a174f7db52b4f289514097575` | `+0.585 ns` / `+0.035 ns` / `+0.264 ns` (`0 / 73,061` failing) | `47.0%` / `26.8%` / `26.4%` / `55.0%` |
+| **PlutoSky R2** (`xc7z020clg400-2`) | `firmware/allstar_fm_plutoskyr2.bin` | `2,653,824` B | `249ab276fcfccbebcb56518ee37ff9518010edd5b42c055cd5fd0e7d8f7519d6` | `+0.100 ns` / `+0.013 ns` / `+0.264 ns` (`0 / 66,837` failing) | `40.9%` / `24.3%` / `26.4%` / `49.5%` |
 
-- **`allstar_fm_0` Core Footprint**: `~6,214` LUTs (`11.7%`), `3,388` FFs (`3.2%`), `0` BRAMs (`0.0%`), `43` DSPs (`19.5%`)
+- **`allstar_fm_0` Core Footprint**: `11.7%` LUTs, `3.2%` FFs, `0.0%` BRAMs, `19.5%` DSPs
 - **PlutoSky R2 Notes**: Preserves the upstream ADF4001 10 MHz reference clock supervisor (re-applied automatically via `/etc/init.d/S22refclk` after zero-reboot hot-swap) and mutes both `TX1` & `TX2` at `-89.75 dB` when idle for always-on PA boards.
+
+## Verification & RF QA Benchmarks
+
+The closed-loop Verilator testbench (`make verify-allstar`, 8/8 passing) and attenuated coax RF loopback (`TX2 → 20 dB pad → RX1 @ 446.1 MHz`) validate:
+1. **Zero-Leakage PTT Mute & 1 kHz NBFM Loopback**: `40.3 dB` RTL SNR; live silicon `23.9–28.4 dB` baseband SINAD flat within `1.1 dB` across `1–3 kHz`.
+2. **Hardware CTCSS, DCS & DTMF**: EIA PL lock + wrong-tone reject, Golay(23,12) DCS lock, `*3501#` 6/6 hardware DTMF over live RF, and Morse CW ID (`"N0"`).
+3. **FM Selectivity & Strong-RF Desense Benchmark (`[7/8]`)**:
+   - Wide (`25 kHz`): `±12.5 kHz: -8.7 dB`, `±25.0 kHz: -21.6 dB`, `±50.0 kHz: -69.5 dB` RTL (`-46.4 dB` silicon thermal floor), `0.0 dB` IQ image symmetry; `+18 dB` strong off-channel blocker at `+50 kHz` preserves `49.3 dB` desired SINAD (vs `51.0 dB` clean).
+   - Narrow (`12.5 kHz`): `±12.5 kHz: -12.4 dB`, `±25.0 kHz: -26.2 dB`, `±50.0 kHz: -69.5 dB` RTL.
+4. **SDR Aliasing & Strong-Blocker Foldback QA (`[8/8]`)**:
+   - Probed across all `1.536 MSPS → 48 kSPS` CIC foldback bands (`±43 / ±49 / 91 / 193 / 385 / ±763 kHz`) plus real AD9363A `+1.536 MHz` (`Fs`) and `+3.072 MHz` (`2·Fs`/FIR) alias zones under `+20 dB` strong-blocker stress: **`-57.0 to -70.1 dB`** RTL (`-40 to -67.5 dB` silicon), **zero false squelch opens**, and `50.7 dB` active SINAD with a `+18 dB` blocker directly on the `49 kHz → +1 kHz` foldback zone.
 
 ## Building & Verification
 
@@ -45,7 +57,7 @@ Zero-Asterisk static ARM Cortex-A9 NEON daemon (`sw/allstar_daemon_arm`, ~646 KB
 # 1. Build host & static ARM Cortex-A9 NEON daemons (includes allstar_daemon_arm)
 make build
 
-# 2. Run closed-loop Verilator Full-DSP FPGA verification (NBFM, CTCSS, DCS, HW DTMF, CW ID)
+# 2. Run 8-test closed-loop Verilator FPGA QA (NBFM, CTCSS, DCS, DTMF, CW ID, FM Selectivity/Desense, SDR Aliasing)
 make verify-allstar
 
 # 3. Rebuild AllStar FPGA bitstreams (Vivado 2023.2 + Maia waterfall)

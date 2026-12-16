@@ -9,6 +9,8 @@
 //   4. Hardware DCS Golay(23,12) encode -> decode lock
 //   5. Hardware 8-Tone Goertzel DTMF decoder across "*3501#" over FM RF loopback
 //   6. Hardware Morse CW ID engine ("N0") generation & RX audio recovery
+//   7. FM Selectivity & Strong-RF Desense Rejection Benchmark (25 kHz & 12.5 kHz)
+//   8. SDR Aliasing & Strong-Blocker Foldback QA across 1.536 MSPS Nyquist span
 // ============================================================================
 #include <cmath>
 #include <cstdint>
@@ -163,7 +165,70 @@ struct SimHarness {
             if (dtmf_out) dtmf_out->push_back(DMAP[d & 0xFU]);
         }
     }
+
+    // Drive external 1.536 MSPS IQ samples directly into rx1_i_in / rx1_q_in (loopback=0)
+    // and optionally collect 8 kSPS demodulated RX audio samples.
+    void run_rx1_iq_block(int n_audio_samples,
+                          double desired_amp, double desired_dev_hz, double desired_audio_hz,
+                          double blocker_amp, double blocker_off_hz, double blocker_dev_hz,
+                          std::vector<int16_t>* rx_out) {
+        const double fs = 1536000.0;
+        double ph_d = 0.0, ph_b = 0.0;
+        for (int a = 0; a < n_audio_samples; ++a) {
+            for (int k = 0; k < 192; ++k) {
+                double t = ((double)a * 192.0 + (double)k) / fs;
+                double di = 0.0, dq = 0.0;
+                if (desired_amp > 0.0) {
+                    double fm_d = desired_dev_hz * std::sin(2.0 * PI * desired_audio_hz * t);
+                    ph_d += 2.0 * PI * fm_d / fs;
+                    di += desired_amp * std::cos(ph_d);
+                    dq += desired_amp * std::sin(ph_d);
+                }
+                if (blocker_amp > 0.0) {
+                    double fm_b = blocker_off_hz + blocker_dev_hz * std::sin(2.0 * PI * 400.0 * t);
+                    ph_b += 2.0 * PI * fm_b / fs;
+                    di += blocker_amp * std::cos(ph_b);
+                    dq += blocker_amp * std::sin(ph_b);
+                }
+                int32_t qi = (int32_t)llround(di);
+                int32_t qq = (int32_t)llround(dq);
+                if (qi >  32767) qi =  32767;
+                if (qi < -32768) qi = -32768;
+                if (qq >  32767) qq =  32767;
+                if (qq < -32768) qq = -32768;
+                top.rx1_i_in = (uint16_t)(int16_t)qi;
+                top.rx1_q_in = (uint16_t)(int16_t)qq;
+                top.rx_strobe_in = 1;
+                tick_iq(1);
+            }
+            if (rx_out) {
+                for (int r = 0; r < 4; ++r) {
+                    uint32_t v = axi_read(REG_RX_AUDIO);
+                    if (!(v & (1U << 16))) break;
+                    rx_out->push_back((int16_t)(v & 0xFFFFU));
+                }
+            }
+        }
+        top.rx1_i_in = 0;
+        top.rx1_q_in = 0;
+    }
 };
+
+static double measure_tone_sinad_db(const std::vector<int16_t>& pcm, double freq_hz) {
+    int start = (int)pcm.size() > 320 ? (int)pcm.size() - 320 : 0;
+    int cnt = (int)pcm.size() - start;
+    if (cnt < 64) return -99.0;
+    double re = 0.0, im = 0.0, tot_e = 0.0;
+    for (int i = 0; i < cnt; ++i) {
+        double v = (double)pcm[start + i];
+        tot_e += v * v;
+        double ph = 2.0 * PI * freq_hz * i / 8000.0;
+        re += v * std::cos(ph);
+        im += v * std::sin(ph);
+    }
+    double tone_e = 2.0 * (re * re + im * im) / (double)cnt;
+    return 10.0 * std::log10(tone_e / std::max(1.0, tot_e - tone_e));
+}
 
 // Standard Golay(23,12) DCS encoder: 9-bit octal code + 3-bit marker (100b) + 11-bit parity
 static uint32_t dcs_golay23(uint16_t octal_code) {
@@ -196,7 +261,7 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------
     uint32_t magic = sim.axi_read(REG_MAGIC);
     uint32_t ver   = sim.axi_read(REG_VERSION);
-    printf("[1/6] MAGIC=0x%08X VER=0x%08X\n", magic, ver);
+    printf("[1/8] MAGIC=0x%08X VER=0x%08X\n", magic, ver);
     if (magic != 0x41534C46U || ver != 0x00010000U) {
         fprintf(stderr, "FAIL: unexpected MAGIC/VERSION\n");
         return 1;
@@ -246,7 +311,7 @@ int main(int argc, char** argv) {
     }
     double tone_e = 2.0 * (re1k * re1k + im1k * im1k) / (double)cnt;
     double snr_db = 10.0 * std::log10(tone_e / std::max(1.0, tot_e - tone_e));
-    printf("[2/6] NBFM 1 kHz Loopback: samples=%zu RSSI=%u Noise=%u PeakDev=%u (%.2f kHz) SQL=%d SNR=%.1f dB\n",
+    printf("[2/8] NBFM 1 kHz Loopback: samples=%zu RSSI=%u Noise=%u PeakDev=%u (%.2f kHz) SQL=%d SNR=%.1f dB\n",
            rx_pcm.size(), rssi, noise, dev, (dev * 5.0) / 6827.0, (st >> 2) & 1, snr_db);
     if (!((st >> 2) & 1) || rssi < 5000 || snr_db < 15.0) {
         fprintf(stderr, "FAIL: NBFM loopback check failed\n");
@@ -269,7 +334,7 @@ int main(int argc, char** argv) {
     uint32_t pl_pwr = sim.axi_read(REG_CTCSS_PWR);
     int pl_lock_ok = (st >> 3) & 1;
     int cor_ok     = (st >> 5) & 1;
-    printf("[3/6] HW CTCSS 100.0 Hz: lock=%d cor=%d power=%u\n", pl_lock_ok, cor_ok, pl_pwr);
+    printf("[3/8] HW CTCSS 100.0 Hz: lock=%d cor=%d power=%u\n", pl_lock_ok, cor_ok, pl_pwr);
     if (!pl_lock_ok || !cor_ok) {
         fprintf(stderr, "FAIL: Hardware CTCSS 100.0 Hz failed to lock\n");
         return 1;
@@ -301,7 +366,7 @@ int main(int argc, char** argv) {
         sim.step_audio_sample(0, nullptr, nullptr);
         if ((sim.axi_read(REG_STATUS) >> 4) & 1) { dcs_locked = 1; break; }
     }
-    printf("[4/6] HW DCS 023 (Golay 0x%06X): lock=%d\n", dcs_cw, dcs_locked);
+    printf("[4/8] HW DCS 023 (Golay 0x%06X): lock=%d\n", dcs_cw, dcs_locked);
     if (!dcs_locked) {
         fprintf(stderr, "FAIL: Hardware DCS 023 failed to lock\n");
         return 1;
@@ -338,7 +403,7 @@ int main(int argc, char** argv) {
             sim.step_audio_sample(0, nullptr, &decoded);
         }
     }
-    printf("[5/6] HW DTMF Decoder over FM Loopback: expected=\"*3501#\" decoded=\"%s\"\n", decoded.c_str());
+    printf("[5/8] HW DTMF Decoder over FM Loopback: expected=\"*3501#\" decoded=\"%s\"\n", decoded.c_str());
     if (decoded != "*3501#") {
         fprintf(stderr, "FAIL: Hardware DTMF decode mismatch\n");
         return 1;
@@ -369,12 +434,140 @@ int main(int argc, char** argv) {
     for (int16_t s : cw_rx) {
         if (std::fabs((double)s) > cw_max) cw_max = std::fabs((double)s);
     }
-    printf("[6/6] HW Morse CW ID (\"N0\"): saw_busy=%d rx_peak=%.0f\n", saw_cw_busy, cw_max);
+    printf("[6/8] HW Morse CW ID (\"N0\"): saw_busy=%d rx_peak=%.0f\n", saw_cw_busy, cw_max);
     if (!saw_cw_busy || cw_max < 1500.0) {
         fprintf(stderr, "FAIL: Hardware Morse CW ID did not modulate cleanly\n");
         return 1;
     }
     printf("      PASS: Hardware Morse CW ID verified.\n");
-    printf("=== ALL 6 ALLSTAR FULL-DSP FPGA VERILATOR TESTS PASSED! ===\n");
+
+    // ------------------------------------------------------------------------
+    // TEST 7: FM Selectivity & Strong-RF Desense Rejection Benchmark
+    //         External 1.536 MSPS IQ injection (loopback=0, PTT=0)
+    // ------------------------------------------------------------------------
+    printf("[7/8] FM Selectivity & Strong-RF Desense Benchmark (25 kHz Wide & 12.5 kHz Narrow):\n");
+    sim.axi_write(REG_SQL_TH, (150U << 16) | 250U);
+    sim.axi_write(REG_NOISE_TH, (0xFFFFU << 16) | 0xFFFFU); // pure RSSI selectivity
+    sim.axi_write(REG_RX_GAIN_DEV, (27307U << 16) | 256U);
+
+    // Measure on-channel reference RSSI at amp=24000 (-2.7 dBFS)
+    const double ref_amp = 24000.0;
+    const double sel_offsets_khz[] = {0.0, 12.5, 25.0, 50.0, 100.0};
+    double wide_rej_50 = 0.0, narrow_rej_25 = 0.0;
+    for (int narrow = 0; narrow <= 1; ++narrow) {
+        uint32_t ctrl_rx = (1U << 0) | (1U << 4) | (narrow ? (1U << 2) : 0U); // enable + hpf + bw_narrow
+        sim.axi_write(REG_CTRL, ctrl_rx);
+        double rssi_ref = 1.0;
+        printf("      Mode=%s:", narrow ? "12.5kHz Narrow" : "25.0kHz Wide  ");
+        for (double off_khz : sel_offsets_khz) {
+            sim.axi_write(REG_CTRL, 0U); sim.tick_iq(8); // zero RSSI/CIC state between probes
+            sim.axi_write(REG_CTRL, ctrl_rx);
+            sim.run_rx1_iq_block(240, 0.0, 0.0, 0.0, ref_amp, off_khz * 1000.0, 0.0, nullptr);
+            uint16_t rssi_val = (uint16_t)(sim.axi_read(REG_TELEMETRY) & 0xFFFFU);
+            int sql_open = (sim.axi_read(REG_STATUS) >> 2) & 1;
+            if (off_khz == 0.0) {
+                rssi_ref = std::max(1.0, (double)rssi_val);
+                printf(" 0kHz=%u", rssi_val);
+            } else {
+                double rej_db = 20.0 * std::log10(rssi_ref / std::max(0.5, (double)rssi_val));
+                printf(" | +%.1fkHz:-%.1fdB(sql=%d)", off_khz, rej_db, sql_open);
+                if (!narrow && off_khz == 50.0) wide_rej_50 = rej_db;
+                if (narrow && off_khz == 25.0) narrow_rej_25 = rej_db;
+                if (off_khz >= 50.0 && sql_open != 0) {
+                    printf("\n");
+                    fprintf(stderr, "FAIL: Off-channel blocker at +%.1f kHz falsely opened squelch (RSSI=%u)\n",
+                            off_khz, rssi_val);
+                    return 1;
+                }
+            }
+        }
+        printf("\n");
+    }
+
+    // Co-existence Desense Benchmark:
+    // Desired 1 kHz FM carrier (amp=3000, +/-3 kHz dev) + simultaneous +18 dB stronger
+    // blocker (amp=24000, +/-2.5 kHz FM) at +50 kHz (Wide) and +25 kHz (Narrow).
+    sim.axi_write(REG_FIFO_CLR, 0x7U);
+    sim.axi_write(REG_CTRL, (1U << 0) | (1U << 4)); // Wide 25 kHz
+    std::vector<int16_t> rx_base, rx_des50, rx_des25n;
+    sim.run_rx1_iq_block(480, 3000.0, 3000.0, 1000.0, 0.0, 0.0, 0.0, &rx_base);
+    double sinad_clean = measure_tone_sinad_db(rx_base, 1000.0);
+
+    sim.axi_write(REG_FIFO_CLR, 0x7U);
+    sim.run_rx1_iq_block(480, 3000.0, 3000.0, 1000.0, 24000.0, 50000.0, 2500.0, &rx_des50);
+    double sinad_des50 = measure_tone_sinad_db(rx_des50, 1000.0);
+
+    sim.axi_write(REG_FIFO_CLR, 0x7U);
+    sim.axi_write(REG_CTRL, (1U << 0) | (1U << 2) | (1U << 4)); // Narrow 12.5 kHz
+    sim.run_rx1_iq_block(480, 3000.0, 2000.0, 1000.0, 24000.0, 25000.0, 1500.0, &rx_des25n);
+    double sinad_des25n = measure_tone_sinad_db(rx_des25n, 1000.0);
+
+    printf("      Desense (+18 dB strong blocker): Clean=%.1f dB | +50kHz(Wide)=%.1f dB | +25kHz(Narrow)=%.1f dB\n",
+           sinad_clean, sinad_des50, sinad_des25n);
+    if (wide_rej_50 < 40.0 || narrow_rej_25 < 18.0 || sinad_des50 < 22.0) {
+        fprintf(stderr, "FAIL: FM selectivity/desense below target (rej50=%.1f rej25n=%.1f sinad50=%.1f)\n",
+                wide_rej_50, narrow_rej_25, sinad_des50);
+        return 1;
+    }
+    printf("      PASS: FM selectivity & strong-RF desense rejection verified.\n");
+
+    // ------------------------------------------------------------------------
+    // TEST 8: SDR Aliasing & Strong-Blocker Foldback QA (1.536 MSPS -> 48 kSPS)
+    //         Probes exact CIC decimation folding bands (k*48 kHz +/- passband)
+    // ------------------------------------------------------------------------
+    printf("[8/8] SDR Aliasing & Strong-Blocker Foldback QA (1.536 MSPS Nyquist Span):\n");
+    sim.axi_write(REG_CTRL, (1U << 0) | (1U << 4)); // Wide 25 kHz (strictest passband)
+    sim.run_rx1_iq_block(160, 0.0, 0.0, 0.0, 26000.0, 0.0, 0.0, nullptr);
+    double alias_ref = std::max(1.0, (double)(sim.axi_read(REG_TELEMETRY) & 0xFFFFU));
+
+    // Exact CIC foldback offsets:
+    //   43 kHz -> folds to -5 kHz (passband edge)
+    //   49 kHz -> folds to +1 kHz (baseband center!)
+    //   91 kHz -> 2nd fold (-5 kHz)
+    //  193 kHz -> 4th fold (+1 kHz)
+    //  385 kHz -> 8th fold (+1 kHz)
+    //  763 kHz -> Nyquist-edge 16th fold (-5 kHz)
+    const double alias_freqs_khz[] = {43.0, 49.0, 91.0, 193.0, 385.0, 763.0};
+    double worst_alias_rej = 999.0;
+    printf("      CIC Foldback Rejection (-2 dBFS blocker):");
+    for (double f_khz : alias_freqs_khz) {
+        sim.axi_write(REG_CTRL, 0U); sim.tick_iq(8); // zero RSSI/CIC state between probes
+        sim.axi_write(REG_CTRL, (1U << 0) | (1U << 4));
+        sim.run_rx1_iq_block(240, 0.0, 0.0, 0.0, 26000.0, f_khz * 1000.0, 0.0, nullptr);
+        uint16_t rssi_a = (uint16_t)(sim.axi_read(REG_TELEMETRY) & 0xFFFFU);
+        int sql_a = (sim.axi_read(REG_STATUS) >> 2) & 1;
+        double rej_db = 20.0 * std::log10(alias_ref / std::max(0.5, (double)rssi_a));
+        if (rej_db < worst_alias_rej) worst_alias_rej = rej_db;
+        printf(" %.0fkHz:-%.1fdB", f_khz, rej_db);
+        if (sql_a != 0) {
+            printf("\n");
+            fprintf(stderr, "FAIL: Strong SDR blocker at %.0f kHz aliased and falsely opened squelch (RSSI=%u)\n",
+                    f_khz, rssi_a);
+            return 1;
+        }
+    }
+    printf(" (worst=-%.1f dB, all SQL=0)\n", worst_alias_rej);
+
+    // Co-channel Aliasing Stress: weak desired 1 kHz FM (amp=3000) + simultaneous +18 dB
+    // strong blocker at 49.0 kHz (aliases directly onto +1 kHz!) and 43.0 kHz (aliases to -5 kHz!)
+    sim.axi_write(REG_FIFO_CLR, 0x7U);
+    std::vector<int16_t> rx_alias49, rx_alias43;
+    sim.run_rx1_iq_block(480, 3000.0, 3000.0, 1000.0, 24000.0, 49000.0, 0.0, &rx_alias49);
+    double sinad_a49 = measure_tone_sinad_db(rx_alias49, 1000.0);
+
+    sim.axi_write(REG_FIFO_CLR, 0x7U);
+    sim.run_rx1_iq_block(480, 3000.0, 3000.0, 1000.0, 24000.0, 43000.0, 0.0, &rx_alias43);
+    double sinad_a43 = measure_tone_sinad_db(rx_alias43, 1000.0);
+
+    printf("      Active Aliasing Immunity (+18 dB blocker): @49kHz(->+1kHz)=%.1f dB | @43kHz(->-5kHz)=%.1f dB\n",
+           sinad_a49, sinad_a43);
+    if (worst_alias_rej < 40.0 || sinad_a49 < 25.0 || sinad_a43 < 20.0) {
+        fprintf(stderr, "FAIL: SDR aliasing rejection below target (worst=%.1f a49=%.1f a43=%.1f)\n",
+                worst_alias_rej, sinad_a49, sinad_a43);
+        return 1;
+    }
+    printf("      PASS: Zero SDR aliasing / foldback desense across 1.536 MSPS Nyquist span.\n");
+
+    printf("=== ALL 8 ALLSTAR FULL-DSP FPGA VERILATOR TESTS PASSED! ===\n");
     return 0;
 }

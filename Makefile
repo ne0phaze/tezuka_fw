@@ -52,10 +52,10 @@ sw/dvbt_tx_daemon_arm: sw/dvbt_tx_daemon.c sw/dvbt_tx_fec.h sw/dvbt_auth.h sw/dv
 	$(ARM_CC) $(ARM_CFLAGS) $< -lm -pthread -o $@
 
 # Standalone AllStar / EchoLink Hotspot daemon (drives FPGA 0x43C50000 ASLF)
-sim/allstar_daemon: sw/allstar_daemon.c sw/allstar_config.h sw/allstar_fpga.h sw/allstar_net.h sw/dvbt_auth.h
+sim/allstar_daemon: sw/allstar_daemon.c sw/allstar_config.h sw/allstar_fpga.h sw/allstar_audio_dsp.h sw/allstar_net.h sw/dvbt_auth.h
 	$(CC) $(HOST_CFLAGS) $< -lm -pthread -o $@
 
-sw/allstar_daemon_arm: sw/allstar_daemon.c sw/allstar_config.h sw/allstar_fpga.h sw/allstar_net.h sw/dvbt_auth.h
+sw/allstar_daemon_arm: sw/allstar_daemon.c sw/allstar_config.h sw/allstar_fpga.h sw/allstar_audio_dsp.h sw/allstar_net.h sw/dvbt_auth.h
 	$(ARM_CC) $(ARM_CFLAGS) $< -lm -pthread -o $@
 
 # SSDP / DNS-SD discovery daemon (installed with scripts/install_ssdp.sh)
@@ -112,7 +112,7 @@ verify-rx-fec: host
 	@rm -rf "$(TMPDIR)/obj_rs204" "$(TMPDIR)/obj_rx_fec" "$(TMPDIR)/obj_rx_axi" "$(TMPDIR)/hw_r12.ts" "$(TMPDIR)/hw_r12_auto.ts"
 
 verify-allstar:
-	@echo "=== Verilator Full-DSP AllStar NBFM FPGA Verification (NBFM + CTCSS + DCS + HW DTMF + CW ID) ==="
+	@echo "=== Verilator Full-DSP AllStar NBFM FPGA Verification (NBFM + CTCSS + DCS + HW DTMF + CW ID + Selectivity/Desense + SDR Aliasing QA) ==="
 	verilator --cc --exe --build -j 0 -Wall -Irtl --Mdir "$(TMPDIR)/obj_allstar_fm" \
 		rtl/allstar_fm_axi.v rtl/allstar_cic_decim.v rtl/allstar_fm_demod.v \
 		rtl/allstar_ctcss_dcs.v rtl/allstar_dtmf_hw.v rtl/allstar_tone_cw_gen.v rtl/allstar_fm_mod.v \

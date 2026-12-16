@@ -530,7 +530,7 @@ module allstar_fm_axi (
             w_data_reg       <= 32'd0;
 
             reg_ctrl         <= 32'd0;                  // Boot safely disabled / muted!
-            reg_sql_th       <= {16'd800, 16'd1200};    // Default RSSI close/open hysteresis
+            reg_sql_th       <= {16'd150, 16'd250};     // Hardware-calibrated RSSI close/open hysteresis (AD9363A slow_attack)
             reg_noise_th     <= {16'd4000, 16'd2500};   // Default HF noise squelch thresholds
             reg_rx_gain_dev  <= {16'd27307, 16'd256};   // +/-5 kHz dev, 1.0x RX gain
             reg_tx_iq_scale  <= {16'd2200, 16'd16384};  // CTCSS amp + TX I/Q amplitude

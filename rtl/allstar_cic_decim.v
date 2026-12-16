@@ -65,19 +65,18 @@ module allstar_cic_decim (
     wire signed [23:0] cic_i_s = {{7{ci3[31]}}, ci3[31:15]};
     wire signed [23:0] cic_q_s = {{7{cq3[31]}}, cq3[31:15]};
 
-    // Channel LPF alpha:
-    //   bw_narrow=0 (25 kHz FM, +/-7.5 kHz): alpha = 1/2 (shift 1 -> fc ~ 6.2 kHz per pole, ~4.0 kHz 2-pole?
-    //     Actually at 48 kSPS, y += (x - y)/2 has -3 dB at ~8.6 kHz, 2-pole ~5.5 kHz -> passes +/-5 kHz FM cleanly!)
-    //   bw_narrow=1 (12.5 kHz FM, +/-3.75 kHz): alpha = 1/4 (shift 2 -> -3 dB at ~3.5 kHz per pole, 2-pole ~2.5 kHz -> wait: shift 1+2 gives ~5.5 kHz vs ~3.0 kHz!)
+    // Channel LPF alpha (2-pole @ 48 kSPS, 0 DSP48):
+    //   bw_narrow=0 (25 kHz wide FM):   alpha = 3/4 -> -3 dB at +/-7.7 kHz (15.4 kHz IF BW, passes full +/-5 kHz dev + 3 kHz voice!)
+    //   bw_narrow=1 (12.5 kHz narrow):  alpha = 5/8 -> -3 dB at +/-5.1 kHz (10.2 kHz IF BW, passes full +/-2.5 kHz dev + 2.5 kHz voice!)
     wire signed [23:0] d_i1 = cic_i_s - lpf_i1;
     wire signed [23:0] d_q1 = cic_q_s - lpf_q1;
-    wire signed [23:0] next_lpf_i1 = lpf_i1 + (bw_narrow ? (d_i1 >>> 2) : (d_i1 >>> 1));
-    wire signed [23:0] next_lpf_q1 = lpf_q1 + (bw_narrow ? (d_q1 >>> 2) : (d_q1 >>> 1));
+    wire signed [23:0] next_lpf_i1 = lpf_i1 + (d_i1 >>> 1) + (bw_narrow ? (d_i1 >>> 3) : (d_i1 >>> 2));
+    wire signed [23:0] next_lpf_q1 = lpf_q1 + (d_q1 >>> 1) + (bw_narrow ? (d_q1 >>> 3) : (d_q1 >>> 2));
 
     wire signed [23:0] d_i2 = next_lpf_i1 - lpf_i2;
     wire signed [23:0] d_q2 = next_lpf_q1 - lpf_q2;
-    wire signed [23:0] next_lpf_i2 = lpf_i2 + (bw_narrow ? (d_i2 >>> 2) : (d_i2 >>> 1));
-    wire signed [23:0] next_lpf_q2 = lpf_q2 + (bw_narrow ? (d_q2 >>> 2) : (d_q2 >>> 1));
+    wire signed [23:0] next_lpf_i2 = lpf_i2 + (d_i2 >>> 1) + (bw_narrow ? (d_i2 >>> 3) : (d_i2 >>> 2));
+    wire signed [23:0] next_lpf_q2 = lpf_q2 + (d_q2 >>> 1) + (bw_narrow ? (d_q2 >>> 3) : (d_q2 >>> 2));
 
     // Saturate 24-bit to signed 16-bit
     function signed [15:0] sat16;

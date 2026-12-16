@@ -164,9 +164,9 @@ module allstar_fm_mod (
                     // 6x linear interpolation from 8 kSPS voice_prev -> voice_cur
                     interp_v = {{8{voice_prev[15]}}, voice_prev} + ((v_diff * $signed({21'd0, cnt_6})) * 24'sd1365 >>> 13);
 
-                    // 2-pole ~3 kHz splatter LPF @ 48 kSPS: alpha = 1/4 (shift 2 -> fc ~ 2.4 kHz 2-pole)
-                    n_lpf1 = lpf1 + ((interp_v - lpf1) >>> 2);
-                    n_lpf2 = lpf2 + ((n_lpf1   - lpf2) >>> 2);
+                    // 2-pole 3.5 kHz splatter LPF @ 48 kSPS: alpha = 1/2 (flat across 300-3000 Hz voice band, rejects 8 kHz images!)
+                    n_lpf1 = lpf1 + ((interp_v - lpf1) >>> 1);
+                    n_lpf2 = lpf2 + ((n_lpf1   - lpf2) >>> 1);
                     lpf1   <= n_lpf1;
                     lpf2   <= n_lpf2;
 

@@ -143,8 +143,8 @@ static void allstar_audio_dsp_tx(AllstarAudioDsp* d, const int16_t* in, int16_t*
             d->tx_pre_x1 = x;
             x = y;
         }
-        // Mild HF compensation for FPGA 2-pole LPF (zero at ~2.2 kHz)
-        double xc = x + 0.35 * (x - d->tx_comp_x1);
+        // Mild HF compensation for FPGA 3.5 kHz 2-pole LPF (-2.3 dB @ 3 kHz)
+        double xc = x + 0.12 * (x - d->tx_comp_x1);
         d->tx_comp_x1 = x;
         x = asl_bq_step(&d->tx_lpf, xc);
         // Smooth tanh() soft limiter (linear below ~7000, gently saturates at +/-15200)
