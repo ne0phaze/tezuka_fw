@@ -157,6 +157,26 @@ static int asl_safe_read32(volatile uint32_t* addr, uint32_t* out) {
     return 0;
 }
 
+// Switch ADI axi_ad9361 DAC channels (0x79024000) from default DDS (0) to DMA/FIFO (2)
+// so allstar_fm_0's NBFM I/Q modulator stream actually drives TX1/TX2 DACs!
+static void asl_ad9361_enable_dac_fifo(void) {
+    int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+    if (fd < 0) return;
+    void* map = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)0x79024000U);
+    close(fd);
+    if (map == MAP_FAILED) return;
+    volatile uint32_t* dac = (volatile uint32_t*)map;
+    uint32_t ver = 0;
+    if (asl_safe_read32(&dac[0], &ver) == 0 && ver != 0U && ver != 0xFFFFFFFFU) {
+        dac[0x418 / 4] = 2U; // TX1 I -> DMA/FIFO
+        dac[0x458 / 4] = 2U; // TX1 Q -> DMA/FIFO
+        dac[0x498 / 4] = 2U; // TX2 I -> DMA/FIFO
+        dac[0x4D8 / 4] = 2U; // TX2 Q -> DMA/FIFO
+        dac[0x044 / 4] = 1U; // DAC_REG_CNTRL_1 SYNC
+    }
+    munmap(map, 0x1000);
+}
+
 static int allstar_fpga_open(AllstarFpga* f, uint32_t base, int force_sim) {
     memset(f, 0, sizeof(*f));
     f->fd = -1;
@@ -196,8 +216,9 @@ static int allstar_fpga_open(AllstarFpga* f, uint32_t base, int force_sim) {
     f->version = regs[ASL_REG_VERSION];
     f->sim_mode = 0;
 
-    // Boot safely muted!
+    // Boot safely muted, with axi_ad9361 DAC mux routed to FIFO/allstar_fm_0!
     allstar_rf_mute();
+    asl_ad9361_enable_dac_fifo();
     regs[ASL_REG_CTRL] = 0;
     return 0;
 }
@@ -339,6 +360,7 @@ static void allstar_fpga_set_ptt(AllstarFpga* f, const AllstarConfig* c, int ptt
     f->ptt_state = ptt_on;
 
     if (ptt_on) {
+        if (!f->sim_mode) asl_ad9361_enable_dac_fifo();
         f->ctrl_shadow |= (1U << 1);
         if (f->regs) f->regs[ASL_REG_CTRL] = f->ctrl_shadow;
         if (!f->sim_mode) {
@@ -384,6 +406,7 @@ static void allstar_fpga_trigger_cw(AllstarFpga* f, const AllstarConfig* c, cons
     if (!f->regs) { f->sim_cw_busy = 1; return; }
     for (size_t i = 0; i < len; ++i) {
         f->regs[ASL_REG_CW_CHAR] = ((uint32_t)i << 8) | (uint8_t)text[i];
+        usleep(10); // >15 iq_clk cycles at 1.536 MHz so toggle CDC latches every char
     }
     int wpm = (c->cw_wpm >= 10 && c->cw_wpm <= 35) ? c->cw_wpm : 20;
     uint32_t dot_ms = (uint32_t)(1200 / wpm);

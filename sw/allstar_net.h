@@ -254,7 +254,7 @@ static void iax_send_full(AllstarNet* net, const struct sockaddr_in* dst,
 static int asl_dns_query_a(const char* host, const char* ns_ip, struct in_addr* out_ip) {
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return -1;
-    struct timeval tv = {1, 500000};
+    struct timeval tv = {0, 600000};
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     uint8_t pkt[512];
@@ -323,6 +323,26 @@ q_done:
     return -1;
 }
 
+static int asl_get_default_gw(char* out, size_t sz) {
+    FILE* f = fopen("/proc/net/route", "r");
+    if (!f) return -1;
+    char line[256], iface[32];
+    unsigned long dest = 0, gw = 0;
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%31s %lx %lx", iface, &dest, &gw) == 3 && dest == 0UL && gw != 0UL) {
+            struct in_addr a;
+            a.s_addr = (in_addr_t)gw;
+            if (inet_ntop(AF_INET, &a, out, (socklen_t)sz)) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    fclose(f);
+    return found ? 0 : -1;
+}
+
 static int asl_resolve_host(const char* host, int port, struct sockaddr_in* out) {
     if (!host || !host[0] || !out) return -1;
     memset(out, 0, sizeof(*out));
@@ -330,12 +350,18 @@ static int asl_resolve_host(const char* host, int port, struct sockaddr_in* out)
     out->sin_port   = htons((uint16_t)port);
     if (inet_pton(AF_INET, host, &out->sin_addr) == 1) return 0;
 
-    // Try nameservers listed in /etc/resolv.conf, then Cloudflare 1.1.1.1 / Google 8.8.8.8
+    // 1. Try local default gateway DNS first if /etc/resolv.conf only points to a blocked public DNS,
+    //    or try /etc/resolv.conf servers + default gateway + 1.1.1.1 + 8.8.8.8.
+    char gw_ip[32] = "";
+    int has_gw = (asl_get_default_gw(gw_ip, sizeof(gw_ip)) == 0);
+    if (has_gw && asl_dns_query_a(host, gw_ip, &out->sin_addr) == 0) return 0;
+
     FILE* f = fopen("/etc/resolv.conf", "r");
     if (f) {
         char line[128], ns[64];
         while (fgets(line, sizeof(line), f)) {
             if (sscanf(line, "nameserver %63s", ns) == 1) {
+                if (has_gw && strcmp(ns, gw_ip) == 0) continue;
                 if (asl_dns_query_a(host, ns, &out->sin_addr) == 0) { fclose(f); return 0; }
             }
         }

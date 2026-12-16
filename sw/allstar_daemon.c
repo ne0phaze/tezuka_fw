@@ -74,6 +74,8 @@ typedef struct {
     int             prev_cor;
     int             courtesy_pending;
     uint32_t        courtesy_due_ms;
+    uint32_t        tx_hold_until_ms;
+    uint32_t        rx_blank_until_ms;
     char            status_msg[128];
 } AllstarDaemon;
 
@@ -172,12 +174,16 @@ static void allstar_exec_dtmf_locked(AllstarDaemon* d, const char* source, const
         } else if (strcmp(m->action, "parrot_test") == 0) {
             d->parrot_armed = 1;
             d->parrot_len = 0;
+            allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
             allstar_fpga_trigger_cw(&d->fpga, &d->cfg, "PARROT");
+            d->last_tx_audio_ms = asl_now_ms();
+            d->tx_hold_until_ms = d->last_tx_audio_ms + 250;
             snprintf(msg, sizeof(msg), "Macro '%s': RF Parrot armed — key HT and speak!", m->label);
         } else if (strcmp(m->action, "cw_id") == 0) {
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
             allstar_fpga_trigger_cw(&d->fpga, &d->cfg, d->cfg.cw_id_text);
             d->last_tx_audio_ms = asl_now_ms();
+            d->tx_hold_until_ms = d->last_tx_audio_ms + 250;
             snprintf(msg, sizeof(msg), "Macro '%s': Triggered CW ID '%s'", m->label, d->cfg.cw_id_text);
         } else if (strcmp(m->action, "announce_status") == 0) {
             int cnt = 0;
@@ -187,6 +193,7 @@ static void allstar_exec_dtmf_locked(AllstarDaemon* d, const char* source, const
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
             allstar_fpga_trigger_cw(&d->fpga, &d->cfg, cw);
             d->last_tx_audio_ms = asl_now_ms();
+            d->tx_hold_until_ms = d->last_tx_audio_ms + 250;
             snprintf(msg, sizeof(msg), "Macro '%s': Announced %d active link(s)", m->label, cnt);
         } else if (strcmp(m->action, "toggle_tx_inhibit") == 0) {
             d->cfg.tx_inhibit = !d->cfg.tx_inhibit;
@@ -210,6 +217,7 @@ static void allstar_exec_dtmf_locked(AllstarDaemon* d, const char* source, const
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
             allstar_fpga_trigger_cw(&d->fpga, &d->cfg, "DISC");
             d->last_tx_audio_ms = asl_now_ms();
+            d->tx_hold_until_ms = d->last_tx_audio_ms + 250;
         }
     } else if (strncmp(cmd, "*1", 2) == 0 && cmd[2]) {
         if (!d->cfg.dtmf_allow_disconnect) {
@@ -258,6 +266,7 @@ static void allstar_exec_dtmf_locked(AllstarDaemon* d, const char* source, const
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
             allstar_fpga_trigger_cw(&d->fpga, &d->cfg, "P");
             d->last_tx_audio_ms = asl_now_ms();
+            d->tx_hold_until_ms = d->last_tx_audio_ms + 250;
             snprintf(msg, sizeof(msg), "RF Parrot armed (*55) — key HT and speak");
         }
     } else if (strcmp(cmd, "*70") == 0) {
@@ -271,6 +280,7 @@ static void allstar_exec_dtmf_locked(AllstarDaemon* d, const char* source, const
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
             allstar_fpga_trigger_cw(&d->fpga, &d->cfg, cw);
             d->last_tx_audio_ms = asl_now_ms();
+            d->tx_hold_until_ms = d->last_tx_audio_ms + 250;
             snprintf(msg, sizeof(msg), "Status (*70): %d active link(s)", cnt);
         }
     } else if (strcmp(cmd, "*80") == 0) {
@@ -280,6 +290,7 @@ static void allstar_exec_dtmf_locked(AllstarDaemon* d, const char* source, const
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
             allstar_fpga_trigger_cw(&d->fpga, &d->cfg, d->cfg.cw_id_text);
             d->last_tx_audio_ms = asl_now_ms();
+            d->tx_hold_until_ms = d->last_tx_audio_ms + 250;
             snprintf(msg, sizeof(msg), "Sent CW ID (*80): %s", d->cfg.cw_id_text);
         }
     } else if (strcmp(cmd, "*81") == 0) {
@@ -294,6 +305,7 @@ static void allstar_exec_dtmf_locked(AllstarDaemon* d, const char* source, const
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
             allstar_fpga_trigger_cw(&d->fpga, &d->cfg, cw);
             d->last_tx_audio_ms = asl_now_ms();
+            d->tx_hold_until_ms = d->last_tx_audio_ms + 250;
             snprintf(msg, sizeof(msg), "Announced local time (*81): %02d:%02d", lt.tm_hour, lt.tm_min);
         }
     } else {
@@ -315,19 +327,29 @@ static void* allstar_dsp_thread(void* arg) {
 
     while (!g_stop) {
         usleep(10000); // 10 ms tick
+        pthread_mutex_lock(&d->lock);
         uint32_t now_ms = asl_now_ms();
         time_t now = time(NULL);
-
-        pthread_mutex_lock(&d->lock);
 
         // 1. Poll FPGA telemetry & network sockets
         allstar_fpga_read_status(&d->fpga, &d->hw_st);
         allstar_net_try_register(&d->net, &d->cfg);
         allstar_net_poll(&d->net, &d->cfg);
 
-        // 2. Drain Hardware DTMF FIFO from FPGA
+        // Half-duplex simplex RX blanking: while we are transmitting (plus 300 ms post-PTT
+        // decay), ignore our own TX->RX RF leakage so we never echo our own TX to AllStar,
+        // never chop incoming AllStar voice, and never ping-pong courtesy beeps on unkey!
+        if (d->fpga.ptt_state || d->hw_st.ptt_active) {
+            d->rx_blank_until_ms = now_ms + 300;
+        }
+        int rx_blanked = (d->fpga.ptt_state || d->hw_st.ptt_active ||
+                          (int32_t)(d->rx_blank_until_ms - now_ms) > 0) ? 1 : 0;
+        int eff_cor = rx_blanked ? 0 : d->hw_st.cor_active;
+
+        // 2. Drain Hardware DTMF FIFO from FPGA (discard while RX is blanked during our own TX)
         char ch = 0;
         while (allstar_fpga_pop_dtmf(&d->fpga, &ch)) {
+            if (rx_blanked) continue;
             if (d->dtmf_len < (int)sizeof(d->dtmf_buf) - 1) {
                 d->dtmf_buf[d->dtmf_len++] = ch;
                 d->dtmf_buf[d->dtmf_len]   = '\0';
@@ -340,7 +362,7 @@ static void* allstar_dsp_thread(void* arg) {
             }
         }
         // Auto-execute buffered DTMF command when HT unkeys or 2s inter-digit timeout expires
-        if (d->dtmf_len > 0 && ((!d->hw_st.cor_active && d->prev_cor) || (now - d->dtmf_last_ts >= 2))) {
+        if (!rx_blanked && d->dtmf_len > 0 && ((!eff_cor && d->prev_cor) || (now - d->dtmf_last_ts >= 2))) {
             allstar_exec_dtmf_locked(d, "rf_hw", d->dtmf_buf);
             d->dtmf_len = 0;
             d->dtmf_buf[0] = '\0';
@@ -348,7 +370,7 @@ static void* allstar_dsp_thread(void* arg) {
 
         // 3. Drain FPGA RX Audio FIFO -> send to AllStar/EchoLink peers (or Parrot recorder)
         int got = allstar_fpga_pop_rx_audio(&d->fpga, rx_pcm + rx_accum, 160 - rx_accum);
-        if (d->hw_st.cor_active && got > 0) {
+        if (eff_cor && got > 0) {
             if (d->parrot_armed) {
                 d->parrot_armed = 0;
                 d->parrot_recording = 1;
@@ -372,8 +394,8 @@ static void* allstar_dsp_thread(void* arg) {
             rx_accum = 0;
         }
 
-        // Detect HT unkey (COR falling edge)
-        if (d->prev_cor && !d->hw_st.cor_active) {
+        // Detect HT unkey (COR falling edge, never triggered by our own TX!)
+        if (!rx_blanked && d->prev_cor && !eff_cor) {
             if (d->parrot_recording && d->parrot_len > 800) {
                 d->parrot_recording = 0;
                 d->parrot_playing   = 1;
@@ -383,7 +405,7 @@ static void* allstar_dsp_thread(void* arg) {
                 d->courtesy_due_ms  = now_ms + 120;
             }
         }
-        d->prev_cor = d->hw_st.cor_active;
+        d->prev_cor = eff_cor;
 
         // 4. TX Audio Pump (Parrot playback OR AllStar/EchoLink mixed audio) + Simplex PTT Logic
         int want_tx = 0;
@@ -398,7 +420,7 @@ static void* allstar_dsp_thread(void* arg) {
             } else {
                 d->parrot_playing = 0;
             }
-        } else if (!d->hw_st.cor_active) {
+        } else if (!eff_cor) {
             // Simplex priority: only transmit remote network audio when local HT is not transmitting!
             if (allstar_net_mix_rx_audio(&d->net, tx_pcm, 80)) {
                 allstar_fpga_push_tx_audio(&d->fpga, tx_pcm, 80, d->cfg.tx_audio_gain);
@@ -408,37 +430,40 @@ static void* allstar_dsp_thread(void* arg) {
         }
 
         // Courtesy tone trigger
-        if (d->courtesy_pending && !d->hw_st.cor_active && (int32_t)(now_ms - d->courtesy_due_ms) >= 0) {
+        if (d->courtesy_pending && !eff_cor && (int32_t)(now_ms - d->courtesy_due_ms) >= 0) {
             d->courtesy_pending = 0;
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
             allstar_fpga_trigger_beep(&d->fpga, &d->cfg);
             d->last_tx_audio_ms = now_ms;
+            d->tx_hold_until_ms = now_ms + 200;
             want_tx = 1;
         }
 
         // Periodic FCC Part 97.119 CW Station ID
-        if (d->cfg.cw_id_en && d->cfg.cw_id_interval_sec >= 60 && !d->hw_st.cor_active &&
+        if (d->cfg.cw_id_en && d->cfg.cw_id_interval_sec >= 60 && !eff_cor &&
             (now - d->last_cw_id_ts) >= d->cfg.cw_id_interval_sec) {
             d->last_cw_id_ts = now;
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
             allstar_fpga_trigger_cw(&d->fpga, &d->cfg, d->cfg.cw_id_text);
             d->last_tx_audio_ms = now_ms;
+            d->tx_hold_until_ms = now_ms + 250;
             want_tx = 1;
         }
 
-        // Keep PTT up while CW/beep busy or within hang time
-        if (d->hw_st.cw_busy || d->hw_st.beep_busy) {
+        // Keep PTT up while CW/beep busy, within initial CDC hold window, or within hang time
+        if (d->hw_st.cw_busy || d->hw_st.beep_busy ||
+            (int32_t)(d->tx_hold_until_ms - now_ms) > 0) {
             want_tx = 1;
             d->last_tx_audio_ms = now_ms;
         }
         if (d->fpga.ptt_state && !want_tx &&
-            (uint32_t)(now_ms - d->last_tx_audio_ms) < (uint32_t)d->cfg.hang_ms) {
+            (int32_t)(now_ms - d->last_tx_audio_ms) < d->cfg.hang_ms) {
             want_tx = 1;
         }
 
         // Time-Out Timer (TOT) enforcement
         if (want_tx && !d->tot_tripped) {
-            if (!d->fpga.ptt_state) d->tx_start_ts = now;
+            if (!d->fpga.ptt_state || d->tx_start_ts == 0) d->tx_start_ts = now;
             if (d->cfg.tot_sec > 0 && (now - d->tx_start_ts) >= d->cfg.tot_sec) {
                 d->tot_tripped = 1;
                 allstar_fpga_set_ptt(&d->fpga, &d->cfg, 0);
@@ -448,7 +473,10 @@ static void* allstar_dsp_thread(void* arg) {
             }
         } else {
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 0);
-            if (!want_tx) d->tot_tripped = 0;
+            if (!want_tx) {
+                d->tot_tripped = 0;
+                d->tx_start_ts = 0;
+            }
         }
 
         // Auto-clear simulated CW busy flag
