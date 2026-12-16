@@ -3188,11 +3188,16 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
                       gap: 8,
                     }}
                   >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <strong style={{ fontSize: "0.92rem" }}>{c.name}</strong>
-                      <Pill tone={c.active ? "ok" : "dim"} dot={c.active}>
-                        {c.active ? "ACTIVE" : c.id}
-                      </Pill>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                        {c.hybrid && (
+                          <Pill tone="ok">HYBRID T/T2 · v{c.version || "1.0"}</Pill>
+                        )}
+                        <Pill tone={c.active ? "ok" : "dim"} dot={c.active}>
+                          {c.active ? "ACTIVE" : c.id}
+                        </Pill>
+                      </div>
                     </div>
                     {c.description && <div className="dim" style={{ fontSize: "0.8rem", lineHeight: 1.4 }}>{c.description}</div>}
                     <div className="mono dim" style={{ display: "flex", gap: 6, flexWrap: "wrap", fontSize: "0.74rem" }}>

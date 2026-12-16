@@ -40,15 +40,28 @@ cp -f "${TX_BIN}" "${STAGE}/dvbt_tx_daemon"
 if [ -n "${SSDP_BIN}" ]; then cp -f "${SSDP_BIN}" "${STAGE}/dvbt_ssdpd"; fi
 if [ -n "${FF_BIN}" ]; then cp -f "${FF_BIN}" "${STAGE}/ffmpeg_remux"; fi
 
-for f in index.html tx_standalone.html webcam_browser.html mpegts.js h264_1slice_worker.js h264_1slice.js h264_1slice.wasm mp2_enc.wasm; do
+for f in index.html tx_standalone.html webcam_browser.html mpegts.js h264_1slice_worker.js h264_1slice.js h264_1slice.wasm hevc_enc_worker.js hevc_enc.wasm hevc_dec_worker.js hevc_dec.wasm hevc_rx_player.js mp2_enc.wasm; do
     if [ -f "${ROOT_DIR}/web/${f}" ]; then cp -f "${ROOT_DIR}/web/${f}" "${STAGE}/web/${f}"; fi
 done
 if [ -f "${ROOT_DIR}/web/tezuka_index.html" ]; then cp -f "${ROOT_DIR}/web/tezuka_index.html" "${STAGE}/tezuka_index.html"; fi
 if [ -f "${ROOT_DIR}/firmware/fpga_util.json" ]; then cp -f "${ROOT_DIR}/firmware/fpga_util.json" "${STAGE}/fpga_util.json"; fi
+if [ -f "${ROOT_DIR}/firmware/test_cards/test_hevc.ts" ]; then cp -f "${ROOT_DIR}/firmware/test_cards/test_hevc.ts" "${STAGE}/test_hevc.ts"; fi
 if [ -f "${ROOT_DIR}/firmware/system_top_v9_1_dvbt2.bin" ]; then
     cp -f "${ROOT_DIR}/firmware/system_top_v9_1_dvbt2.bin" "${STAGE}/tezuka_dvbt2.bin"
     if [ -f "${ROOT_DIR}/firmware/fpga_util_v9_1_dvbt2.json" ]; then
         cp -f "${ROOT_DIR}/firmware/fpga_util_v9_1_dvbt2.json" "${STAGE}/tezuka_dvbt2_util.json"
+    fi
+fi
+if [ -f "${ROOT_DIR}/firmware/system_top_v10_dvbt2_hwfec.bin" ]; then
+    cp -f "${ROOT_DIR}/firmware/system_top_v10_dvbt2_hwfec.bin" "${STAGE}/tezuka_dvbt2_hw.bin"
+    if [ -f "${ROOT_DIR}/firmware/fpga_util_v10_dvbt2_hwfec.json" ]; then
+        cp -f "${ROOT_DIR}/firmware/fpga_util_v10_dvbt2_hwfec.json" "${STAGE}/tezuka_dvbt2_hw_util.json"
+    fi
+fi
+if [ -f "${ROOT_DIR}/firmware/system_top_v2_hybrid.bin" ]; then
+    cp -f "${ROOT_DIR}/firmware/system_top_v2_hybrid.bin" "${STAGE}/tezuka_hybrid_v2.bin"
+    if [ -f "${ROOT_DIR}/firmware/fpga_util_v2_hybrid.json" ]; then
+        cp -f "${ROOT_DIR}/firmware/fpga_util_v2_hybrid.json" "${STAGE}/tezuka_hybrid_v2_util.json"
     fi
 fi
 if [ -n "${BITSTREAM}" ]; then
@@ -103,6 +116,12 @@ if [ -f "$ST/fpga_util.json" ]; then
     # Only overwrite /boot/dvbt/fpga_util.json when live PL is not v9.1 (or util doesn't exist yet)
     _RXCAP=$(devmem 0x43C30020 2>/dev/null || echo "")
     case "$_RXCAP" in
+        0x000B03FF|0x000b03ff)
+            if [ -f "$ST/tezuka_hybrid_v2_util.json" ]; then put_file "$ST/tezuka_hybrid_v2_util.json" /boot/dvbt/fpga_util.json; fi
+            ;;
+        0x000A01FF|0x000a01ff)
+            if [ -f "$ST/tezuka_dvbt2_hw_util.json" ]; then put_file "$ST/tezuka_dvbt2_hw_util.json" /boot/dvbt/fpga_util.json; fi
+            ;;
         0x000900FF|0x000900ff)
             if [ -f "$ST/tezuka_dvbt2_util.json" ]; then put_file "$ST/tezuka_dvbt2_util.json" /boot/dvbt/fpga_util.json; fi
             ;;
@@ -187,6 +206,12 @@ SSLEOF
   if [ "$TX_MAGIC" = "0x44565458" ] && [ -x /usr/bin/dvbt_tx_daemon ]; then
     /usr/bin/dvbt_tx_daemon -p 8089 -f 0x43C40000 -H /root/dvbt-web/tx_standalone.html -t /boot/dvbt/test_pattern.ts >/tmp/dvbt_tx.log 2>&1 </dev/null &
   fi
+  if ! pidof maia-httpd >/dev/null 2>&1; then
+    ( echo $$ > /tmp/dvbt_web80.pid; exec socat TCP-LISTEN:80,reuseaddr,fork,nodelay TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay ) >/dev/null 2>&1 </dev/null &
+    if [ -f /mnt/jffs2/maia-httpd.crt ] && [ -f /mnt/jffs2/maia-httpd.key ]; then
+      ( echo $$ > /tmp/dvbt_web443.pid; OPENSSL_CONF=/tmp/dvbt_openssl.cnf exec socat OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay ) >/dev/null 2>&1 </dev/null &
+    fi
+  fi
   case "$(tr -d "\000" < /proc/device-tree/model 2>/dev/null)" in *PlutoSky*) RX_MAGIC=$(devmem 0x43C30004 2>/dev/null) ;; *Pluto*) RX_MAGIC=none ;; *) RX_MAGIC=$(devmem 0x43C30004 2>/dev/null) ;; esac
   if [ "$RX_MAGIC" = "0x44564254" ]; then
     exec nice -n -10 /usr/bin/dvbt_rx_daemon -D -f 0x43C30000 -g 0 -r 1/2 -w 8088 -W /root/dvbt-web \
@@ -198,6 +223,9 @@ EOF
     chmod 755 /mnt/jffs2/autorun.sh
 fi
 
+if [ -f "$ST/test_hevc.ts" ]; then
+    put_file "$ST/test_hevc.ts" /boot/dvbt/test_hevc.ts
+fi
 if [ -f "$ST/tezuka_dvbt2.bin" ]; then
     mkdir -p /boot/dvbt/cores
     put_file "$ST/tezuka_dvbt2.bin" /boot/dvbt/cores/tezuka_dvbt2.bin
@@ -207,8 +235,10 @@ if [ -f "$ST/tezuka_dvbt2.bin" ]; then
     cat > /boot/dvbt/cores/tezuka_dvbt2.json << 'T2JSON'
 {
   "id": "tezuka_dvbt2",
-  "name": "TEZUKA Combined DVB-T + DVB-T2 (v9.1 Maia-Free)",
-  "description": "Combined 2K DVB-T + DVB-T2 (P1 detector, 256-QAM, Short LDPC, 7 GIs, full-duplex) — Maia removed",
+  "name": "Tezuka Hybrid DVB-T / DVB-T2 Core v1.0",
+  "version": "1.0",
+  "hybrid": true,
+  "description": "Hybrid Combined DVB-T + DVB-T2 (2K Short LDPC, P1 Auto-Detect, H.264 / H.265 HEVC, 7 GIs, Analog NTSC) — Maia-Free",
   "bin": "/boot/dvbt/cores/tezuka_dvbt2.bin",
   "util": "/boot/dvbt/cores/tezuka_dvbt2_util.json",
   "rx_modes": ["dvbt", "dvbt2", "ntsc_am", "ntsc_fm"],
@@ -218,6 +248,52 @@ if [ -f "$ST/tezuka_dvbt2.bin" ]; then
   "dvbt_tx_axi": true
 }
 T2JSON
+fi
+if [ -f "$ST/tezuka_dvbt2_hw.bin" ]; then
+    mkdir -p /boot/dvbt/cores
+    put_file "$ST/tezuka_dvbt2_hw.bin" /boot/dvbt/cores/tezuka_dvbt2_hw.bin
+    if [ -f "$ST/tezuka_dvbt2_hw_util.json" ]; then
+        put_file "$ST/tezuka_dvbt2_hw_util.json" /boot/dvbt/cores/tezuka_dvbt2_hw_util.json
+    fi
+    cat > /boot/dvbt/cores/tezuka_dvbt2_hw.json << 'T2HWJSON'
+{
+  "id": "tezuka_dvbt2_hw",
+  "name": "Tezuka Dedicated HW-FEC DVB-T2 Core v1.0",
+  "version": "1.0",
+  "hybrid": false,
+  "description": "100% FPGA Hardware-FEC DVB-T2 2K TX & RX (QPSK/16/64/256-QAM, 1-6 MHz, P=30 QC-LDPC + GF(2^14) BCH, <5% ARM CPU) — Maia-Free",
+  "bin": "/boot/dvbt/cores/tezuka_dvbt2_hw.bin",
+  "util": "/boot/dvbt/cores/tezuka_dvbt2_hw_util.json",
+  "rx_modes": ["dvbt2", "ntsc_am", "ntsc_fm"],
+  "tx_modes": ["dvbt2", "dvbt"],
+  "maia": false,
+  "dvbt_rx_axi": true,
+  "dvbt_tx_axi": true
+}
+T2HWJSON
+fi
+if [ -f "$ST/tezuka_hybrid_v2.bin" ]; then
+    mkdir -p /boot/dvbt/cores
+    put_file "$ST/tezuka_hybrid_v2.bin" /boot/dvbt/cores/tezuka_hybrid_v2.bin
+    if [ -f "$ST/tezuka_hybrid_v2_util.json" ]; then
+        put_file "$ST/tezuka_hybrid_v2_util.json" /boot/dvbt/cores/tezuka_hybrid_v2_util.json
+    fi
+    cat > /boot/dvbt/cores/tezuka_hybrid_v2.json << 'HYBV2JSON'
+{
+  "id": "tezuka_hybrid_v2",
+  "name": "Tezuka Hybrid DVB-T / DVB-T2 Core v2.0 (HW-FEC RX)",
+  "version": "2.0",
+  "hybrid": true,
+  "description": "All-in-one core: 100% HW-FEC DVB-T + DVB-T2 RX (1-6 MHz, P1 auto-switch) + Analog NTSC RX + 100% HW-FEC DVB-T TX (1-8 MHz) & Hybrid DVB-T2 TX",
+  "bin": "/boot/dvbt/cores/tezuka_hybrid_v2.bin",
+  "util": "/boot/dvbt/cores/tezuka_hybrid_v2_util.json",
+  "rx_modes": ["dvbt", "dvbt2", "ntsc_am", "ntsc_fm"],
+  "tx_modes": ["dvbt", "dvbt2"],
+  "maia": false,
+  "dvbt_rx_axi": true,
+  "dvbt_tx_axi": true
+}
+HYBV2JSON
 fi
 
 if [ -f "$ST/system_top.bin" ]; then
@@ -262,6 +338,12 @@ fi
 TX_MAGIC=$(devmem 0x43C40004 2>/dev/null || true)
 if [ "$TX_MAGIC" = "0x44565458" ] && [ -x /usr/bin/dvbt_tx_daemon ]; then
     /usr/bin/dvbt_tx_daemon -p 8089 -f 0x43C40000 -H /root/dvbt-web/tx_standalone.html -t /boot/dvbt/test_pattern.ts >/tmp/dvbt_tx.log 2>&1 </dev/null &
+fi
+if ! pidof maia-httpd >/dev/null 2>&1; then
+    ( echo $$ > /tmp/dvbt_web80.pid; exec socat TCP-LISTEN:80,reuseaddr,fork,nodelay TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay ) >/dev/null 2>&1 </dev/null &
+    if [ -f /mnt/jffs2/maia-httpd.crt ] && [ -f /mnt/jffs2/maia-httpd.key ]; then
+        ( echo $$ > /tmp/dvbt_web443.pid; OPENSSL_CONF=/tmp/dvbt_openssl.cnf exec socat OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay ) >/dev/null 2>&1 </dev/null &
+    fi
 fi
 case "$(tr -d "\000" < /proc/device-tree/model 2>/dev/null)" in *PlutoSky*) RX_MAGIC=$(devmem 0x43C30004 2>/dev/null || true) ;; *Pluto*) RX_MAGIC=none ;; *) RX_MAGIC=$(devmem 0x43C30004 2>/dev/null || true) ;; esac
 if [ "$RX_MAGIC" = "0x44564254" ] && [ -x /usr/bin/dvbt_rx_daemon ]; then

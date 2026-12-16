@@ -32,22 +32,43 @@ proc dvbt_tx_disconnect_sink {pin_name} {
 }
 
 proc add_dvbt_tx_to_tezuka_bd { dvbt_rtl_dir } {
-    # 1. Add Verilog RTL sources for DVB-T TX
-    add_files -norecurse [list \
+    set t2_unified [expr {[info exists ::env(DVBT_T2_UNIFIED)] && $::env(DVBT_T2_UNIFIED) eq "1"}]
+    set t2_hwfec [expr {$t2_unified || ([info exists ::env(DVBT2_HWFEC)] && $::env(DVBT2_HWFEC) eq "1")}]
+    # 1. Add Verilog RTL sources for DVB-T / DVB-T2 TX
+    set tx_files [list \
         "${dvbt_rtl_dir}/dvbt_tx_axi.v" \
         "${dvbt_rtl_dir}/dvbt_tx_core.v" \
         "${dvbt_rtl_dir}/dvbt_tx_fec.v" \
         "${dvbt_rtl_dir}/dvbt_tx_tps.v" \
         "${dvbt_rtl_dir}/interp3_fir.v" \
+        "${dvbt_rtl_dir}/dvbt_async_fifo.v" \
     ]
-    # dvbt_tx_core.v / dvbt_tx_fec.v include the PRBS & 2K perm tables. Add them
-    # idempotently here too so a TX-only board (plutoplus) builds cleanly.
-    foreach vh [list "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh"] {
+    if {$t2_hwfec} {
+        lappend tx_files \
+            "${dvbt_rtl_dir}/dvbt2_tx_bbframer.v" \
+            "${dvbt_rtl_dir}/dvbt2_tx_fec.v" \
+            "${dvbt_rtl_dir}/dvbt2_tx_frame.v" \
+            "${dvbt_rtl_dir}/dvbt2_tx_top.v"
+    }
+    foreach f $tx_files {
+        if {[llength [get_files -quiet $f]] == 0} {
+            add_files -norecurse $f
+        }
+    }
+    set tx_vhs [list "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh"]
+    if {$t2_hwfec} {
+        lappend tx_vhs \
+            "${dvbt_rtl_dir}/dvbt2_tx_tables.vh" \
+            "${dvbt_rtl_dir}/dvbt2_frame_tables.vh" \
+            "${dvbt_rtl_dir}/dvbt2_p1_rom_init.vh"
+    }
+    foreach vh $tx_vhs {
         if {[llength [get_files -quiet $vh]] == 0} {
             add_files -norecurse $vh
             set_property file_type {Verilog Header} [get_files $vh]
         }
     }
+    set_property include_dirs [concat [get_property include_dirs [current_fileset]] [list "${dvbt_rtl_dir}"]] [current_fileset]
     update_compile_order -fileset sources_1
 
     # 2. Instantiate free Xilinx 2K IFFT IP (xfft v9.1)
@@ -69,6 +90,13 @@ proc add_dvbt_tx_to_tezuka_bd { dvbt_rtl_dir } {
 
     # 3. Instantiate dvbt_tx_axi module reference
     set dvbt_tx [create_bd_cell -type module -reference dvbt_tx_axi dvbt_tx_0]
+    if {$t2_unified} {
+        set_property -dict [list CONFIG.ENABLE_T2_HWFEC {1} CONFIG.ENABLE_HW_FEC {1}] $dvbt_tx
+        puts "dvbt_tx: DVBT_T2_UNIFIED=1 (Unified 100% HW-FEC DVB-T + DVB-T2 TX, CAP_VER=0x000B037F)"
+    } elseif {$t2_hwfec} {
+        set_property -dict [list CONFIG.ENABLE_T2_HWFEC {1} CONFIG.ENABLE_HW_FEC {0}] $dvbt_tx
+        puts "dvbt_tx: ENABLE_T2_HWFEC=1 (Dedicated 100% HW-FEC DVB-T2 TX, CAP_VER=0x000A017F)"
+    }
 
     # 4. Clocks & resets (xfft_dvbt_tx_2k reset driven directly by dvbt_tx_0/fft_aresetn!)
     ad_connect sys_cpu_clk dvbt_tx_0/s_axi_aclk

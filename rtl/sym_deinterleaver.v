@@ -29,7 +29,9 @@
 // The constellation is latched per symbol at the bank switch.
 // ============================================================================
 
-module sym_deinterleaver (
+module sym_deinterleaver #(
+    parameter integer LLR_BITS = 8   // 8 for full precision / SW DMA; 4 matches 4-bit HW Viterbi (-3 BRAM36)
+) (
     input  wire        clk,
     input  wire        rst_n,
     input  wire [1:0]  constel,      // 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM (3 = QPSK)
@@ -62,21 +64,22 @@ module sym_deinterleaver (
     `include "dvbt_2k_slot_init.vh"
 
     // ------------------------------------------------------------------------
-    // Six ping-pong banks of 2 x 2048 x 8-bit LLRs (one 4K x 8 SDP BRAM each);
+    // Six ping-pong banks of 2 x 2048 x LLR_BITS LLRs (4K x 8 = 1 BRAM36, 4K x 4 = 0.5 BRAM36 each);
     // address {bank, blk[3:0], pos[6:0]} (12 x 128 of the 16 x 128 used)
     // ------------------------------------------------------------------------
-    (* ram_style = "block" *) reg [7:0] bank0 [0:4095];
-    (* ram_style = "block" *) reg [7:0] bank1 [0:4095];
-    (* ram_style = "block" *) reg [7:0] bank2 [0:4095];
-    (* ram_style = "block" *) reg [7:0] bank3 [0:4095];
-    (* ram_style = "block" *) reg [7:0] bank4 [0:4095];
-    (* ram_style = "block" *) reg [7:0] bank5 [0:4095];
+    localparam integer LLR_LSB = 8 - LLR_BITS;
+    (* ram_style = "block" *) reg [LLR_BITS-1:0] bank0 [0:4095];
+    (* ram_style = "block" *) reg [LLR_BITS-1:0] bank1 [0:4095];
+    (* ram_style = "block" *) reg [LLR_BITS-1:0] bank2 [0:4095];
+    (* ram_style = "block" *) reg [LLR_BITS-1:0] bank3 [0:4095];
+    (* ram_style = "block" *) reg [LLR_BITS-1:0] bank4 [0:4095];
+    (* ram_style = "block" *) reg [LLR_BITS-1:0] bank5 [0:4095];
 
     integer init_i;
     initial begin
         for (init_i = 0; init_i < 4096; init_i = init_i + 1) begin
-            bank0[init_i] = 8'd0; bank1[init_i] = 8'd0; bank2[init_i] = 8'd0;
-            bank3[init_i] = 8'd0; bank4[init_i] = 8'd0; bank5[init_i] = 8'd0;
+            bank0[init_i] = {LLR_BITS{1'b0}}; bank1[init_i] = {LLR_BITS{1'b0}}; bank2[init_i] = {LLR_BITS{1'b0}};
+            bank3[init_i] = {LLR_BITS{1'b0}}; bank4[init_i] = {LLR_BITS{1'b0}}; bank5[init_i] = {LLR_BITS{1'b0}};
         end
     end
 
@@ -98,7 +101,9 @@ module sym_deinterleaver (
     reg [10:0] w1_slot;            // ROM output {blk, r}
     reg        w1_valid;
     reg        w1_last;
+    /* verilator lint_off UNUSEDSIGNAL */
     reg [47:0] w1_llr;
+    /* verilator lint_on UNUSEDSIGNAL */
 
     always @(posedge clk) begin
         if (in_valid) w1_slot <= slot_rom[{in_sym_odd, in_q}];
@@ -115,12 +120,12 @@ module sym_deinterleaver (
 
     always @(posedge clk) begin
         if (rst_n && w1_valid) begin
-            bank0[wa0] <= w1_llr[7:0];
-            bank1[wa1] <= w1_llr[15:8];
-            bank2[wa2] <= w1_llr[23:16];
-            bank3[wa3] <= w1_llr[31:24];
-            bank4[wa4] <= w1_llr[39:32];
-            bank5[wa5] <= w1_llr[47:40];
+            bank0[wa0] <= w1_llr[ 0 + LLR_LSB +: LLR_BITS];
+            bank1[wa1] <= w1_llr[ 8 + LLR_LSB +: LLR_BITS];
+            bank2[wa2] <= w1_llr[16 + LLR_LSB +: LLR_BITS];
+            bank3[wa3] <= w1_llr[24 + LLR_LSB +: LLR_BITS];
+            bank4[wa4] <= w1_llr[32 + LLR_LSB +: LLR_BITS];
+            bank5[wa5] <= w1_llr[40 + LLR_LSB +: LLR_BITS];
         end
     end
 
@@ -136,18 +141,33 @@ module sym_deinterleaver (
 
     reg        r1_valid;
     reg [1:0]  r1_constel;
-    reg [7:0]  rb0, rb1, rb2, rb3, rb4, rb5;
+    reg [LLR_BITS-1:0] rb0_raw, rb1_raw, rb2_raw, rb3_raw, rb4_raw, rb5_raw;
 
     always @(posedge clk) begin
         if (rd_active) begin
-            rb0 <= bank0[{rd_bank, rd_blk, rd_j}];
-            rb1 <= bank1[{rd_bank, rd_blk, rd_j}];
-            rb2 <= bank2[{rd_bank, rd_blk, rd_j}];
-            rb3 <= bank3[{rd_bank, rd_blk, rd_j}];
-            rb4 <= bank4[{rd_bank, rd_blk, rd_j}];
-            rb5 <= bank5[{rd_bank, rd_blk, rd_j}];
+            rb0_raw <= bank0[{rd_bank, rd_blk, rd_j}];
+            rb1_raw <= bank1[{rd_bank, rd_blk, rd_j}];
+            rb2_raw <= bank2[{rd_bank, rd_blk, rd_j}];
+            rb3_raw <= bank3[{rd_bank, rd_blk, rd_j}];
+            rb4_raw <= bank4[{rd_bank, rd_blk, rd_j}];
+            rb5_raw <= bank5[{rd_bank, rd_blk, rd_j}];
         end
     end
+
+    wire [7:0] rb0, rb1, rb2, rb3, rb4, rb5;
+    generate
+        if (LLR_BITS == 8) begin : gen_rb8
+            assign rb0 = rb0_raw; assign rb1 = rb1_raw; assign rb2 = rb2_raw;
+            assign rb3 = rb3_raw; assign rb4 = rb4_raw; assign rb5 = rb5_raw;
+        end else begin : gen_rb_pad
+            assign rb0 = {rb0_raw, {(8-LLR_BITS){1'b0}}};
+            assign rb1 = {rb1_raw, {(8-LLR_BITS){1'b0}}};
+            assign rb2 = {rb2_raw, {(8-LLR_BITS){1'b0}}};
+            assign rb3 = {rb3_raw, {(8-LLR_BITS){1'b0}}};
+            assign rb4 = {rb4_raw, {(8-LLR_BITS){1'b0}}};
+            assign rb5 = {rb5_raw, {(8-LLR_BITS){1'b0}}};
+        end
+    endgenerate
 
     // Demux order of the coded bits: x0 x1 x2 x3 x4 x5
     reg [47:0] r1_grp;

@@ -29,11 +29,13 @@
 typedef struct {
     char     id[48];
     char     name[96];
+    char     version[16];
     char     description[192];
     char     bin_path[256];
     char     util_path[256];
     char     rx_modes[96];     // JSON array string, e.g. "[\"dvbt\",\"ntsc_am\",\"ntsc_fm\"]"
     char     tx_modes[96];     // JSON array string, e.g. "[\"dvbt\"]"
+    int      hybrid;           // 1 = Hybrid Combined DVB-T / DVB-T2 core
     int      maia;             // 1 = core contains maia_sdr waterfall (bind uio & run maia-httpd)
     int      dvbt_rx_axi;      // 1 = core contains 0x43C30000 DVBT RX AXI
     int      dvbt_tx_axi;      // 1 = core contains 0x43C40000 DVTX TX AXI
@@ -302,6 +304,7 @@ static int fpga_cores_scan(FpgaCoreInfo* list, int max_n) {
         if (fpga_core_json_str(jbuf, "name", c.name, sizeof(c.name)) != 0) {
             snprintf(c.name, sizeof(c.name), "%s", c.id);
         }
+        (void)fpga_core_json_str(jbuf, "version", c.version, sizeof(c.version));
         (void)fpga_core_json_str(jbuf, "description", c.description, sizeof(c.description));
         if (fpga_core_json_str(jbuf, "bin", c.bin_path, sizeof(c.bin_path)) != 0 || !c.bin_path[0]) {
             snprintf(c.bin_path, sizeof(c.bin_path), "%s/%s.bin", FPGA_CORES_DIR, c.id);
@@ -309,9 +312,12 @@ static int fpga_cores_scan(FpgaCoreInfo* list, int max_n) {
         (void)fpga_core_json_str(jbuf, "util", c.util_path, sizeof(c.util_path));
         fpga_core_json_arr(jbuf, "rx_modes", c.rx_modes, sizeof(c.rx_modes), "[]");
         fpga_core_json_arr(jbuf, "tx_modes", c.tx_modes, sizeof(c.tx_modes), "[]");
+        int is_hyb_def = (strstr(c.rx_modes, "dvbt2") != NULL || strstr(c.tx_modes, "dvbt2") != NULL) ? 1 : 0;
+        c.hybrid      = fpga_core_json_bool(jbuf, "hybrid", is_hyb_def);
         c.maia        = fpga_core_json_bool(jbuf, "maia", 0);
         c.dvbt_rx_axi = fpga_core_json_bool(jbuf, "dvbt_rx_axi", 0);
         c.dvbt_tx_axi = fpga_core_json_bool(jbuf, "dvbt_tx_axi", 0);
+        if (!c.version[0]) snprintf(c.version, sizeof(c.version), "%s", c.hybrid ? "1.0" : (c.dvbt_rx_axi ? "9.0" : "stock"));
         c.valid       = fpga_core_verify_bin(c.bin_path, &c.size_bytes);
         if (!c.valid) continue;
 
@@ -338,6 +344,38 @@ static int fpga_cores_mgr_available(void) {
     return (access(FPGA_MGR_DIR "/firmware", W_OK) == 0) ? 1 : 0;
 }
 
+static void fpga_stop_web_proxies(void) {
+    const char* pidfiles[2] = { "/tmp/dvbt_web80.pid", "/tmp/dvbt_web443.pid" };
+    for (int i = 0; i < 2; ++i) {
+        char buf[32] = {0};
+        if (fpga_core_read_text(pidfiles[i], buf, sizeof(buf)) == 0) {
+            int pid = atoi(buf);
+            if (pid > 1) {
+                (void)kill(pid, SIGTERM);
+            }
+        }
+        (void)unlink(pidfiles[i]);
+    }
+}
+
+static void fpga_start_web_proxies(void) {
+    fpga_stop_web_proxies();
+    fpga_spawn_daemon(
+        "echo $$ > /tmp/dvbt_web80.pid; "
+        "exec socat TCP-LISTEN:80,reuseaddr,fork,nodelay TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay",
+        NULL);
+    if (access("/mnt/jffs2/maia-httpd.crt", R_OK) == 0 &&
+        access("/mnt/jffs2/maia-httpd.key", R_OK) == 0) {
+        fpga_spawn_daemon(
+            "echo $$ > /tmp/dvbt_web443.pid; "
+            "[ -f /tmp/dvbt_openssl.cnf ] && export OPENSSL_CONF=/tmp/dvbt_openssl.cnf; "
+            "exec socat OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,"
+            "cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 "
+            "TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay",
+            NULL);
+    }
+}
+
 // Execute live Zynq fpga_manager hot-swap (zero reboot!). Returns 0 on success, <0 with err_out on failure.
 static int fpga_core_execute_hotswap(const FpgaCoreInfo* target, int set_boot_default,
                                      int rx_port, char* err_out, size_t err_sz) {
@@ -360,7 +398,8 @@ static int fpga_core_execute_hotswap(const FpgaCoreInfo* target, int set_boot_de
     (void)fpga_core_read_text("/sys/bus/iio/devices/iio:device0/in_voltage0_gain_control_mode", saved_gmode0, sizeof(saved_gmode0));
     (void)fpga_core_read_text("/sys/bus/iio/devices/iio:device0/in_voltage1_gain_control_mode", saved_gmode1, sizeof(saved_gmode1));
 
-    // 1. Stop userspace consumers holding PL / IIO / UIO descriptors
+    // 1. Stop userspace consumers holding PL / IIO / UIO descriptors (and port 80/443 web proxies)
+    fpga_stop_web_proxies();
     if (system("killall -q dvbt_rx_daemon maia-httpd iiod iio_readdev iio_writedev 2>/dev/null || true") < 0) {}
     usleep(350000);
     if (system("killall -9 -q dvbt_rx_daemon maia-httpd iiod 2>/dev/null || true") < 0) {}
@@ -438,7 +477,21 @@ static int fpga_core_execute_hotswap(const FpgaCoreInfo* target, int set_boot_de
         fpga_spawn_daemon("exec /usr/sbin/iiod -D -n 1", NULL);
     }
     if (target->maia && access("/usr/bin/maia-httpd", X_OK) == 0) {
-        fpga_spawn_daemon("exec /usr/bin/maia-httpd", NULL);
+        if (access("/mnt/jffs2/maia-httpd.crt", R_OK) == 0 &&
+            access("/mnt/jffs2/maia-httpd.key", R_OK) == 0) {
+            fpga_spawn_daemon(
+                "cd /root && exec /usr/bin/maia-httpd --listen 0.0.0.0:80 "
+                "--ssl-cert /mnt/jffs2/maia-httpd.crt "
+                "--ssl-key /mnt/jffs2/maia-httpd.key "
+                "--ca-cert /mnt/jffs2/maia-sdr-ca.crt",
+                NULL);
+        } else {
+            fpga_spawn_daemon("cd /root && exec /usr/bin/maia-httpd --listen 0.0.0.0:80", NULL);
+        }
+    } else {
+        // Maia-free core (e.g. Hybrid DVB-T / DVB-T2 Core v1.0): serve local HTTP :80 & HTTPS :443
+        // via dvbt_tx_daemon (:8089) so http://<sdr-ip>/ and https://<sdr-ip>/ stay reachable on LAN.
+        fpga_start_web_proxies();
     }
     if (target->dvbt_rx_axi) {
         const char* rx_bin = (access("/usr/bin/dvbt_rx_daemon", X_OK) == 0)

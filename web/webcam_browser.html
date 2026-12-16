@@ -262,13 +262,31 @@
         <div id="rx-preset-pills" style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;flex:1;"></div>
         <span id="lbl-rx-tuned" class="mono" style="font-size:0.71rem;color:var(--accent);font-weight:600;white-space:nowrap;">-- MHz</span>
       </div>
+      <div id="rx-ntsc-bar" style="display:none;align-items:center;gap:5px;flex-wrap:wrap;margin:0 0 6px;padding:5px 7px;background:rgba(56,189,248,0.09);border:1px solid rgba(56,189,248,0.32);border-radius:var(--r-sm);font-size:0.72rem;">
+        <span style="color:var(--accent);font-weight:700;">NTSC</span>
+        <button type="button" class="sm rx-ntsc-ch" data-f="427.250" data-m="ntsc_am" data-a="4.5" style="padding:2px 7px;font-size:0.70rem;">427.25 AM</button>
+        <button type="button" class="sm rx-ntsc-ch" data-f="434.000" data-m="ntsc_am" data-a="4.5" style="padding:2px 7px;font-size:0.70rem;">434.00 AM</button>
+        <button type="button" class="sm rx-ntsc-ch" data-f="439.250" data-m="ntsc_am" data-a="4.5" style="padding:2px 7px;font-size:0.70rem;">439.25 AM</button>
+        <button type="button" class="sm rx-ntsc-ch" data-f="1280.000" data-m="ntsc_fm" data-a="6.0" style="padding:2px 7px;font-size:0.70rem;">1280 FM</button>
+        <select id="f-ntsc-aud" style="width:auto;padding:2px 5px;font-size:0.70rem;" title="FM Sound Subcarrier">
+          <option value="4.5" selected>4.5 MHz Aud</option>
+          <option value="5.8">5.8 MHz Aud</option>
+          <option value="6.0">6.0 MHz Aud</option>
+          <option value="6.5">6.5 MHz Aud</option>
+        </select>
+        <label style="display:inline-flex;align-items:center;gap:3px;margin:0;cursor:pointer;font-size:0.70rem;"><input type="checkbox" id="f-ntsc-color" checked> Color</label>
+        <button type="button" class="sm" id="btn-ntsc-mute" style="padding:2px 7px;font-size:0.70rem;margin-left:auto;">🔇 Audio</button>
+      </div>
       <div class="vid-box">
         <video id="rx-vid" controls autoplay muted playsinline style="display:none;"></video>
         <canvas id="rx-canvas" style="display:none;width:100%;height:100%;object-fit:contain;background:#000;"></canvas>
+        <img id="rx-ntsc-img" style="display:none;width:100%;height:100%;object-fit:contain;background:#000;" alt="Analog NTSC Live">
+        <audio id="rx-ntsc-aud" style="display:none;"></audio>
         <div id="rx-ph" class="vid-placeholder rx-nosig-bg">
           <div id="rx-testcard-wrap" class="rx-testcard-wrap"></div>
         </div>
         <span id="rx-pill" class="vid-pill">SDR RX · NO SIGNAL</span>
+        <button type="button" id="btn-rx-wasm-audio" class="vid-pill" style="display:none;top:auto;bottom:10px;left:10px;cursor:pointer;border:1px solid rgba(255,255,255,0.35);background:rgba(15,23,42,0.82);color:#f8fafc;z-index:4;" title="Toggle H.265 WASM audio">🔇 Unmute Audio</button>
         <span id="rx-lat-pill" class="vid-pill" style="left:auto;right:10px;top:auto;bottom:38px;display:none;background:rgba(0,0,0,0.68);color:#fff;"></span>
       </div>
     </div>
@@ -315,9 +333,11 @@
       <div class="two">
         <div class="row">
           <label><span>Broadcast Standard</span><span class="mono" id="lbl-std-cap">2K</span></label>
-          <select id="f-std" title="Digital TV Standard">
+          <select id="f-std" title="Broadcast Standard (DVB-T, DVB-T2, or Analog NTSC SMPTE Test Card)">
             <option value="dvbt" selected>DVB-T (2K)</option>
             <option value="dvbt2">DVB-T2 (2K LDPC)</option>
+            <option value="ntsc_am">NTSC AM (SMPTE Card)</option>
+            <option value="ntsc_fm">NTSC FM (SMPTE Card)</option>
           </select>
         </div>
         <div class="row">
@@ -397,9 +417,9 @@
         <div class="row">
           <label><span>Audio Codec &amp; Bitrate (48 kHz)</span></label>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
-            <select id="f-acodec" title="MPEG-TS audio codec (MPEG-2 MP2 uses local WASM encoder for hardware IRDs)">
-              <option value="aac" selected>AAC</option>
-              <option value="mp2">MPEG-2 (MP2)</option>
+            <select id="f-acodec" title="MPEG-TS audio codec (MPEG-2 MP2 via local WASM is used for onboard CBR remuxing)">
+              <option value="mp2" selected>MPEG-2 (MP2 · Recommended)</option>
+              <option value="aac">AAC (Auto-MP2 on SDR Remux)</option>
             </select>
             <select id="f-ab">
               <option value="192">192 Kbps</option>
@@ -412,11 +432,19 @@
       </div>
 
       <div class="row">
+        <label><span>Video Codec</span><span class="mono" id="lbl-vcodec-hint">Checking HEVC...</span></label>
+        <select id="f-vcodec" title="Video codec for MPEG-TS TX (H.264 / AVC or H.265 / HEVC)">
+          <option value="h264" selected>H.264 / AVC</option>
+          <option value="h265">H.265 / HEVC</option>
+        </select>
+      </div>
+
+      <div class="row">
         <label><span>Video Encoder</span><span class="mono" id="lbl-enc-probe">Checking...</span></label>
         <select id="f-enc">
-          <option value="auto" selected>Auto (HW GPU · Auto 1-Slice WASM if Multi-Slice)</option>
-          <option value="wasm">Local 1-Slice WASM Worker (Chrome Linux Fix)</option>
-          <option value="sw">Browser Software CPU (prefer-software)</option>
+          <option value="auto" selected>Auto (GPU · Auto WASM SW Fallback)</option>
+          <option value="wasm">Local WASM SW (H.264 1-Slice / H.265)</option>
+          <option value="sw">Browser Software CPU (H.264 SW / H.265 WASM)</option>
         </select>
       </div>
 
@@ -464,10 +492,12 @@
               <option value="1" selected>RX1</option>
               <option value="2" disabled>RX2 (FPGA)</option>
             </select>
-            <select id="f-rx-std" title="RX Digital Standard (Auto switches DVB-T / DVB-T2 via FPGA v9.1 P1 detector)">
+            <select id="f-rx-std" title="RX Standard (Auto T/T2, DVB-T, DVB-T2, or Analog NTSC AM-VSB / FM-ATV)">
               <option value="auto" selected>RX: Auto T/T2</option>
               <option value="dvbt">RX: DVB-T</option>
               <option value="dvbt2">RX: DVB-T2</option>
+              <option value="ntsc_am">RX: NTSC AM</option>
+              <option value="ntsc_fm">RX: NTSC FM</option>
             </select>
           </div>
         </div>
@@ -511,6 +541,7 @@
 </div>
 
 <script src="mpegts.js"></script>
+<script src="hevc_rx_player.js?v=1"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const IS_EMBED = (window.self !== window.top) || location.search.includes('embed=1');
@@ -686,7 +717,7 @@ function renderRxPresetPills(activeMhz) {
     btn.style.padding = '3px 8px';
     btn.style.fontSize = '0.72rem';
     btn.textContent = p.label;
-    btn.title = `Tune SDR RX to ${Number(p.freq_mhz).toFixed(3)} MHz (${p.bw_mhz} MHz, FEC ${p.fec_rate || '1/2'})`;
+    btn.title = `Tune SDR RX to ${Number(p.freq_mhz).toFixed(3)} MHz (auto-detects BW, modulation, code rate & DVB-T/T2)`;
     btn.addEventListener('click', () => tuneRxPresetPill(p));
     wrap.appendChild(btn);
   });
@@ -697,21 +728,25 @@ async function tuneRxPresetPill(p) {
   const rstd = $('f-rx-std')?.value || 'auto';
   lastRxTunedMhz = Number(p.freq_mhz);
   renderRxPresetPills(lastRxTunedMhz);
-  if ($('lbl-rx-tuned')) $('lbl-rx-tuned').textContent = `${lastRxTunedMhz.toFixed(2)} MHz · ${p.bw_mhz}M`;
+  const bwHint = Number(p.bw_mhz) || 2;
+  const isAutoBw = (p.bw_auto !== false) && (Math.abs(bwHint - 2) < 0.1 || Math.abs(bwHint - 6) < 0.1);
+  if ($('lbl-rx-tuned')) $('lbl-rx-tuned').textContent = `${lastRxTunedMhz.toFixed(2)} MHz · ${isAutoBw ? 'Auto BW' : bwHint + 'M'}`;
+  const bodyObj = {
+    rx_standard: rstd,
+    rx_mode: rstd,
+    rf_port: rp,
+    freq_mhz: Number(p.freq_mhz),
+    bw_auto: isAutoBw,
+    bw_mhz: bwHint,
+    gain_mode: 'slow_attack',
+  };
+  if (!isAutoBw && p.fec_rate) bodyObj.fec_rate = p.fec_rate;
+  if (!isAutoBw && p.gi_sel != null) bodyObj.gi_sel = Number(p.gi_sel);
   try {
     await fetch(RX_HTTP + '/api/config', {
       method: 'POST', credentials: 'same-origin',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        rx_standard: rstd,
-        rx_mode: rstd,
-        rf_port: rp,
-        freq_mhz: Number(p.freq_mhz),
-        bw_mhz: Number(p.bw_mhz) || 2,
-        fec_rate: p.fec_rate || ((Number(p.bw_mhz) <= 2.1) ? '2/3' : '1/2'),
-        gi_sel: p.gi_sel != null ? Number(p.gi_sel) : 0,
-        gain_mode: 'slow_attack',
-      }),
+      body: JSON.stringify(bodyObj),
     });
   } catch (e) {}
 }
@@ -812,33 +847,66 @@ function calcDvbt2MuxBps(bw, fec, giSel, mod = 'QPSK', pp = 0) {
   return Math.round((bestN * (kBch - 80)) / frameSec);
 }
 function curDvbtParams() {
-  const std = ($('f-std')?.value === 'dvbt2') ? 'dvbt2' : 'dvbt';
+  const rawStd = $('f-std')?.value || 'dvbt';
+  const std = (rawStd === 'dvbt2' || rawStd === 'ntsc_am' || rawStd === 'ntsc_fm') ? rawStd : 'dvbt';
   const pp = parseInt($('f-t2pp')?.value, 10) || 0;
   const bw = parseFloat($('f-bw').value) || 2;
   const fec = $('f-fec').value || '2/3';
   const gi = parseInt($('f-gi').value, 10) || 0;
   const mod = $('f-mod').value || 'QPSK';
-  const mux = (std === 'dvbt2') ? calcDvbt2MuxBps(bw, fec, gi, mod, pp) : calcDvbtMuxBps(bw, fec, gi, mod);
+  const mux = (std === 'ntsc_am' || std === 'ntsc_fm') ? 0 : ((std === 'dvbt2') ? calcDvbt2MuxBps(bw, fec, gi, mod, pp) : calcDvbtMuxBps(bw, fec, gi, mod));
   return { std, pp, bw, fec, gi, mod, mux };
 }
-let fpgaHasV5 = false, fpgaHasT2 = false, savedModApplied = false;
+let fpgaHasV5 = false, fpgaHasT2 = false, fpgaHasT2HwFec = false, savedModApplied = false;
 function syncStdUi() {
-  const isT2 = ($('f-std')?.value === 'dvbt2');
+  const curS = $('f-std')?.value || 'dvbt';
+  const isT2 = (curS === 'dvbt2');
+  const isNtsc = (curS === 'ntsc_am' || curS === 'ntsc_fm');
+  const armT2 = isT2 && !fpgaHasT2HwFec;
   const ppSel = $('f-t2pp');
   if (ppSel) ppSel.disabled = !isT2;
+  const bwSel = $('f-bw');
+  if (bwSel) {
+    bwSel.disabled = isNtsc;
+    [...bwSel.options].forEach(o => {
+      const v = parseFloat(o.value) || 2;
+      if (!o.dataset.baseLabel) o.dataset.baseLabel = o.textContent;
+      const dis = armT2 && v > 2.05;
+      o.disabled = dis;
+      o.textContent = dis ? `${o.dataset.baseLabel} (HW-T2 Core)` : o.dataset.baseLabel;
+    });
+    if (armT2 && (parseFloat(bwSel.value) || 2) > 2.05) bwSel.value = '2';
+  }
+  const curBw = parseFloat($('f-bw')?.value) || 2;
   const sel = $('f-mod');
   if (sel) {
+    sel.disabled = isNtsc;
     const opt16 = sel.querySelector('option[value="16QAM"]');
     const opt64 = sel.querySelector('option[value="64QAM"]');
     const opt256 = sel.querySelector('option[value="256QAM"]');
-    if (opt16) { opt16.disabled = !(isT2 || fpgaHasV5); opt16.textContent = (isT2 || fpgaHasV5) ? '16-QAM (2×)' : '16-QAM (FPGA v5)'; }
-    if (opt64) { opt64.disabled = !(isT2 || fpgaHasV5); opt64.textContent = (isT2 || fpgaHasV5) ? '64-QAM (3×)' : '64-QAM (FPGA v5)'; }
-    if (opt256) { opt256.style.display = isT2 ? '' : 'none'; opt256.disabled = !isT2; }
-    if (!isT2 && sel.value === '256QAM') sel.value = fpgaHasV5 ? '64QAM' : 'QPSK';
-    if (!isT2 && !fpgaHasV5 && sel.value !== 'QPSK') sel.value = 'QPSK';
+    const allow16 = isT2 ? (fpgaHasT2HwFec || curBw <= 1.25) : fpgaHasV5;
+    const allow64 = isT2 ? fpgaHasT2HwFec : fpgaHasV5;
+    const allow256 = isT2 && fpgaHasT2HwFec;
+    if (opt16) {
+      opt16.disabled = !allow16;
+      opt16.textContent = allow16 ? '16-QAM (2×)' : (isT2 ? '16-QAM (1M / HW-T2)' : '16-QAM (FPGA v5)');
+    }
+    if (opt64) {
+      opt64.disabled = !allow64;
+      opt64.textContent = allow64 ? '64-QAM (3×)' : (isT2 ? '64-QAM (HW-T2 Core)' : '64-QAM (FPGA v5)');
+    }
+    if (opt256) {
+      opt256.style.display = isT2 ? '' : 'none';
+      opt256.disabled = !allow256;
+      opt256.textContent = allow256 ? '256-QAM (4×)' : '256-QAM (HW-T2 Core)';
+    }
+    if (sel.value === '256QAM' && !allow256) sel.value = allow64 ? '64QAM' : (allow16 ? '16QAM' : 'QPSK');
+    if (sel.value === '64QAM' && !allow64) sel.value = allow16 ? '16QAM' : 'QPSK';
+    if (sel.value === '16QAM' && !allow16) sel.value = 'QPSK';
   }
   const fecSel = $('f-fec');
   if (fecSel) {
+    fecSel.disabled = isNtsc;
     ['3/5', '4/5'].forEach(v => { const o = fecSel.querySelector(`option[value="${v}"]`); if (o) { o.style.display = isT2 ? '' : 'none'; o.disabled = !isT2; } });
     const o78 = fecSel.querySelector('option[value="7/8"]');
     if (o78) { o78.style.display = isT2 ? 'none' : ''; o78.disabled = isT2; }
@@ -847,21 +915,23 @@ function syncStdUi() {
   }
   const giSel = $('f-gi');
   if (giSel) {
+    giSel.disabled = isNtsc;
     ['4', '5', '6'].forEach(v => { const o = giSel.querySelector(`option[value="${v}"]`); if (o) { o.style.display = isT2 ? '' : 'none'; o.disabled = !isT2; } });
     if (!isT2 && parseInt(giSel.value, 10) > 3) giSel.value = '0';
   }
 }
-function syncFpgaModSupport(hasV5, hasT2) {
+function syncFpgaModSupport(hasV5, hasT2, hasT2HwFec = false) {
   fpgaHasV5 = !!hasV5;
   fpgaHasT2 = !!hasT2;
+  fpgaHasT2HwFec = !!hasT2HwFec;
   const stdSel = $('f-std');
   if (stdSel) {
     const oT2 = stdSel.querySelector('option[value="dvbt2"]');
-    if (oT2) { oT2.disabled = !fpgaHasT2; oT2.textContent = fpgaHasT2 ? 'DVB-T2 (2K LDPC)' : 'DVB-T2 (FPGA v9.1)'; }
+    if (oT2) { oT2.disabled = !fpgaHasT2; oT2.textContent = fpgaHasT2 ? (fpgaHasT2HwFec ? 'DVB-T2 (HW-FEC 2K)' : 'DVB-T2 (Hybrid v1)') : 'DVB-T2 (Hybrid v1)'; }
     if (!fpgaHasT2 && stdSel.value === 'dvbt2') stdSel.value = 'dvbt';
   }
   const capLbl = $('lbl-std-cap');
-  if (capLbl) capLbl.textContent = fpgaHasT2 ? 'v9.1 T/T2' : '2K T';
+  if (capLbl) capLbl.textContent = fpgaHasT2HwFec ? 'HW-FEC T2' : (fpgaHasT2 ? 'Hybrid v1' : '2K T');
   syncStdUi();
   const sel = $('f-mod');
   if (sel && (fpgaHasV5 || fpgaHasT2) && !savedModApplied && savedWcamPrefs && savedWcamPrefs.mod &&
@@ -879,34 +949,64 @@ function syncFpgaModSupport(hasV5, hasT2) {
 }
 function updateBitrateBounds(autoRecommend = false) {
   const { std, bw, fec, gi, mod, mux } = curDvbtParams();
+  if (std === 'ntsc_am' || std === 'ntsc_fm') {
+    const isFm = std === 'ntsc_fm';
+    $('lbl-mux').textContent = isFm ? 'Analog FM-ATV (14.4M)' : 'Analog AM-VSB (9.6M)';
+    const hint = $('lbl-mod-hint');
+    if (hint) {
+      hint.textContent = isFm
+        ? 'Built-in SMPTE + Multiburst + 1 kHz FM Audio (6.0 MHz · IQ gain clamped -12..+4.3 dB)'
+        : 'Built-in SMPTE + Multiburst + 1 kHz FM Audio (4.5 MHz · IQ gain clamped -12..+4.3 dB)';
+      hint.style.color = 'var(--accent)';
+    }
+    return;
+  }
   const duplex = (Math.abs(bw - 2) < 0.05 || Math.abs(bw - 6) < 0.05);
   $('lbl-mux').textContent = `${(mux / 1e6).toFixed(3)}M ${std === 'dvbt2' ? 'T2 ' : ''}${mod}${duplex ? '' : ' (simplex)'}`;
-  const abK = parseInt($('f-ab').value, 10) || 128;
-  const maxVb = Math.max(350, Math.min(16000, Math.floor(((mux / 1000) * 0.84 - abK) / 50) * 50));
+  const muxKbps = mux / 1000;
+  const abSel = $('f-ab');
+  let abK = parseInt(abSel?.value, 10) || 128;
+  // Auto-step audio down on narrow BWs so audio + video stay comfortably inside 84% of net TS mux
+  const maxSafeTotal = Math.floor(muxKbps * 0.84);
+  if (autoRecommend && abSel) {
+    if (muxKbps < 1050 && abK > 64) { abSel.value = '64'; abK = 64; }
+    else if (muxKbps < 1550 && abK > 96) { abSel.value = '96'; abK = 96; }
+  }
+  if (abK > Math.floor(maxSafeTotal * 0.35) && abSel) {
+    const allowedAb = [...abSel.options].map(o => parseInt(o.value, 10)).filter(v => v > 0 && v <= Math.floor(maxSafeTotal * 0.35));
+    if (allowedAb.length) { abK = Math.max(...allowedAb); abSel.value = String(abK); }
+  }
+  const maxVb = Math.max(150, Math.min(16000, Math.floor((maxSafeTotal - abK) / 50) * 50));
   const sl = $('f-vb');
+  sl.min = String(Math.min(250, maxVb));
   sl.max = String(maxVb);
   if (autoRecommend) {
     const rec = (std === 'dvbt' && Math.abs(bw - 2) < 0.05 && mod === 'QPSK' && fec === '2/3' && gi === 0)
       ? 1100
-      : Math.max(350, Math.min(12000, Math.min(maxVb, Math.floor((maxVb * 0.85) / 50) * 50)));
+      : Math.max(Number(sl.min), Math.min(12000, Math.min(maxVb, Math.floor((maxVb * 0.85) / 50) * 50)));
     sl.value = String(rec);
   } else if (Number(sl.value) > maxVb) {
     sl.value = String(maxVb);
+  } else if (Number(sl.value) < Number(sl.min)) {
+    sl.value = sl.min;
   }
   $('lbl-vb').textContent = sl.value;
   const hint = $('lbl-mod-hint');
   if (hint) {
+    const budStr = `Budget: V+A ≤ ${maxSafeTotal} kbps (${(mux / 1e6).toFixed(2)}M mux)`;
     if (std === 'dvbt2') {
-      hint.textContent = `DVB-T2 2K Short LDPC · ${mod} ${fec} · ${(mux / 1e6).toFixed(2)} Mbps net TS · ${duplex ? 'Full-Duplex 6.86 MSPS' : 'Simplex clock'}`;
+      hint.textContent = fpgaHasT2HwFec
+        ? `DVB-T2 HW-FEC · ${mod} ${fec} · ${budStr}`
+        : `Hybrid v1 (ARM T2 FEC: 1M QPSK/16QAM, 2M QPSK) · ${budStr}`;
       hint.style.color = 'var(--accent)';
     } else if (mod === '16QAM') {
-      hint.textContent = '16-QAM: 2× bitrate · needs ~15–18 dB MER & linear PA (watch clip_count / IQ gain)';
+      hint.textContent = `16-QAM (FPGA HW FEC): ~15–18 dB MER · ${budStr}`;
       hint.style.color = 'var(--accent)';
     } else if (mod === '64QAM') {
-      hint.textContent = '64-QAM: 3× bitrate · needs ~21–24 dB MER & clean PA headroom (back off IQ gain/atten if clips occur)';
+      hint.textContent = `64-QAM (FPGA HW FEC): ~21–24 dB MER · ${budStr}`;
       hint.style.color = 'var(--accent)';
     } else {
-      hint.textContent = `QPSK: rugged ~7–10 dB MER · ${duplex ? 'Fixed 6.86 MSPS Full-Duplex' : 'Simplex clock (auto-restores on stop)'}`;
+      hint.textContent = `QPSK: rugged ~7–10 dB MER · ${budStr}`;
       hint.style.color = 'var(--muted)';
     }
   }
@@ -929,6 +1029,7 @@ function saveWcamPrefs() {
     vb: Number($('f-vb').value),
     ab: $('f-ab').value,
     acodec: ($('f-acodec')?.value === 'mp2') ? 'mp2' : 'aac',
+    vcodec: ($('f-vcodec')?.value === 'h265') ? 'h265' : 'h264',
     enc: $('f-enc').value || 'auto',
     att: parseFloat($('f-att').value),
     iqg: parseFloat($('f-iqg').value),
@@ -958,6 +1059,7 @@ if (savedWcamPrefs) {
   if (isFinite(savedWcamPrefs.freq)) setTxFreqUi(Number(savedWcamPrefs.freq));
   if (savedWcamPrefs.ab && [...$('f-ab').options].some(o => o.value === String(savedWcamPrefs.ab))) $('f-ab').value = String(savedWcamPrefs.ab);
   if (savedWcamPrefs.acodec && $('f-acodec') && [...$('f-acodec').options].some(o => o.value === String(savedWcamPrefs.acodec))) $('f-acodec').value = String(savedWcamPrefs.acodec);
+  if (savedWcamPrefs.vcodec && $('f-vcodec') && [...$('f-vcodec').options].some(o => o.value === String(savedWcamPrefs.vcodec))) $('f-vcodec').value = String(savedWcamPrefs.vcodec);
   if (savedWcamPrefs.enc && [...$('f-enc').options].some(o => o.value === String(savedWcamPrefs.enc))) $('f-enc').value = String(savedWcamPrefs.enc);
   updateBitrateBounds(false);
   if (isFinite(savedWcamPrefs.vb)) { $('f-vb').value = String(Math.min(Number($('f-vb').max), savedWcamPrefs.vb)); $('lbl-vb').textContent = $('f-vb').value; }
@@ -975,7 +1077,7 @@ let ws = null;
 let vEnc = null, aEnc = null;
 let vStop = false, aStop = false;
 let audioCtx = null, audioNode = null;
-let rxPlayer = null, rxWant = false, rxRecon = null;
+let rxPlayer = null, rxHevcWasm = null, rxHevcForceWasm = false, rxHevcWasmFrames = 0, rxHevcWasmMuted = true, rxWant = false, rxRecon = null;
 let attTimer = null, attDirtyUntil = 0, iqgTimer = null, iqgDirtyUntil = 0, freqDirtyUntil = 0;
 let frameCount = 0, sentBytes = 0, streamT0 = 0;
 
@@ -1149,10 +1251,11 @@ function mpegCrc32(buf, start, end) {
 }
 
 class TsMuxer {
-  constructor(onChunk, hasAudio = false, audioCodec = 'aac') {
+  constructor(onChunk, hasAudio = false, audioCodec = 'aac', videoCodec = 'h264') {
     this.onChunk = onChunk;
     this.hasAudio = !!hasAudio;
     this.audioCodec = (audioCodec === 'mp2') ? 'mp2' : 'aac';
+    this.videoCodec = (videoCodec === 'h265') ? 'h265' : 'h264';
     this.cc = { 0x0000: 0, 0x0640: 0, 0x0641: 0, 0x0642: 0 };
     this.buf = new Uint8Array(188 * 64);
     this.bufPos = 0;
@@ -1203,8 +1306,8 @@ class TsMuxer {
     pmt[m+5] = 0xC1; pmt[m+6] = 0x00; pmt[m+7] = 0x00;
     pmt[m+8] = 0xE6; pmt[m+9] = 0x41; // PCR PID 0x0641
     pmt[m+10] = 0xF0; pmt[m+11] = 0x00;
-    // Video ES: H.264 (0x1B) PID 0x0641
-    pmt[m+12] = 0x1B; pmt[m+13] = 0xE6; pmt[m+14] = 0x41; pmt[m+15] = 0xF0; pmt[m+16] = 0x00;
+    // Video ES: H.265/HEVC (0x24) or H.264/AVC (0x1B) on PID 0x0641
+    pmt[m+12] = (this.videoCodec === 'h265') ? 0x24 : 0x1B; pmt[m+13] = 0xE6; pmt[m+14] = 0x41; pmt[m+15] = 0xF0; pmt[m+16] = 0x00;
     let crcPos = m + 17;
     if (this.hasAudio) {
       // Audio ES: MPEG-1 Layer II MP2 (0x03) or AAC ADTS (0x0F) on PID 0x0642
@@ -1584,6 +1687,7 @@ const autoGrabTimer = setInterval(tryAutoGrabCamera, 1800);
 
 let pageUnloading = false;
 let certFailStreak = 0;
+let certEverOk = false;
 let pollSdrTimer = null;
 let hbSdrTimer = null;
 const pageAbort = new AbortController();
@@ -1660,6 +1764,15 @@ function countH264Slices(raw) {
     }
   }
   return slices;
+}
+
+let hevcWasmPreloaded = false;
+function preloadHevcWasmAssets() {
+  if (hevcWasmPreloaded) return;
+  hevcWasmPreloaded = true;
+  const baseDir = new URL('./', location.href).href;
+  fetch(new URL('hevc_enc.wasm', baseDir).href).catch(() => {});
+  fetch(new URL('hevc_enc_worker.js', baseDir).href).catch(() => {});
 }
 
 function preloadWasmAssets() {
@@ -1794,6 +1907,39 @@ async function startStreaming(modeOverride = '') {
   if (!forceSw && !forceWasm) showErr('');
   await stopStreaming(false, true);
   if (myGen !== streamGen) return;
+
+  syncStdUi();
+  updateBitrateBounds(false);
+  const dp = curDvbtParams();
+  if (dp.std === 'ntsc_am' || dp.std === 'ntsc_fm') {
+    const isFm = dp.std === 'ntsc_fm';
+    const txPort = parseInt($('f-tx-port')?.value, 10) === 2 ? 2 : 1;
+    const ar = await fetch(TX_HTTP + '/api/tx/start', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        standard: dp.std,
+        freq_mhz: curTxFreq(),
+        rf_port: txPort,
+        ntsc_audio_mhz: isFm ? 6.0 : 4.5,
+        require_heartbeat: true
+      }),
+    }).catch(() => null);
+    if (myGen !== streamGen) return;
+    if (ar && ar.status === 401) { showAuthGate(true); return; }
+    if (!ar || !ar.ok) {
+      const ej = ar ? await ar.json().catch(() => ({})) : {};
+      showErr(ej.error || `NTSC TX start rejected (HTTP ${ar ? ar.status : 'net'})`);
+      return;
+    }
+    streaming = true;
+    $('b-cam').textContent = isFm ? 'TX: NTSC FM-ATV' : 'TX: NTSC AM-VSB';
+    $('b-cam').className = 'badge ok';
+    fetch(TX_HTTP + '/api/tx/heartbeat', { method: 'POST', credentials: 'same-origin', headers: authHeaders({ 'Content-Type': 'application/json' }), body: '{}' }).catch(() => {});
+    return;
+  }
+
   try {
     await openCamera();
   } catch (e) {
@@ -1802,25 +1948,48 @@ async function startStreaming(modeOverride = '') {
   }
   if (myGen !== streamGen) return;
 
-  const dp = curDvbtParams();
-  const muxBps = calcDvbtMuxBps(dp.bw, dp.fec, dp.gi, dp.mod);
-  const vb = (Number($('f-vb').value) || 1100) * 1000;
+  const muxBps = dp.mux;
   const ab = (Number($('f-ab').value) || 128) * 1000;
+  const maxSafeVb = Math.max(150000, Math.floor(muxBps * 0.84 - ab));
+  const vb = Math.min(maxSafeVb, (Number($('f-vb').value) || 1100) * 1000);
   const vt = mediaStream.getVideoTracks()[0];
   const s = vt.getSettings();
-  const w = (s.width || curRes().w) & ~1;
-  const h = (s.height || curRes().h) & ~1;
+  const rawW = (s.width || curRes().w) & ~1;
+  const rawH = (s.height || curRes().h) & ~1;
+  const w = Math.max(64, Math.min(1920, rawW)) & ~1;
+  const h = Math.max(64, Math.min(1080, rawH)) & ~1;
   const fps = curFps();
 
+  const wantHevcReq = ($('f-vcodec')?.value === 'h265');
+  const useHevc = wantHevcReq;
+  let hevcWebCodecsOk = false;
+  if (useHevc && !forceWasm && !forceSw && encSel !== 'wasm' && encSel !== 'sw' && typeof VideoEncoder !== 'undefined') {
+    const hevcProbeCands = [
+      { codec: 'hev1.1.6.L120.90', width: w, height: h, bitrate: vb, framerate: fps, bitrateMode: 'constant', latencyMode: 'realtime', hevc: { format: 'annexb' }, hardwareAcceleration: 'prefer-hardware' },
+      { codec: 'hev1.1.6.L93.B0',  width: w, height: h, bitrate: vb, framerate: fps, bitrateMode: 'constant', latencyMode: 'realtime', hevc: { format: 'annexb' }, hardwareAcceleration: 'prefer-hardware' },
+      { codec: 'hvc1.1.6.L120.90', width: w, height: h, bitrate: vb, framerate: fps, bitrateMode: 'constant', latencyMode: 'realtime', hevc: { format: 'annexb' }, hardwareAcceleration: 'prefer-hardware' },
+      { codec: 'hev1.1.6.L120.90', width: w, height: h, bitrate: vb, framerate: fps, hevc: { format: 'annexb' }, hardwareAcceleration: 'prefer-hardware' },
+    ];
+    for (const hc of hevcProbeCands) {
+      try {
+        const sup = await VideoEncoder.isConfigSupported(hc);
+        if (sup && sup.supported) { hevcWebCodecsOk = true; break; }
+      } catch (e) {}
+    }
+  }
+  if (myGen !== streamGen) return;
+
   // Ensure Auto multi-slice probe has completed for this exact camera resolution BEFORE opening /ws/tx
-  if (!forceSw && !forceWasm && encSel === 'auto' && typeof VideoEncoder !== 'undefined') {
+  if (!useHevc && !forceSw && !forceWasm && encSel === 'auto' && typeof VideoEncoder !== 'undefined') {
     if (autoProbeKey !== `${w}x${h}` || autoProbePromise) {
       await probeBrowserEncoder(w, h);
       if (myGen !== streamGen) return;
     }
   }
-  const useWasm = forceWasm || encSel === 'wasm' || typeof VideoEncoder === 'undefined' ||
-                  (!forceSw && encSel === 'auto' && autoNeedsWasm);
+  const useWasm = useHevc
+    ? (forceWasm || forceSw || encSel === 'wasm' || encSel === 'sw' || !hevcWebCodecsOk)
+    : (forceWasm || encSel === 'wasm' || typeof VideoEncoder === 'undefined' ||
+       (!forceSw && encSel === 'auto' && autoNeedsWasm));
 
   // Optional auto-arm SDR TX before opening WebSocket (keep shared SDR atten_db & iq_gain_db!)
   if ($('f-arm').checked) {
@@ -1842,7 +2011,10 @@ async function startStreaming(modeOverride = '') {
   }
 
   const wsTok = getAuthToken();
-  const wsUrl = (!SINGLE_PORT && wsTok) ? `${TX_WS}?token=${encodeURIComponent(wsTok)}` : TX_WS;
+  const wsParams = [];
+  if (!SINGLE_PORT && wsTok) wsParams.push(`token=${encodeURIComponent(wsTok)}`);
+  if (useHevc) wsParams.push('vcodec=h265');
+  const wsUrl = wsParams.length ? `${TX_WS}?${wsParams.join('&')}` : TX_WS;
   ws = new WebSocket(wsUrl);
   ws.binaryType = 'arraybuffer';
   await new Promise((resolve, reject) => {
@@ -1867,29 +2039,27 @@ async function startStreaming(modeOverride = '') {
   frameCount = 0; sentBytes = 0; streamT0 = performance.now();
   resetDiag();
   diag.camSettings = { width: s.width, height: s.height, frameRate: s.frameRate, targetW: w, targetH: h, targetFps: fps, targetVb: vb, targetAb: ab };
-  if (!rxPlayer && !rxWcAbort) startRxMonitor();
+  if (!rxPlayer && !rxHevcWasm && !rxWcAbort) startRxMonitor();
 
   // Determine audio encoding path BEFORE creating TsMuxer so PMT stream_type (0x03 MP2 vs 0x0F AAC)
   // is declared accurately and never declares an empty Audio PID 0x0642.
+  // NOTE: Onboard static ffmpeg_remux_arm parses MPEG-1 Layer II (MP2, 0x03) natively without an AAC decoder
+  // (MPEG-TS AAC 0x0F fails probe with "sample rate not set"), so always use local WASM MP2 for /ws/tx.
   const at = mediaStream.getAudioTracks()[0];
-  const wantAudioCodec = ($('f-acodec')?.value === 'mp2') ? 'mp2' : 'aac';
   let aCfg = null;
   let useWasmMp2 = false;
   let mp2Mod = null;
   if (at) {
-    if (wantAudioCodec === 'aac' && typeof AudioEncoder !== 'undefined' && typeof MediaStreamTrackProcessor !== 'undefined') {
-      const tryACfg = { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: ab };
-      const aSup = await AudioEncoder.isConfigSupported(tryACfg).catch(() => ({ supported: false }));
-      if (aSup.supported) aCfg = tryACfg;
-    }
-    if (wantAudioCodec === 'mp2' || !aCfg) {
-      try {
-        mp2Mod = await loadMp2Wasm();
-        useWasmMp2 = true;
-        aCfg = { codec: 'mp2-wasm', sampleRate: 48000, numberOfChannels: 2, bitrate: ab };
-      } catch (e) {
-        diag.encErrors.push('MP2_WASM:' + e.message);
-        if (wantAudioCodec === 'mp2') showErr('WASM MP2 encoder failed to load: ' + e.message);
+    try {
+      mp2Mod = await loadMp2Wasm();
+      useWasmMp2 = true;
+      aCfg = { codec: 'mp2-wasm', sampleRate: 48000, numberOfChannels: 2, bitrate: ab };
+    } catch (e) {
+      diag.encErrors.push('MP2_WASM:' + e.message);
+      if (typeof AudioEncoder !== 'undefined' && typeof MediaStreamTrackProcessor !== 'undefined') {
+        const tryACfg = { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: ab, aac: { format: 'adts' } };
+        const aSup = await AudioEncoder.isConfigSupported(tryACfg).catch(() => ({ supported: false }));
+        if (aSup.supported) aCfg = tryACfg;
       }
     }
   }
@@ -1941,24 +2111,32 @@ async function startStreaming(modeOverride = '') {
         diag.wsDroppedChunks++;
       }
     }
-  }, Boolean(aCfg), useWasmMp2 ? 'mp2' : 'aac');
+  }, Boolean(aCfg), useWasmMp2 ? 'mp2' : 'aac', useHevc ? 'h265' : 'h264');
   // Independent video/audio timestamp bases (V4L2 camera clock vs PulseAudio clock can have different epochs!)
   let vBaseTsUs = null, aBaseTsUs = null;
   let vLastPts90 = -1, aLastPts90 = -1;
   const H264_AUD = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x09, 0xF0]);
+  const HEVC_AUD = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50]);
 
   let usingHw = false;
   let hwFallbackTriggered = false;
   let wasmFallbackTriggered = false;
 
   const triggerSwFallback = (reason) => {
-    if (hwFallbackTriggered || !usingHw || forceSw || !streaming || myGen !== streamGen) return;
+    if (hwFallbackTriggered || (!usingHw && !useHevc) || forceSw || !streaming || myGen !== streamGen) return;
     hwFallbackTriggered = true;
     diag.encErrors.push('HW_FALLBACK:' + reason);
-    showErr(`Hardware H.264 failed at ${w}×${h} (${reason}) — switching to Software encoder...`);
-    setTimeout(() => {
-      if (streaming && myGen === streamGen) startStreaming('sw');
-    }, 50);
+    if (useHevc) {
+      showErr(`Hardware H.265 failed at ${w}×${h} (${reason}) — switching to Local WASM H.265 encoder...`);
+      setTimeout(() => {
+        if (streaming && myGen === streamGen) startStreaming('wasm');
+      }, 50);
+    } else {
+      showErr(`Hardware H.264 failed at ${w}×${h} (${reason}) — switching to Software encoder...`);
+      setTimeout(() => {
+        if (streaming && myGen === streamGen) startStreaming('sw');
+      }, 50);
+    }
   };
 
   const triggerWasmFallback = (slices) => {
@@ -1973,11 +2151,17 @@ async function startStreaming(modeOverride = '') {
 
   const onEncodedH264Chunk = (raw, isKey, tsUs) => {
     if (!streaming || myGen !== streamGen) return;
-    const slices = inspectH264Chunk(raw, isKey);
-    // Auto-switch Linux Chrome multi-slice OpenH264 (4/8 slices) into Local 1-Slice WASM Worker
-    if (!useWasm && slices > 1 && encSel === 'auto') {
-      triggerWasmFallback(slices);
-      return;
+    if (!useHevc) {
+      const slices = inspectH264Chunk(raw, isKey);
+      // Auto-switch Linux Chrome multi-slice OpenH264 (4/8 slices) into Local 1-Slice WASM Worker
+      if (!useWasm && slices > 1 && encSel === 'auto') {
+        triggerWasmFallback(slices);
+        return;
+      }
+    } else {
+      diag.videoFrames++;
+      diag.videoBytes += raw.length;
+      if (isKey) diag.keyFrames++;
     }
     if (vBaseTsUs === null) {
       vBaseTsUs = tsUs;
@@ -1991,31 +2175,43 @@ async function startStreaming(modeOverride = '') {
       if (jumpMs > diag.vPtsMaxJumpMs) diag.vPtsMaxJumpMs = Math.round(jumpMs);
     }
     vLastPts90 = pts90;
-    // Prepend standard 6-byte H.264 Access Unit Delimiter if absent
-    const hasAud = raw.length > 5 && raw[0] === 0 && raw[1] === 0 && ((raw[2] === 0 && raw[3] === 1 && (raw[4] & 0x1F) === 9) || (raw[2] === 1 && (raw[3] & 0x1F) === 9));
     let data = raw;
-    if (!hasAud) {
-      data = new Uint8Array(H264_AUD.length + raw.length);
-      data.set(H264_AUD, 0);
-      data.set(raw, H264_AUD.length);
+    if (useHevc) {
+      // Prepend standard 7-byte HEVC Access Unit Delimiter (NAL type 35 = 0x46 0x01) if absent
+      const hasAud = raw.length > 5 && raw[0] === 0 && raw[1] === 0 &&
+                     ((raw[2] === 0 && raw[3] === 1 && ((raw[4] >> 1) & 0x3F) === 35) ||
+                      (raw[2] === 1 && ((raw[3] >> 1) & 0x3F) === 35));
+      if (!hasAud) {
+        data = new Uint8Array(HEVC_AUD.length + raw.length);
+        data.set(HEVC_AUD, 0);
+        data.set(raw, HEVC_AUD.length);
+      }
+    } else {
+      // Prepend standard 6-byte H.264 Access Unit Delimiter if absent
+      const hasAud = raw.length > 5 && raw[0] === 0 && raw[1] === 0 && ((raw[2] === 0 && raw[3] === 1 && (raw[4] & 0x1F) === 9) || (raw[2] === 1 && (raw[3] & 0x1F) === 9));
+      if (!hasAud) {
+        data = new Uint8Array(H264_AUD.length + raw.length);
+        data.set(H264_AUD, 0);
+        data.set(raw, H264_AUD.length);
+      }
     }
     muxer.writePes(0x0641, 0xE0, data, pts90, isKey, true);
   };
 
   if (useWasm) {
-    // Local 1-Slice H.264 WASM SIMD128 Web Worker (strict slices=1 Annex-B)
+    // Local WASM SIMD128 Web Worker: H.265/HEVC Main Profile (hevc_enc.wasm) or 1-Slice H.264 (h264_1slice.wasm)
     const baseDir = new URL('./', location.href).href;
-    const workerUrl = new URL('h264_1slice_worker.js', baseDir).href;
-    const jsUrl = new URL('h264_1slice.js', baseDir).href;
-    const wasmUrl = new URL('h264_1slice.wasm', baseDir).href;
-    const initSpeed = (w >= 1920) ? 8 : 5;
+    const workerUrl = new URL(useHevc ? 'hevc_enc_worker.js?v=2' : 'h264_1slice_worker.js', baseDir).href;
+    const jsUrl = useHevc ? '' : new URL('h264_1slice.js', baseDir).href;
+    const wasmUrl = new URL(useHevc ? 'hevc_enc.wasm?v=2' : 'h264_1slice.wasm', baseDir).href;
+    const initSpeed = useHevc ? ((w >= 1920) ? 7 : 6) : ((w >= 1920) ? 8 : 5);
     const wk = new Worker(workerUrl);
     wasmEncWorker = wk;
     wasmInFlight = 0;
 
     let wasmReadyOk = false;
     await new Promise((resolve, reject) => {
-      const tm = setTimeout(() => reject(new Error('WASM 1-Slice Worker init timeout')), 6000);
+      const tm = setTimeout(() => reject(new Error(useHevc ? 'WASM H.265 Worker init timeout' : 'WASM 1-Slice Worker init timeout')), 6000);
       wk.onmessage = (ev) => {
         const m = ev.data;
         if (!m) return;
@@ -2030,7 +2226,7 @@ async function startStreaming(modeOverride = '') {
       };
       wk.onerror = (e) => {
         clearTimeout(tm);
-        reject(new Error('WASM worker script error: ' + (e.message || 'failed to load h264_1slice_worker.js')));
+        reject(new Error('WASM worker script error: ' + (e.message || (useHevc ? 'failed to load hevc_enc_worker.js' : 'failed to load h264_1slice_worker.js'))));
       };
       wk.postMessage({
         type: 'init',
@@ -2049,9 +2245,10 @@ async function startStreaming(modeOverride = '') {
     });
     if (myGen !== streamGen || !wasmReadyOk || !streaming) return;
 
-    diag.chosenCfg = { codec: 'avc1.42E028', width: w, height: h, framerate: fps, bitrate: activeEncVb, wasm: true, speed: initSpeed };
-    $('lbl-codec').textContent = `H.264 (WASM · 1 slice)${aCfg ? ' + AAC' : ' (Video-Only)'}`;
-    if ($('lbl-enc-probe')) $('lbl-enc-probe').textContent = `${w}×${h}: WASM 1-Slice`;
+    const audTag = aCfg ? (useWasmMp2 ? ' + MP2' : ' + AAC') : ' (Video-Only)';
+    diag.chosenCfg = { codec: useHevc ? 'hev1.1.6.L120.90' : 'avc1.42E028', width: w, height: h, framerate: fps, bitrate: activeEncVb, wasm: true, speed: initSpeed };
+    $('lbl-codec').textContent = useHevc ? `H.265 / HEVC (WASM)${audTag}` : `H.264 (WASM · 1 slice)${audTag}`;
+    if ($('lbl-enc-probe')) $('lbl-enc-probe').textContent = useHevc ? `${w}×${h}: H.265 WASM` : `${w}×${h}: WASM 1-Slice`;
 
     wk.onmessage = (ev) => {
       if (myGen !== streamGen || !streaming) return;
@@ -2061,7 +2258,9 @@ async function startStreaming(modeOverride = '') {
         wasmInFlight = Math.max(0, wasmInFlight - 1);
         onEncodedH264Chunk(m.data, Boolean(m.isKey), m.tsUs);
         if ((diag.videoFrames % fps) === 1 && typeof m.encodeMs === 'number') {
-          $('lbl-codec').textContent = `H.264 (WASM · 1 slice · ${m.encodeMs.toFixed(0)}ms)${aCfg ? ' + AAC' : ''}`;
+          $('lbl-codec').textContent = useHevc
+            ? `H.265 / HEVC (WASM · ${m.encodeMs.toFixed(0)}ms)${audTag}`
+            : `H.264 (WASM · 1 slice · ${m.encodeMs.toFixed(0)}ms)${audTag}`;
         }
       } else if (m.type === 'drop') {
         wasmInFlight = Math.max(0, wasmInFlight - 1);
@@ -2090,7 +2289,14 @@ async function startStreaming(modeOverride = '') {
       },
     });
     // Use latencyMode: 'realtime' so Firefox x264 does NOT buffer 50 frames (1.67 s) of rc-lookahead
-    const baseCfg = {
+    const baseCfg = useHevc ? {
+      width: w, height: h,
+      bitrate: vb,
+      framerate: fps,
+      bitrateMode: 'constant',
+      latencyMode: 'realtime',
+      hevc: { format: 'annexb' },
+    } : {
       width: w, height: h,
       bitrate: vb,
       framerate: fps,
@@ -2100,7 +2306,15 @@ async function startStreaming(modeOverride = '') {
     };
     const baseQual = { ...baseCfg, latencyMode: 'quality' };
     const wantSw = forceSw || (encSel === 'sw');
-    const hwCandidates = [
+    const hwCandidates = useHevc ? [
+      { ...baseCfg, codec: 'hev1.1.6.L120.90', hardwareAcceleration: 'prefer-hardware' },
+      { ...baseCfg, codec: 'hev1.1.6.L93.B0',  hardwareAcceleration: 'prefer-hardware' },
+      { ...baseCfg, codec: 'hvc1.1.6.L120.90', hardwareAcceleration: 'prefer-hardware' },
+      { ...baseCfg, codec: 'hvc1.1.6.L93.B0',  hardwareAcceleration: 'prefer-hardware' },
+      { ...baseCfg, codec: 'hev1.1.6.L120.90' },
+      { ...baseCfg, codec: 'hvc1.1.6.L120.90' },
+      { ...baseQual, codec: 'hev1.1.6.L120.90' },
+    ] : [
       // Prefer single-slice GPU hardware encoders (Windows NVENC/QSV/AMF, macOS VideoToolbox, Linux VAAPI)
       { ...baseCfg, codec: 'avc1.42E028', hardwareAcceleration: 'prefer-hardware' },
       { ...baseCfg, codec: 'avc1.42E02A', hardwareAcceleration: 'prefer-hardware' },
@@ -2108,7 +2322,7 @@ async function startStreaming(modeOverride = '') {
       { ...baseCfg, codec: 'avc1.4D0028', hardwareAcceleration: 'prefer-hardware' },
       { ...baseCfg, codec: 'avc1.640028', hardwareAcceleration: 'prefer-hardware' },
     ];
-    const swCandidates = [
+    const swCandidates = useHevc ? hwCandidates : [
       // Explicit software realtime encoder (x264 zero-lookahead / OpenH264)
       { ...baseCfg, codec: 'avc1.42E028', hardwareAcceleration: 'prefer-software' },
       { ...baseCfg, codec: 'avc1.42E02A', hardwareAcceleration: 'prefer-software' },
@@ -2167,8 +2381,8 @@ async function startStreaming(modeOverride = '') {
       await stopStreaming(false);
       return;
     }
-    // Watchdog: if a hardware encoder claims support at 1080p but outputs 0 frames in 2.5 s, fall back to SW
-    if (usingHw && !forceSw) {
+    // Watchdog: if a hardware/WebCodecs encoder claims support but outputs 0 frames in 2.5 s, fall back to SW/WASM
+    if ((usingHw || useHevc) && !forceSw) {
       setTimeout(() => {
         if (streaming && myGen === streamGen && diag && diag.videoFrames === 0) {
           triggerSwFallback('no frames in 2.5s');
@@ -3066,6 +3280,13 @@ function stopRxMonitor(keepWant = false, standbyMode = 'standby') {
     try { rxPlayer.pause(); rxPlayer.unload(); rxPlayer.detachMediaElement(); rxPlayer.destroy(); } catch (e) {}
     rxPlayer = null;
   }
+  if (rxHevcWasm) {
+    try { rxHevcWasm.destroy(); } catch (e) {}
+    rxHevcWasm = null;
+  }
+  rxHevcWasmFrames = 0;
+  const waBtn = $('btn-rx-wasm-audio');
+  if (waBtn) waBtn.style.display = 'none';
   if (rxWcAbort) {
     try { rxWcAbort.abort(); } catch (e) {}
     rxWcAbort = null;
@@ -3078,6 +3299,11 @@ function stopRxMonitor(keepWant = false, standbyMode = 'standby') {
   rxWcGotKey = false;
   rxWcCanvasReady = false;
   rxUsingWc = false;
+  window.__rxNtscRunning = false;
+  const nImg = $('rx-ntsc-img');
+  if (nImg) { nImg.src = ''; nImg.style.display = 'none'; }
+  const nAud = $('rx-ntsc-aud');
+  if (nAud) { try { nAud.pause(); nAud.removeAttribute('src'); nAud.load(); } catch (e) {} }
   if (standbyMode !== null) {
     $('rx-vid').style.display = 'none';
     $('rx-canvas').style.display = 'none';
@@ -3195,27 +3421,97 @@ function startRxMonitor() {
   stopRxMonitor(true, null);
   const ph = $('rx-ph');
   if (ph) ph.style.display = 'none';
-  $('rx-vid').style.display = 'block';
-  $('rx-canvas').style.display = 'none';
-  if (!window.mpegts || !mpegts.isSupported()) return;
   const v = $('rx-vid');
+  const cvs = $('rx-canvas');
+  const waBtn = $('btn-rx-wasm-audio');
   const rxTok = getAuthToken();
   const baseRxStreamUrl = RX_HTTP + '/stream.ts';
   const rxSameOrigin = baseRxStreamUrl.startsWith(location.origin + '/');
   const rxStreamUrl = (!rxSameOrigin && rxTok) ? (baseRxStreamUrl + '?token=' + encodeURIComponent(rxTok)) : baseRxStreamUrl;
+  const curRxMode = window.__rxLastMode || 'dvbt';
+  if (curRxMode === 'ntsc_am' || curRxMode === 'ntsc_fm') {
+    v.style.display = 'none';
+    cvs.style.display = 'none';
+    const nImg = $('rx-ntsc-img');
+    const nAud = $('rx-ntsc-aud');
+    const qs = rxTok ? (`?token=${encodeURIComponent(rxTok)}&t=${Date.now()}`) : (`?t=${Date.now()}`);
+    if (nImg) { nImg.src = RX_HTTP + '/ntsc.mjpg' + qs; nImg.style.display = 'block'; }
+    if (nAud && !window.__rxNtscMuted) {
+      nAud.src = RX_HTTP + '/ntsc.wav' + qs;
+      nAud.play().catch(() => {});
+    }
+    window.__rxNtscRunning = true;
+    $('rx-pill').textContent = `SDR RX · ${curRxMode === 'ntsc_fm' ? 'NTSC FM-ATV' : 'NTSC AM-VSB'} LIVE`;
+    $('rx-pill').className = 'vid-pill live';
+    return;
+  }
+  const isHevcRx = (window.__rxLastVideoCodec === 'H.265');
+  const hevcMseOk = (typeof MediaSource !== 'undefined' && typeof MediaSource.isTypeSupported === 'function') &&
+    (MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"') || MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.1.L93.B0"'));
+
+  if (isHevcRx && (!hevcMseOk || rxHevcForceWasm) && typeof window.HevcWasmRxPlayer === 'function') {
+    v.style.display = 'none';
+    cvs.style.display = 'block';
+    if (waBtn) {
+      waBtn.style.display = 'inline-block';
+      waBtn.textContent = rxHevcWasmMuted ? '🔇 Unmute Audio' : '🔊 Audio On';
+    }
+    const baseDir = new URL('./', location.href).href;
+    const hp = new window.HevcWasmRxPlayer({
+      canvas: cvs,
+      url: rxStreamUrl,
+      credentials: rxSameOrigin ? 'same-origin' : 'omit',
+      headers: rxSameOrigin ? authHeaders() : {},
+      wasmUrl: new URL('hevc_dec.wasm?v=1', baseDir).href,
+      workerUrl: new URL('hevc_dec_worker.js?v=1', baseDir).href,
+      muted: rxHevcWasmMuted,
+      onInfo: (info) => {
+        if (rxHevcWasm !== hp) return;
+        $('rx-pill').textContent = `SDR RX · LIVE ${info.width}×${info.height} · H.265 (WASM)`;
+        $('rx-pill').className = 'vid-pill live';
+      },
+      onStats: (st) => {
+        if (rxHevcWasm !== hp) return;
+        rxHevcWasmFrames = st.frames || rxHevcWasmFrames;
+        const fpsTag = st.fps ? ` ${st.fps}fps` : '';
+        $('rx-pill').textContent = `SDR RX · LIVE ${st.width}×${st.height} · H.265 (WASM${fpsTag})`;
+        $('rx-pill').className = 'vid-pill live';
+      },
+      onError: () => {
+        if (rxHevcWasm !== hp || !rxWant || rxRecon) return;
+        if (!window.__rxLastCarrier) {
+          stopRxMonitor(true, 'waiting');
+          return;
+        }
+        $('rx-pill').textContent = 'SDR RX · RECONNECTING H.265...';
+        rxRecon = setTimeout(() => { rxRecon = null; if (rxWant && window.__rxLastCarrier) startRxMonitor(); else stopRxMonitor(true, 'waiting'); }, 700);
+      },
+    });
+    rxHevcWasm = hp;
+    rxHevcWasmFrames = 0;
+    hp.start();
+    $('rx-pill').textContent = 'SDR RX · H.265 WASM CONNECTING...';
+    $('rx-pill').className = 'vid-pill live';
+    return;
+  }
+
+  v.style.display = 'block';
+  cvs.style.display = 'none';
+  if (waBtn) waBtn.style.display = 'none';
+  if (!window.mpegts || !mpegts.isSupported()) return;
   const p = mpegts.createPlayer(
     { type: 'mpegts', isLive: true, url: rxStreamUrl, hasAudio: true, hasVideo: true, withCredentials: rxSameOrigin },
     {
       enableWorker: true,
-      enableStashBuffer: false,
+      enableStashBuffer: isHevcRx,
       stashInitialSize: (VIA_CF ? 128 : 64) * 1024,
-      liveBufferLatencyChasing: true,
+      liveBufferLatencyChasing: !isHevcRx,
       liveBufferLatencyMaxLatency: VIA_CF ? 1.4 : 0.75,
       liveBufferLatencyMinRemain: VIA_CF ? 0.35 : 0.18,
       liveSync: true,
-      liveSyncTargetLatency: VIA_CF ? 0.55 : 0.25,
-      liveSyncMaxLatency: VIA_CF ? 1.3 : 0.65,
-      liveSyncPlaybackRate: 1.08,
+      liveSyncTargetLatency: VIA_CF ? 0.55 : (isHevcRx ? 0.45 : 0.25),
+      liveSyncMaxLatency: VIA_CF ? 1.3 : (isHevcRx ? 1.0 : 0.65),
+      liveSyncPlaybackRate: isHevcRx ? 1.04 : 1.08,
       autoCleanupSourceBuffer: true,
       autoCleanupMaxBackwardDuration: 6,
       autoCleanupMinBackwardDuration: 2,
@@ -3229,12 +3525,16 @@ function startRxMonitor() {
       stopRxMonitor(true, 'waiting');
       return;
     }
+    if (window.__rxLastVideoCodec === 'H.265' && typeof window.HevcWasmRxPlayer === 'function') {
+      rxHevcForceWasm = true;
+    }
     $('rx-pill').textContent = 'SDR RX · RECONNECTING...';
     rxRecon = setTimeout(() => { rxRecon = null; if (rxWant && window.__rxLastCarrier) startRxMonitor(); else stopRxMonitor(true, 'waiting'); }, 700);
   });
   p.on(mpegts.Events.MEDIA_INFO, (info) => {
     if (rxPlayer !== p) return;
-    $('rx-pill').textContent = `SDR RX · LIVE ${info.width ? info.width + '×' + info.height : ''}`;
+    const vcTag = window.__rxLastVideoCodec === 'H.265' ? ' · H.265' : '';
+    $('rx-pill').textContent = `SDR RX · LIVE ${info.width ? info.width + '×' + info.height : ''}${vcTag}`;
     $('rx-pill').className = 'vid-pill live';
   });
   p.load();
@@ -3243,6 +3543,13 @@ function startRxMonitor() {
   $('rx-pill').textContent = 'SDR RX · CONNECTING...';
   $('rx-pill').className = 'vid-pill live';
 }
+
+$('btn-rx-wasm-audio')?.addEventListener('click', () => {
+  rxHevcWasmMuted = !rxHevcWasmMuted;
+  if (rxHevcWasm) rxHevcWasm.setMuted(rxHevcWasmMuted);
+  const waBtn = $('btn-rx-wasm-audio');
+  if (waBtn) waBtn.textContent = rxHevcWasmMuted ? '🔇 Unmute Audio' : '🔊 Audio On';
+});
 
 // UI Bindings
 $('f-cam').addEventListener('change', () => {
@@ -3279,13 +3586,42 @@ document.querySelectorAll('.fps-btn').forEach(b => b.addEventListener('click', (
   if (streaming) startStreaming();
   else if (mediaStream) openCamera().catch(() => {});
 }));
+$('f-vcodec')?.addEventListener('change', () => {
+  saveWcamPrefs();
+  if ($('f-vcodec')?.value === 'h265') preloadHevcWasmAssets();
+  if (streaming) startStreaming();
+});
+// Probe WebCodecs H.265/HEVC TX capability on page load (WASM H.265 always available as universal fallback)
+(async () => {
+  const hint = $('lbl-vcodec-hint');
+  if (!hint) return;
+  let ok = false;
+  if (typeof VideoEncoder !== 'undefined') {
+    for (const c of ['hev1.1.6.L120.90', 'hev1.1.6.L93.B0', 'hvc1.1.6.L120.90']) {
+      try {
+        const s = await VideoEncoder.isConfigSupported({ codec: c, width: 1280, height: 720, bitrate: 1500000, framerate: 30, hevc: { format: 'annexb' } });
+        if (s && s.supported) { ok = true; break; }
+      } catch (e) {}
+    }
+  }
+  hint.textContent = ok ? 'H.264 / H.265 (GPU + WASM)' : 'H.264 / H.265 (WASM Ready)';
+  if ($('f-vcodec')?.value === 'h265') preloadHevcWasmAssets();
+})();
 $('f-std')?.addEventListener('change', () => {
+  const st = $('f-std')?.value || 'dvbt';
+  const cf = curTxFreq();
+  if (st === 'ntsc_am' && (false)) {
+    setTxFreqUi(434.0);
+  } else if (st === 'ntsc_fm' && cf < 900) {
+    setTxFreqUi(1280.0);
+  }
   syncStdUi();
   updateBitrateBounds(true);
   saveWcamPrefs();
   if (streaming) startStreaming();
 });
 ['f-bw', 'f-mod', 'f-fec', 'f-gi', 'f-t2pp'].forEach(id => $(id)?.addEventListener('change', () => {
+  if (id === 'f-bw') syncStdUi();
   updateBitrateBounds(true);
   saveWcamPrefs();
   if (streaming) startStreaming();
@@ -3363,32 +3699,69 @@ $('f-tx-port')?.addEventListener('change', async () => {
   } catch (e) {}
   if (streaming) startStreaming();
 });
-async function applyRxPortOrStd() {
+window.__rxNtscMuted = true;
+async function applyRxPortOrStd(overrideFreqMhz, overrideAudioMhz) {
   const rp = parseInt($('f-rx-port')?.value, 10) || 1;
   const rstd = $('f-rx-std')?.value || 'auto';
+  const isNtsc = (rstd === 'ntsc_am' || rstd === 'ntsc_fm');
+  const nbar = $('rx-ntsc-bar');
+  if (nbar) nbar.style.display = isNtsc ? 'flex' : 'none';
   try {
     const rr = await fetch(RX_HTTP + '/api/status', { headers: authHeaders() });
     const r = await rr.json();
+    const audMhz = overrideAudioMhz || parseFloat($('f-ntsc-aud')?.value) || (rstd === 'ntsc_fm' ? 6.0 : 4.5);
+    const freqUse = (overrideFreqMhz && isFinite(overrideFreqMhz))
+      ? overrideFreqMhz
+      : (isNtsc && (!r.freq_hz || Math.abs(r.freq_hz / 1e6 - 434.0) > 100 && rstd === 'ntsc_am') ? 434.0 : (r.freq_hz ? (r.freq_hz / 1e6) : 434.0));
     const cfg = {
-      rx_standard: rstd,
+      rx_standard: isNtsc ? 'auto' : rstd,
       rx_mode: rstd,
       rf_port: rp,
-      freq_mhz: r.freq_hz ? (r.freq_hz / 1e6) : 434.0,
+      freq_mhz: freqUse,
       bw_mhz: (r.fpga && r.fpga.decim3) ? 2 : 6,
       fec_rate: r.fec_rate || '1/2',
       gi_sel: r.gi_sel || 0,
       gain_mode: r.gain_mode || 'slow_attack',
       gain_db: Math.round(r.gain_db || 50),
+      ntsc_color: $('f-ntsc-color') ? !!$('f-ntsc-color').checked : true,
+      ntsc_audio_mhz: audMhz,
     };
     await fetch(RX_HTTP + '/api/config', {
       method: 'POST', credentials: 'same-origin',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(cfg),
     });
+    window.__rxLastMode = rstd;
+    if (isNtsc && rxWant && !rxUserStopped) setTimeout(startRxMonitor, 400);
   } catch (e) {}
 }
-$('f-rx-port')?.addEventListener('change', applyRxPortOrStd);
-$('f-rx-std')?.addEventListener('change', applyRxPortOrStd);
+$('f-rx-port')?.addEventListener('change', () => applyRxPortOrStd());
+$('f-rx-std')?.addEventListener('change', () => applyRxPortOrStd());
+$('f-ntsc-aud')?.addEventListener('change', () => applyRxPortOrStd());
+$('f-ntsc-color')?.addEventListener('change', () => applyRxPortOrStd());
+document.querySelectorAll('.rx-ntsc-ch').forEach(btn => btn.addEventListener('click', () => {
+  const m = btn.dataset.m || 'ntsc_am';
+  const f = parseFloat(btn.dataset.f) || 434.0;
+  const a = parseFloat(btn.dataset.a) || (m === 'ntsc_fm' ? 6.0 : 4.5);
+  if ($('f-rx-std')) $('f-rx-std').value = m;
+  if ($('f-ntsc-aud')) $('f-ntsc-aud').value = String(a);
+  applyRxPortOrStd(f, a);
+}));
+$('btn-ntsc-mute')?.addEventListener('click', () => {
+  window.__rxNtscMuted = !window.__rxNtscMuted;
+  const btn = $('btn-ntsc-mute');
+  if (btn) btn.textContent = window.__rxNtscMuted ? '🔇 Audio' : '🔊 Audio';
+  const nAud = $('rx-ntsc-aud');
+  if (!nAud) return;
+  if (window.__rxNtscMuted) {
+    try { nAud.pause(); nAud.removeAttribute('src'); nAud.load(); } catch (e) {}
+  } else {
+    const rxTok = getAuthToken();
+    const qs = rxTok ? (`?token=${encodeURIComponent(rxTok)}&t=${Date.now()}`) : (`?t=${Date.now()}`);
+    nAud.src = RX_HTTP + '/ntsc.wav' + qs;
+    nAud.play().catch(() => {});
+  }
+});
 $('f-att').addEventListener('input', () => {
   const v = parseFloat($('f-att').value);
   attDirtyUntil = Date.now() + 1500;
@@ -3490,9 +3863,9 @@ let optLastValidMs = 0;
 let optSamples = [];
 
 function getActiveRxSource() {
-  if (rxUsingWc) {
+  if (rxUsingWc || rxHevcWasm) {
     const c = $('rx-canvas');
-    if (rxWcCanvasReady && c && c.width >= 160 && c.height >= 90) return { el: c, w: c.width, h: c.height };
+    if ((rxWcCanvasReady || (rxHevcWasm && rxHevcWasm.frames > 0)) && c && c.width >= 160 && c.height >= 90) return { el: c, w: c.width, h: c.height };
     return null;
   }
   const v = $('rx-vid');
@@ -3644,7 +4017,7 @@ async function pollSdr() {
     const t = await tr.json();
     if (t.ok) {
       txOk = true;
-      syncFpgaModSupport(!!(t.fpga && t.fpga.v5), !!(t.fpga && t.fpga.t2_ok));
+      syncFpgaModSupport(!!(t.fpga && t.fpga.v5), !!(t.fpga && t.fpga.t2_ok), !!(t.fpga && t.fpga.t2_hw_fec));
       {
         const s = $('f-tx-port');
         if (s) {
@@ -3725,36 +4098,49 @@ async function pollSdr() {
       }
       {
         const rs = $('f-rx-std');
+        const isNtscSrv = (r.rx_mode === 'ntsc_am' || r.rx_mode === 'ntsc_fm');
+        window.__rxLastMode = r.rx_mode || 'dvbt';
+        const nbar = $('rx-ntsc-bar');
+        if (nbar) nbar.style.display = isNtscSrv ? 'flex' : 'none';
         if (rs) {
           const oT2 = rs.querySelector('option[value="dvbt2"]');
-          if (oT2) { const ok = (r.t2_ok !== false); oT2.disabled = !ok; oT2.textContent = ok ? 'RX: DVB-T2' : 'RX: T2 (v9.1)'; }
-          const wantVal = r.rx_standard || 'auto';
+          if (oT2) { const ok = (r.t2_ok !== false); oT2.disabled = !ok; oT2.textContent = ok ? 'RX: DVB-T2' : 'RX: T2 (Hybrid v1.0)'; }
+          const wantVal = (isNtscSrv && !(r.ntsc && r.ntsc.auto_active)) ? r.rx_mode : (r.rx_standard || 'auto');
           if (document.activeElement !== rs && rs.value !== wantVal && [...rs.options].some(o => o.value === wantVal)) {
             rs.value = wantVal;
           }
         }
       }
       const fpgaPresent = !!(r.fpga && r.fpga.present);
+      const isNtscRx = (r.rx_mode === 'ntsc_am' || r.rx_mode === 'ntsc_fm');
       const rxFreqNow = (r.freq_hz && Number(r.freq_hz) > 1e6) ? (Number(r.freq_hz) / 1e6) : 0;
       const rxBwNow = (r.bw_mhz && Number(r.bw_mhz) >= 0.5) ? Number(r.bw_mhz) : ((r.fpga && r.fpga.decim3) ? 2 : 6);
       if (rxFreqNow > 10) {
         if (Math.abs(rxFreqNow - lastRxTunedMhz) > 0.02) renderRxPresetPills(rxFreqNow);
-        if ($('lbl-rx-tuned')) $('lbl-rx-tuned').textContent = `${rxFreqNow.toFixed(2)} MHz · ${rxBwNow}M`;
+        const modTag = isNtscRx ? (r.rx_mode === 'ntsc_fm' ? ' NTSC FM' : ' NTSC AM') : ((r.ts_locked && r.decoder && r.decoder.modulation) ? ` ${r.decoder.modulation}` : '');
+        const bwDisp = isNtscRx ? '6M Analog' : `${Number(rxBwNow.toFixed(1))}M${r.bw_auto ? ' Auto' : ''}`;
+        if ($('lbl-rx-tuned')) $('lbl-rx-tuned').textContent = `${rxFreqNow.toFixed(2)} MHz · ${bwDisp}${modTag}`;
       }
       const isT2Rx = (r.rx_mode === 'dvbt2' || !!(r.fpga && r.fpga.t2_rx));
-      const locked = isT2Rx ? !!r.ts_locked : (fpgaPresent ? !!(r.fpga.gi_locked && r.ts_locked) : !!(r.ts_locked || r.sync_lock));
-      const mbps = (locked && r.ts_mbps != null) ? `${Number(r.ts_mbps).toFixed(2)}M` : '0.00M';
-      const stdBadge = isT2Rx ? 'T2 ' : '';
-      $('b-rx').textContent = locked ? `RX ${stdBadge}: LOCK ${mbps}` : `RX ${stdBadge}: UNLOCKED`;
-      $('b-rx').className = locked ? 'badge ok' : 'badge';
+      const nt = r.ntsc || {};
+      const locked = isNtscRx ? true : (isT2Rx ? !!r.ts_locked : (fpgaPresent ? !!(r.fpga.gi_locked && r.ts_locked) : !!(r.ts_locked || r.sync_lock)));
+      const mbps = isNtscRx ? `${(nt.fps || 0).toFixed(1)} fps` : ((locked && r.ts_mbps != null) ? `${Number(r.ts_mbps).toFixed(2)}M` : '0.00M');
+      const stdBadge = isNtscRx ? (r.rx_mode === 'ntsc_fm' ? 'NTSC FM ' : 'NTSC AM ') : (isT2Rx ? 'T2 ' : '');
+      window.__rxLastVideoCodec = (!isNtscRx && locked && r.video_codec) ? r.video_codec : '';
+      const vcTag = isNtscRx ? (nt.color_lock ? ' · COLOR' : (nt.hsync_lock ? ' · SYNC' : ' · SNOW')) : ((locked && r.video_codec) ? ` · ${r.video_codec}` : '');
+      $('b-rx').textContent = isNtscRx ? `RX ${stdBadge}${vcTag}` : (locked ? `RX ${stdBadge}: LOCK ${mbps}${vcTag}` : `RX ${stdBadge}: UNLOCKED`);
+      $('b-rx').className = (isNtscRx ? !!nt.hsync_lock : locked) ? 'badge ok' : 'badge';
       const prb = $('popout-rx-badge');
       if (prb) { prb.textContent = $('b-rx').textContent; prb.className = $('b-rx').className; }
-      $('st-rx').textContent = locked ? (isT2Rx ? 'T2 LOCK' : 'LOCK') : (isT2Rx ? 'T2 SEARCH' : 'NO LOCK');
+      $('st-rx').textContent = isNtscRx ? (nt.hsync_lock ? `NTSC LOCK${vcTag}` : 'NTSC SNOW') : (locked ? (isT2Rx ? `T2 LOCK${vcTag}` : `LOCK${vcTag}`) : (isT2Rx ? 'T2 SEARCH' : 'NO LOCK'));
       $('st-rate').textContent = mbps;
       const wasCarrierOn = !!window.__rxLastCarrier;
       window.__rxLastCarrier = locked;
       if (rxWant && !rxUserStopped) {
-        const rxRunning = !!(rxPlayer || rxWcAbort);
+        const rxRunning = !!(rxPlayer || rxHevcWasm || rxWcAbort || window.__rxNtscRunning);
+        const hevcMseSupported = (typeof MediaSource !== 'undefined' && typeof MediaSource.isTypeSupported === 'function') &&
+          (MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"') || MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.1.L93.B0"'));
+        const wantHevcWasm = (!isNtscRx && window.__rxLastVideoCodec === 'H.265' && (!hevcMseSupported || rxHevcForceWasm) && typeof window.HevcWasmRxPlayer === 'function');
         if (!locked) {
           window.__rxStall = 0;
           if (rxRunning || rxRecon) {
@@ -3762,14 +4148,37 @@ async function pollSdr() {
           } else {
             setRxStandbyUi('waiting');
           }
+        } else if (isNtscRx && !window.__rxNtscRunning) {
+          window.__rxStall = 0;
+          startRxMonitor();
+        } else if (!isNtscRx && window.__rxNtscRunning) {
+          window.__rxStall = 0;
+          startRxMonitor();
+        } else if (isNtscRx && window.__rxNtscRunning) {
+          $('rx-pill').textContent = `SDR RX · ${r.rx_mode === 'ntsc_fm' ? 'NTSC FM' : 'NTSC AM'}${vcTag}${nt.snr_db ? ' · ' + Number(nt.snr_db).toFixed(0) + ' dB' : ''}`;
+          $('rx-pill').className = nt.hsync_lock ? 'vid-pill live' : 'vid-pill';
         } else if (!rxRunning && !rxRecon) {
           window.__rxStall = 0;
           startRxMonitor();
         } else if (!wasCarrierOn && !rxRecon) {
           window.__rxStall = 0;
           startRxMonitor();
+        } else if (wantHevcWasm && !rxHevcWasm && !rxRecon) {
+          window.__rxStall = 0;
+          startRxMonitor();
+        } else if (!wantHevcWasm && rxHevcWasm && window.__rxLastVideoCodec && window.__rxLastVideoCodec !== 'H.265' && !rxRecon) {
+          window.__rxStall = 0;
+          startRxMonitor();
         } else if (rxRunning && !rxRecon) {
-          if (rxUsingWc) {
+          if (rxHevcWasm) {
+            const hf = rxHevcWasm.frames || 0;
+            if (hf === (window.__rxLastHevcF ?? -1)) {
+              if (++window.__rxStall >= 5) { window.__rxStall = 0; startRxMonitor(); }
+            } else {
+              window.__rxLastHevcF = hf;
+              window.__rxStall = 0;
+            }
+          } else if (rxUsingWc) {
             if (rxWcFrames === (window.__rxLastWc ?? -1)) {
               if (++window.__rxStall >= 3) { window.__rxStall = 0; startRxMonitor(); }
             } else {
@@ -3797,8 +4206,11 @@ async function pollSdr() {
   if (pageUnloading) return;
   if (IS_HTTPS && !SINGLE_PORT) {
     if (!txOk || !rxOk) {
-      if (++certFailStreak >= 2) $('cert-bar').style.display = 'flex';
+      // Only show the SSL certificate trust banner if HTTPS has NEVER succeeded on this session;
+      // transient poll timeouts under heavy SDR CPU load are not certificate errors.
+      if (!certEverOk && ++certFailStreak >= 3) $('cert-bar').style.display = 'flex';
     } else {
+      certEverOk = true;
       certFailStreak = 0;
       $('cert-bar').style.display = 'none';
     }

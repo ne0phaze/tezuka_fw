@@ -92,6 +92,12 @@ static inline void iio_dma_set_realtime(int prio) {
     (void)sched_setscheduler(0, SCHED_FIFO, &sp);
 }
 
+static inline void iio_dma_set_normal(void) {
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    (void)sched_setscheduler(0, SCHED_OTHER, &sp);
+}
+
 static inline int iio_dma_find_device(const char* target_name) {
     char path[128], name[96];
     for (int i = 0; i < 16; ++i) {

@@ -16,8 +16,10 @@
 // ============================================================================
 
 module dvbt_rx_core #(
-    parameter integer ENABLE_HW_FEC = 1,
-    parameter integer FFT_IN_BITREV = 0
+    parameter integer ENABLE_HW_FEC     = 1,
+    parameter integer FFT_IN_BITREV     = 0,
+    parameter integer ENABLE_DVBT_DEMOD = 1,
+    parameter integer SYMD_LLR_BITS     = 8
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -110,33 +112,48 @@ module dvbt_rx_core #(
         .out_q     (gi_in_q)
     );
 
-    // Block 1: GI Sync & Fractional CFO Corrector (DVB-T mode)
+    // Block 1: GI Sync & Fractional CFO Corrector (DVB-T mode, omitted when ENABLE_DVBT_DEMOD=0)
     wire        dvbt_fft_tvalid;
     wire [31:0] dvbt_fft_tdata;
     wire        dvbt_fft_tlast;
-    wire signed [1:0] cp_wrap_step;
+    wire signed [1:0] eq_cp_wrap_step;
 
-    gi_sync #(
-        .N_FFT(2048)
-    ) u_gi_sync (
-        .clk           (clk),
-        .rst_n         (core_rst_n & ~t2_rx_en),
-        .gi_sel        (gi_sel),
-        .cp_wrap_step  (cp_wrap_step),
-        .in_valid      (gi_in_valid),
-        .in_i          (gi_in_i),
-        .in_q          (gi_in_q),
-        .m_axis_tvalid (dvbt_fft_tvalid),
-        .m_axis_tdata  (dvbt_fft_tdata),
-        .m_axis_tlast  (dvbt_fft_tlast),
-        /* verilator lint_off PINCONNECTEMPTY */
-        .sym_start     (),
-        /* verilator lint_on PINCONNECTEMPTY */
-        .locked        (gi_locked),
-        .cfo_phase_inc (cfo_phase_inc),
-        .corr_peak_mag (corr_peak_mag),
-        .sym_count     (sym_count)
-    );
+    generate
+        if (ENABLE_DVBT_DEMOD != 0) begin : gen_gi_sync
+            gi_sync #(
+                .N_FFT(2048)
+            ) u_gi_sync (
+                .clk           (clk),
+                .rst_n         (core_rst_n & ~t2_rx_en),
+                .gi_sel        (gi_sel),
+                .cp_wrap_step  (eq_cp_wrap_step),
+                .in_valid      (gi_in_valid),
+                .in_i          (gi_in_i),
+                .in_q          (gi_in_q),
+                .m_axis_tvalid (dvbt_fft_tvalid),
+                .m_axis_tdata  (dvbt_fft_tdata),
+                .m_axis_tlast  (dvbt_fft_tlast),
+                /* verilator lint_off PINCONNECTEMPTY */
+                .sym_start     (),
+                /* verilator lint_on PINCONNECTEMPTY */
+                .locked        (gi_locked),
+                .cfo_phase_inc (cfo_phase_inc),
+                .corr_peak_mag (corr_peak_mag),
+                .sym_count     (sym_count)
+            );
+        end else begin : gen_no_gi_sync
+            /* verilator lint_off UNUSEDSIGNAL */
+            wire unused_gi_sel = ^gi_sel;
+            /* verilator lint_on UNUSEDSIGNAL */
+            assign dvbt_fft_tvalid = 1'b0;
+            assign dvbt_fft_tdata  = 32'd0;
+            assign dvbt_fft_tlast  = 1'b0;
+            assign gi_locked       = 1'b0;
+            assign cfo_phase_inc   = 32'sd0;
+            assign corr_peak_mag   = 32'd0;
+            assign sym_count       = 32'd0;
+        end
+    endgenerate
 
     // Block 1b: Always-On ETSI EN 302 755 DVB-T2 P1 Preamble Hardware Detector
     // Runs whenever core is enabled (works identically for 6 MHz 1x and 2 MHz 3x!)
@@ -202,7 +219,7 @@ module dvbt_rx_core #(
     reg [11:0] t2_sym_idx_q [0:7];
     reg [2:0]  t2_q_wr, t2_q_rd;
 
-    // Ping-pong 4096x32 FFT output reorder BRAM (bit-reversed xfft -> natural k=0..1704)
+    // Ping-pong 4096x32 full-precision FFT output reorder BRAM (bit-reversed xfft -> natural k=0..1704)
     (* ram_style = "block" *) reg [31:0] t2_fft_mem [0:4095];
     initial begin
         for (t2i = 0; t2i < 4096; t2i = t2i + 1) t2_fft_mem[t2i] = 32'd0;
@@ -427,75 +444,101 @@ module dvbt_rx_core #(
     assign m_axis_fft_tdata  = t2_rx_en ? t2f_fft_data  : dvbt_fft_tdata;
     assign m_axis_fft_tlast  = t2_rx_en ? t2f_fft_last  : dvbt_fft_tlast;
 
-    // Block 3: Integer CFO Finder + Scattered/Continual Pilot QPSK Equalizer
-    wire        eq_valid;
-    wire signed [7:0] eq_re;
-    wire signed [7:0] eq_im;
-    wire [47:0] eq_llr;
-    wire [10:0] eq_q;
-    wire        eq_sym_odd;
-    wire        eq_last;
-
-    pilot_eq #(
-        .FFT_IN_BITREV (FFT_IN_BITREV)
-    ) u_pilot_eq (
-        .clk           (clk),
-        .rst_n         (core_rst_n & ~t2_rx_en),
-        .gi_locked     (gi_locked),
-        .sp_smooth     (sp_smooth),
-        .constel       (constel),
-        .llr_hi_rate   (fec_code >= 3'd2),
-        .s_axis_tvalid (s_axis_fft_tvalid),
-        .s_axis_tdata  (s_axis_fft_tdata),
-        .s_axis_tlast  (s_axis_fft_tlast),
-        .out_valid     (eq_valid),
-        .out_re        (eq_re),
-        .out_im        (eq_im),
-        .out_llr       (eq_llr),
-        .out_q         (eq_q),
-        .out_sym_odd   (eq_sym_odd),
-        .out_last      (eq_last),
-        .eq_locked     (eq_locked),
-        .icfo_shift    (icfo_shift),
-        .l_mod4_out    (l_mod4),
-        .agc_shift_out (agc_shift),
-        .mer_sum_zz    (mer_sum_zz),
-        .mer_sum_zh    (mer_sum_zh),
-        .mer_sum_hh    (mer_sum_hh),
-        .mer_count     (mer_count),
-        .tps_bits      (tps_bits),
-        .tps_weak      (tps_weak),
-        .tps_count     (tps_count),
-        .cp_wrap_step  (cp_wrap_step)
-    );
-
-    // Block 4: 2K Symbol + Bit De-interleaver + Demux (QPSK/16-QAM/64-QAM) + 32-bit DMA Packer
+    // Block 3 & 4: DVB-T Pilot Equalizer + Symbol De-Interleaver (omitted when ENABLE_DVBT_DEMOD=0)
     wire        soft_out_valid;
     wire [15:0] soft_out_i;
     wire [15:0] soft_out_q;
     wire        grp_valid;
     wire [47:0] grp_llr;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [1:0]  grp_constel;
-    wire [15:0] unused_eq_soft = {eq_re, eq_im};
-    /* verilator lint_on UNUSEDSIGNAL */
 
-    sym_deinterleaver u_sym_deinterleaver (
-        .clk         (clk),
-        .rst_n       (core_rst_n),
-        .constel     (constel),
-        .in_valid    (eq_valid),
-        .in_llr      (eq_llr),
-        .in_q        (eq_q),
-        .in_sym_odd  (eq_sym_odd),
-        .in_last     (eq_last),
-        .out_valid   (soft_out_valid),
-        .out_i       (soft_out_i),
-        .out_q       (soft_out_q),
-        .grp_valid   (grp_valid),
-        .grp_llr     (grp_llr),
-        .grp_constel (grp_constel)
-    );
+    generate
+        if (ENABLE_DVBT_DEMOD != 0) begin : gen_dvbt_demod
+            wire        eq_valid;
+            wire signed [7:0] eq_re;
+            wire signed [7:0] eq_im;
+            wire [47:0] eq_llr;
+            wire [10:0] eq_q;
+            wire        eq_sym_odd;
+            wire        eq_last;
+            /* verilator lint_off UNUSEDSIGNAL */
+            wire [1:0]  grp_constel;
+            wire [15:0] unused_eq_soft = {eq_re, eq_im};
+            /* verilator lint_on UNUSEDSIGNAL */
+
+            pilot_eq #(
+                .FFT_IN_BITREV (FFT_IN_BITREV)
+            ) u_pilot_eq (
+                .clk           (clk),
+                .rst_n         (core_rst_n & ~t2_rx_en),
+                .gi_locked     (gi_locked),
+                .sp_smooth     (sp_smooth),
+                .constel       (constel),
+                .llr_hi_rate   (fec_code >= 3'd2),
+                .s_axis_tvalid (s_axis_fft_tvalid),
+                .s_axis_tdata  (s_axis_fft_tdata),
+                .s_axis_tlast  (s_axis_fft_tlast),
+                .out_valid     (eq_valid),
+                .out_re        (eq_re),
+                .out_im        (eq_im),
+                .out_llr       (eq_llr),
+                .out_q         (eq_q),
+                .out_sym_odd   (eq_sym_odd),
+                .out_last      (eq_last),
+                .eq_locked     (eq_locked),
+                .icfo_shift    (icfo_shift),
+                .l_mod4_out    (l_mod4),
+                .agc_shift_out (agc_shift),
+                .mer_sum_zz    (mer_sum_zz),
+                .mer_sum_zh    (mer_sum_zh),
+                .mer_sum_hh    (mer_sum_hh),
+                .mer_count     (mer_count),
+                .tps_bits      (tps_bits),
+                .tps_weak      (tps_weak),
+                .tps_count     (tps_count),
+                .cp_wrap_step  (eq_cp_wrap_step)
+            );
+
+            sym_deinterleaver #(
+                .LLR_BITS    (SYMD_LLR_BITS)
+            ) u_sym_deinterleaver (
+                .clk         (clk),
+                .rst_n       (core_rst_n),
+                .constel     (constel),
+                .in_valid    (eq_valid),
+                .in_llr      (eq_llr),
+                .in_q        (eq_q),
+                .in_sym_odd  (eq_sym_odd),
+                .in_last     (eq_last),
+                .out_valid   (soft_out_valid),
+                .out_i       (soft_out_i),
+                .out_q       (soft_out_q),
+                .grp_valid   (grp_valid),
+                .grp_llr     (grp_llr),
+                .grp_constel (grp_constel)
+            );
+        end else begin : gen_no_dvbt_demod
+            /* verilator lint_off UNUSEDSIGNAL */
+            wire unused_demod_cfg = (^sp_smooth) ^ (^constel);
+            /* verilator lint_on UNUSEDSIGNAL */
+            assign soft_out_valid  = 1'b0;
+            assign soft_out_i      = 16'd0;
+            assign soft_out_q      = 16'd0;
+            assign grp_valid       = 1'b0;
+            assign eq_cp_wrap_step = 2'sd0;
+            assign grp_llr        = 48'd0;
+            assign eq_locked      = 1'b0;
+            assign icfo_shift     = 7'sd0;
+            assign l_mod4         = 2'd0;
+            assign agc_shift      = 5'd0;
+            assign mer_sum_zz     = 32'd0;
+            assign mer_sum_zh     = 32'd0;
+            assign mer_sum_hh     = 32'd0;
+            assign mer_count      = 16'd0;
+            assign tps_bits       = 68'd0;
+            assign tps_weak       = 7'd0;
+            assign tps_count      = 16'd0;
+        end
+    endgenerate
 
     // Block 5: Optional Phase 2 Full Hardware RX FEC (Depunc -> Viterbi -> Sync/Forney -> RS204 -> PRBS)
     wire        fec_out_valid;

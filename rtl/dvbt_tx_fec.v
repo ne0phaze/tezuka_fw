@@ -303,14 +303,14 @@ module dvbt_tx_fec (
                         (mod_sel == 2'b10) ? 3'd6 : 3'd2;
 
     // ------------------------------------------------------------------------
-    // 4. Ping-Pong 6-Branch Bit Interleaver (6 x RAMB18E1) + 2K Sym Interleaver
+    // 4. Ping-Pong 6-Branch Bit Interleaver (distributed LUTRAM, 384 LUTs, -3 BRAM36) + 2K Sym Interleaver
     // ------------------------------------------------------------------------
-    (* ram_style = "block" *) reg bit_mem0 [0:4095];
-    (* ram_style = "block" *) reg bit_mem1 [0:4095];
-    (* ram_style = "block" *) reg bit_mem2 [0:4095];
-    (* ram_style = "block" *) reg bit_mem3 [0:4095];
-    (* ram_style = "block" *) reg bit_mem4 [0:4095];
-    (* ram_style = "block" *) reg bit_mem5 [0:4095];
+    (* ram_style = "distributed" *) reg bit_mem0 [0:4095];
+    (* ram_style = "distributed" *) reg bit_mem1 [0:4095];
+    (* ram_style = "distributed" *) reg bit_mem2 [0:4095];
+    (* ram_style = "distributed" *) reg bit_mem3 [0:4095];
+    (* ram_style = "distributed" *) reg bit_mem4 [0:4095];
+    (* ram_style = "distributed" *) reg bit_mem5 [0:4095];
 
     (* rom_style = "block" *) reg [10:0] h_even_rom [0:2047];
     (* rom_style = "block" *) reg [10:0] h_odd_rom  [0:2047];

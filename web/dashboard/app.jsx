@@ -53,30 +53,39 @@ function roleCanMaia(role) {
   return !role || role === "admin" || role === "maia" || role === "operator_maia";
 }
 
-function getNavForSession(singlePort, role, hideTxPage = false, maiaAvailable = true) {
+function getNavForSession(singlePort, role, hideTxPage = false, maiaAvailable = true, hybridCore = false, t2HwFec = false, coreVersion = "1.0") {
+  const stdPfx = t2HwFec ? "DVB-T2" : (hybridCore ? "DVB-T/T2" : "DVB-T");
   if (!singlePort) {
-    if (maiaAvailable) return NAV;
-    return NAV.map(sec => ({ ...sec, items: sec.items.filter(([k]) => k !== "maiasdr") }));
+    const base = maiaAvailable ? NAV : NAV.map(sec => ({ ...sec, items: sec.items.filter(([k]) => k !== "maiasdr") }));
+    if (!hybridCore && !t2HwFec) return base;
+    return base.map(sec => ({
+      ...sec,
+      items: sec.items.map(it =>
+        it[0] === "dvbt_rx" ? [it[0], `${stdPfx} Receiver`, ...it.slice(2)] :
+        it[0] === "dvbt_tx" ? [it[0], `${stdPfx} Transmitter`, ...it.slice(2)] :
+        it[0] === "dvbt_webcam" ? [it[0], `${stdPfx} Webcam`, ...it.slice(2)] : it
+      ),
+    }));
   }
   const canTx = roleCanTx(role);
   const canMaia = roleCanMaia(role) && maiaAvailable;
   const dvbtItems = [];
-  if (canTx) dvbtItems.push(["dvbt_webcam", "DVB-T Webcam", "wave"]);
-  dvbtItems.push(["dvbt_rx", "DVB-T Receiver", "play"]);
-  if (canTx && !hideTxPage) dvbtItems.push(["dvbt_tx", "DVB-T Transmitter", "datv"]);
+  if (canTx) dvbtItems.push(["dvbt_webcam", `${stdPfx} Webcam`, "wave"]);
+  dvbtItems.push(["dvbt_rx", `${stdPfx} Receiver`, "play"]);
+  if (canTx && !hideTxPage) dvbtItems.push(["dvbt_tx", `${stdPfx} Transmitter`, "datv"]);
   if (canMaia) dvbtItems.push(["maiasdr", "Maia SDR", "spectrum"]);
   return [
-    { group: "DVB-T", items: dvbtItems },
+    { group: t2HwFec ? `HW-FEC DVB-T2 v${coreVersion || "1.0"}` : (hybridCore ? `HYBRID DVB-T / T2 v${coreVersion || "1.0"}` : "DVB-T"), items: dvbtItems },
     { group: "Documentation", items: [["docs", "Documentation", "book"]] },
   ];
 }
 
-function Sidebar({ route, setRoute, collapsed, labels, operator, authEnabled, pendingCount, onLogout, navItems }) {
+function Sidebar({ route, setRoute, collapsed, labels, operator, authEnabled, pendingCount, onLogout, navItems, hybridCore, t2HwFec, coreVersion }) {
   return (
     <aside className={`sidebar ${collapsed ? "collapsed" : ""}`}>
       <a className="brand" href="https://github.com/F5OEO/tezuka_fw" target="_blank" rel="noopener noreferrer">
         <div className="brand-mark"><Icon name="wave" size={20} /></div>
-        {!collapsed && <div className="brand-text">Tezuka<span>DVB-T Control</span></div>}
+        {!collapsed && <div className="brand-text">Tezuka<span>{t2HwFec ? `HW-FEC DVB-T2 v${coreVersion || "1.0"}` : (hybridCore ? `Hybrid DVB-T/T2 v${coreVersion || "1.0"}` : "DVB-T Control")}</span></div>}
       </a>
       <nav className="nav">
         {(navItems || NAV).map((sec, i) => (
@@ -134,17 +143,30 @@ function Sidebar({ route, setRoute, collapsed, labels, operator, authEnabled, pe
 const TITLES = { dashboard: "Dashboard", spectrum: "Spectrum", radioastro: "Radio Astronomy", classifier: "Signal Classifier", dvbt_rx: "DVB-T Receiver", dvbt_tx: "DVB-T Transmitter", dvbt_webcam: "DVB-T Webcam", webtioune: "Webtioune", rftest: "RF Test Frequencies", maiasdr: "Maia SDR", transverter: "Transverter", iqtape: "IQ Tape", siggen: "Signal generator", radio: "Radio", calibrate: "Calibrate", analysis: "Analysis", arch: "Architecture", versions: "Versions & system", network: "Network", diagnostic: "Diagnostic", kalibrate: "Kalibrate from RF", performance: "Performance", gpio: "GPIO", persistent: "Persistent storage", gps: "GPS", clkref: "Reference Clock", midi: "MIDI controller", reboot: "Reboot", operator: "Operator", docs: "Documentation" };
 
 function Topbar({ onMenu, route, mqtt, ver, singlePort, auth }) {
+  const isT2Hw = !!(auth && auth.t2HwFec);
+  const isHyb = !!(auth && auth.hybridCore);
+  const hybVer = (auth && auth.coreVersion) ? auth.coreVersion : "1.0";
+  const pageTitle = isT2Hw
+    ? (route === "dvbt_rx" ? "HW-FEC DVB-T2 Receiver" : route === "dvbt_tx" ? "HW-FEC DVB-T2 Transmitter" : route === "dvbt_webcam" ? "HW-FEC DVB-T2 Webcam" : (TITLES[route] || "HW-FEC DVB-T2"))
+    : (isHyb
+      ? (route === "dvbt_rx" ? "Hybrid DVB-T / T2 Receiver" : route === "dvbt_tx" ? "Hybrid DVB-T / T2 Transmitter" : route === "dvbt_webcam" ? "Hybrid DVB-T / T2 Webcam" : (TITLES[route] || "Hybrid DVB-T / T2"))
+      : (TITLES[route] || "DVB-T"));
   return (
     <header className="topbar">
       <button className="icon-btn" onClick={onMenu}><Icon name="menu" size={20} /></button>
-      <div className="crumb"><span className="dim">Tezuka</span><span className="sep">/</span><b>{TITLES[route] || "DVB-T"}</b></div>
+      <div className="crumb"><span className="dim">Tezuka</span><span className="sep">/</span><b>{pageTitle}</b></div>
       <div className="topbar-title">Tezuka<span className="topbar-sub">{ver.model}</span></div>
-      <div className="top-actions">
+      <div className="top-actions" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        {(isT2Hw || isHyb) && (
+          <span className="mqtt-chip up" style={{ background: isT2Hw ? "rgba(56,189,248,0.16)" : "rgba(34,197,94,0.16)", borderColor: isT2Hw ? "rgba(56,189,248,0.55)" : "rgba(74,222,128,0.55)", color: isT2Hw ? "#38bdf8" : "#4ade80", fontWeight: 700 }} title={isT2Hw ? "Dedicated 100% Hardware-FEC DVB-T2 FPGA Core" : "Combined DVB-T + DVB-T2 Hybrid FPGA Core"}>
+            <i style={{ background: isT2Hw ? "#38bdf8" : "#4ade80" }} />{isT2Hw ? `HW-FEC DVB-T2 v${hybVer}` : `HYBRID DVB-T/T2 v${hybVer}`}
+          </span>
+        )}
         {singlePort ? (
           auth && auth.enabled ? (
             <span className="mqtt-chip up"><i />{auth.username || "user"} · {auth.role || "viewer"}</span>
           ) : (
-            <span className="mqtt-chip up"><i />DVB-T</span>
+            <span className="mqtt-chip up"><i />{isT2Hw ? "DVB-T2" : (isHyb ? "DVB-T / T2" : "DVB-T")}</span>
           )
         ) : (
           <span className={`mqtt-chip ${mqtt ? "up" : ""}`}><i />MQTT</span>
@@ -372,6 +394,9 @@ function App() {
             remoteLocked: isRemoteLocked,
             viaCf: !!a.via_cf || !isPrivateHost,
             maiaAvailable: a.maia_available !== false,
+            hybridCore: !!a.hybrid_core,
+            t2HwFec: !!a.t2_hw_fec,
+            coreVersion: a.core_version || "",
             username: a.username || "",
             role: isRemoteLocked ? "none" : (a.role || "admin"),
             callsign: isRemoteLocked ? "" : (a.callsign || ""),
@@ -528,7 +553,9 @@ function App() {
   const effectiveRoute = singlePort
     ? (isRouteAllowedSinglePort(route) ? route : (isRouteAllowedSinglePort(startupApp) ? startupApp : (canTx ? "dvbt_webcam" : "dvbt_rx")))
     : ((!maiaAvailable && route === "maiasdr") ? "dvbt_rx" : route);
-  const navItems = getNavForSession(singlePort, activeRole, hideTxPage, maiaAvailable);
+  const hybridCore = !!auth.hybridCore;
+  const t2HwFec = !!auth.t2HwFec;
+  const navItems = getNavForSession(singlePort, activeRole, hideTxPage, maiaAvailable, hybridCore, t2HwFec, auth.coreVersion || "1.0");
 
   // When returning to DVB-T Webcam or DVB-T Receiver from an RF-altering page (e.g., Maia SDR / Spectrum),
   // restore the shared 6.857143 MSPS clock without overriding the user's tuned frequency.
@@ -669,7 +696,7 @@ function App() {
 
   return (
     <div className="app" data-density={t.density}>
-      <Sidebar route={effectiveRoute} setRoute={(r) => setRoute(r)} collapsed={collapsed} labels={t.labels} operator={sidebarOp} authEnabled={auth.enabled} pendingCount={auth.pendingCount} onLogout={handleLogout} navItems={navItems} />
+      <Sidebar route={effectiveRoute} setRoute={(r) => setRoute(r)} collapsed={collapsed} labels={t.labels} operator={sidebarOp} authEnabled={auth.enabled} pendingCount={auth.pendingCount} onLogout={handleLogout} navItems={navItems} hybridCore={hybridCore} t2HwFec={t2HwFec} coreVersion={auth.coreVersion} />
       <div className="main">
         <Topbar onMenu={() => setCollapsed((c) => !c)} route={effectiveRoute} mqtt={d.mqtt} ver={ver} singlePort={singlePort} auth={auth} />
         <div className="scroll" key={effectiveRoute}>{page()}</div>

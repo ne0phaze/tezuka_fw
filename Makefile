@@ -9,7 +9,7 @@ HOST_CFLAGS  := -O3 -Wall -Wextra -Werror
 HOST_CXXFLAG := -O3 -march=native -Wall -Wextra -Werror
 ARM_CFLAGS   := -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -static -Wall -Wextra -Werror
 
-.PHONY: all build host arm verify verify-pairing verify-qam verify-rx-fec start stop deploy vivado-pkg clean help
+.PHONY: all build host arm verify verify-pairing verify-qam verify-rx-fec verify-dvbt2 verify-dvbt2-hw start stop deploy vivado-pkg clean help
 
 all: build
 
@@ -37,7 +37,7 @@ build: host
 
 host: sw/pl_demod_live sim/dvbt_rx_daemon sim/dvbt_tx_daemon sim/dvbt_ssdpd
 
-arm: sw/dvbt_rx_daemon_arm sw/dvbt_tx_daemon_arm sw/dvbt_ssdpd_arm
+arm: sw/dvbt_rx_daemon_arm sw/dvbt_tx_daemon_arm sw/dvbt_ssdpd_arm sw/ntsc_tx_arm
 
 sw/pl_demod_live: sw/pl_demod_live.cpp
 	$(CXX) $(HOST_CXXFLAG) $< -lfftw3f -lm -pthread -o $@
@@ -61,6 +61,9 @@ sim/dvbt_ssdpd: sw/dvbt_ssdpd.c sw/dvbt_devname.h
 sw/dvbt_ssdpd_arm: sw/dvbt_ssdpd.c sw/dvbt_devname.h
 	$(ARM_CC) $(ARM_CFLAGS) $< -o $@
 
+sw/ntsc_tx_arm: sw/ntsc_tx.c sw/ntsc_demod.h sw/iio_dma.h
+	$(ARM_CC) $(ARM_CFLAGS) $< -lm -o $@
+
 verify-pairing: host
 	@echo "=== Running Device Pairing & Auth Regression Suite ==="
 	python3 sim/test_pairing.py
@@ -70,10 +73,12 @@ verify: host
 	python3 -m py_compile sw/dvbt_tx.py sim/analyze_dvbt_tps.py sim/test_pairing.py sim/test_ssdp.py
 	@echo "=== 1b. Running Device Pairing & Auth Regression Suite ==="
 	python3 sim/test_pairing.py
-	@echo "=== 1c. Running Analog NTSC (AM-VSB + FM-ATV) & HEVC TS Probe Suite ==="
+	@echo "=== 1c. Running Analog NTSC (AM-VSB + FM-ATV) Encoder/Demodulator & HEVC TS Probe Suite ==="
 	$(CC) $(HOST_CFLAGS) sim/test_ntsc_hevc.c -lm -o "$(TMPDIR)/test_ntsc_hevc"
 	"$(TMPDIR)/test_ntsc_hevc"
-	@rm -f "$(TMPDIR)/test_ntsc_hevc" /tmp/test_ntsc_am.jpg /tmp/test_ntsc_fm.jpg
+	$(CC) $(HOST_CFLAGS) sw/ntsc_tx.c -lm -o "$(TMPDIR)/ntsc_tx_sim"
+	"$(TMPDIR)/ntsc_tx_sim" --sim-test --sim-jpg "$(TMPDIR)/ntsc_tx_sim.jpg"
+	@rm -f "$(TMPDIR)/test_ntsc_hevc" "$(TMPDIR)/ntsc_tx_sim" "$(TMPDIR)/ntsc_tx_sim.jpg" /tmp/test_ntsc_am.jpg /tmp/test_ntsc_fm.jpg
 	@echo "=== 1d. Running Cognitive RX Signal-Classifier & Auto-Core Arbiter Suite ==="
 	$(CC) $(HOST_CFLAGS) sim/test_core_arbiter.c -lm -o "$(TMPDIR)/test_core_arbiter"
 	"$(TMPDIR)/test_core_arbiter"
@@ -141,6 +146,26 @@ verify-dvbt2:
 		$(CURDIR)/sim/tb_dvbt2_loopback.cpp -o Vdvbt2_top_sim
 	"$(TMPDIR)/obj_t2_loop/Vdvbt2_top_sim"
 	@rm -rf "$(TMPDIR)/obj_t2_loop"
+
+verify-dvbt2-hw:
+	@echo "=== 1. Verilator HW-FEC DVB-T2 TX Bit-Exact Suite (BBFramer + BCH + LDPC + Frame) ==="
+	verilator --cc --exe --build -j 0 -Wall -Irtl -CFLAGS "-I$(CURDIR)/sw" --Mdir "$(TMPDIR)/obj_t2_hw_tx" \
+		rtl/dvbt2_tx_top.v rtl/dvbt2_tx_bbframer.v rtl/dvbt2_tx_fec.v rtl/dvbt2_tx_frame.v \
+		$(CURDIR)/sim/tb_dvbt2_tx_full.cpp -o Vdvbt2_tx_full
+	"$(TMPDIR)/obj_t2_hw_tx/Vdvbt2_tx_full"
+	@echo "=== 2. Verilator HW-FEC DVB-T2 Full RTL-to-RTL Loopback (QPSK..256-QAM, 1/2..5/6, AWGN + STO + Phase) ==="
+	verilator --cc --build -j 0 -Wall -Irtl --Mdir "$(TMPDIR)/obj_t2_hw_rx" \
+		rtl/dvbt2_rx_top.v rtl/dvbt2_rx_demod.v rtl/dvbt2_rx_ldpc.v rtl/dvbt2_rx_bch.v
+	$(CXX) -O2 -I$(CURDIR)/sw -I/usr/share/verilator/include -I/usr/share/verilator/include/vltstd \
+		-I"$(TMPDIR)/obj_t2_hw_tx" -I"$(TMPDIR)/obj_t2_hw_rx" \
+		$(CURDIR)/sim/tb_dvbt2_hw_loopback.cpp \
+		"$(TMPDIR)/obj_t2_hw_tx/Vdvbt2_tx_top__ALL.a" \
+		"$(TMPDIR)/obj_t2_hw_rx/Vdvbt2_rx_top__ALL.a" \
+		"$(TMPDIR)/obj_t2_hw_tx/verilated.o" \
+		"$(TMPDIR)/obj_t2_hw_tx/verilated_threads.o" \
+		-lm -pthread -latomic -o "$(TMPDIR)/Vdvbt2_hw_loopback"
+	"$(TMPDIR)/Vdvbt2_hw_loopback"
+	@rm -rf "$(TMPDIR)/obj_t2_hw_tx" "$(TMPDIR)/obj_t2_hw_rx" "$(TMPDIR)/Vdvbt2_hw_loopback"
 
 deploy: arm
 	./sw/deploy_to_libresdr.sh "$(SDR_IP)"

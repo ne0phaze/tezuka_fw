@@ -117,8 +117,9 @@
   </div>
 </div>
 <header>
-  <h1>Tezuka &middot; DVB-T Transmitter</h1>
+  <h1 id="tx-page-title">Tezuka &middot; DVB-T Transmitter</h1>
   <div class="badges">
+    <span id="b-hybrid" class="badge ok" style="display:none;font-weight:700;border-color:rgba(74,222,128,0.6);" title="Combined DVB-T + DVB-T2 Hybrid FPGA Core">HYBRID DVB-T / T2 v1.0</span>
     <span id="b-state" class="badge">IDLE (MUTED)</span>
     <span id="b-fpga" class="badge">FPGA TX: --</span>
     <span id="b-inh" class="badge">INHIBIT: OFF</span>
@@ -152,9 +153,11 @@
     <div class="row">
       <label><span>Broadcast Standard &amp; Pilot Pattern</span><span class="mono" id="lbl-std-cap">2K OFDM</span></label>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-        <select id="f-std" title="Digital TV Modulation Standard">
+        <select id="f-std" title="Broadcast Modulation Standard">
           <option value="dvbt" selected>DVB-T (2K HW-FEC)</option>
           <option value="dvbt2">DVB-T2 (2K Short LDPC)</option>
+          <option value="ntsc_am">NTSC AM-VSB (SMPTE Card)</option>
+          <option value="ntsc_fm">NTSC FM-ATV (SMPTE Card)</option>
         </select>
         <select id="f-t2pp" title="DVB-T2 Pilot Pattern (Auto selects optimal PP for GI)" disabled>
           <option value="0" selected>PP: Auto</option>
@@ -225,9 +228,10 @@
       <label><span>MPEG-TS Program Source</span></label>
       <select id="f-src">
         <option value="udp" selected>Network Stream (RTMP :1935 / UDP :5000 / TCP :9002)</option>
-        <option value="file:/boot/dvbt/test_pattern.ts">Test Card: Moving Color Bars</option>
-        <option value="file:/boot/dvbt/test_smpte.ts">Test Card: SMPTE HD Bars</option>
-        <option value="file:/boot/dvbt/test_motion.ts">Test Card: High-Motion Test Pattern</option>
+        <option value="file:/boot/dvbt/test_pattern.ts">Test Card: Moving Color Bars (H.264)</option>
+        <option value="file:/boot/dvbt/test_smpte.ts">Test Card: SMPTE HD Bars (H.264)</option>
+        <option value="file:/boot/dvbt/test_motion.ts">Test Card: High-Motion Test Pattern (H.264)</option>
+        <option value="file:/boot/dvbt/test_hevc.ts">Test Card: H.265 / HEVC HD Bars (Hybrid v1.0)</option>
       </select>
     </div>
 
@@ -445,25 +449,50 @@ function calcDvbt2MuxBps(bw, fec, giSel, mod = 'QPSK', pp = 0) {
   const kBch = kBchMap[fec] || 10632;
   return Math.round((bestN * (kBch - 80)) / frameSec);
 }
-function curTxStd() { return (document.getElementById('f-std')?.value === 'dvbt2') ? 'dvbt2' : 'dvbt'; }
-let fpgaHasV5 = false, fpgaHasT2 = false, savedModApplied = false;
+function curTxStd() {
+  const v = document.getElementById('f-std')?.value || 'dvbt';
+  return (v === 'dvbt2' || v === 'ntsc_am' || v === 'ntsc_fm') ? v : 'dvbt';
+}
+let fpgaHasV5 = false, fpgaHasT2 = false, fpgaHasT2HwFec = false, savedModApplied = false;
 function syncStdOptions() {
-  const isT2 = curTxStd() === 'dvbt2';
+  const std = curTxStd();
+  const isT2 = std === 'dvbt2';
+  const isNtsc = (std === 'ntsc_am' || std === 'ntsc_fm');
+  const armT2 = isT2 && !fpgaHasT2HwFec;
   const ppSel = document.getElementById('f-t2pp');
   if (ppSel) ppSel.disabled = !isT2;
+  const bwSel = document.getElementById('f-bw');
+  if (bwSel) {
+    bwSel.disabled = isNtsc;
+    [...bwSel.options].forEach(o => {
+      const v = parseFloat(o.value) || 2;
+      if (!o.dataset.baseLabel) o.dataset.baseLabel = o.textContent;
+      const dis = armT2 && v > 2.05;
+      o.disabled = dis;
+      o.textContent = dis ? `${o.dataset.baseLabel} (HW-T2 Core)` : o.dataset.baseLabel;
+    });
+    if (armT2 && (parseFloat(bwSel.value) || 2) > 2.05) bwSel.value = '2';
+  }
+  const curBw = parseFloat(document.getElementById('f-bw')?.value) || 2;
   const modSel = document.getElementById('f-mod');
   if (modSel) {
+    modSel.disabled = isNtsc;
     const o16 = modSel.querySelector('option[value="16QAM"]');
     const o64 = modSel.querySelector('option[value="64QAM"]');
     const o256 = modSel.querySelector('option[value="256QAM"]');
-    if (o16) { o16.disabled = !(isT2 || fpgaHasV5); o16.textContent = (isT2 || fpgaHasV5) ? '16-QAM (4 b/sym · 2×)' : '16-QAM (Requires FPGA v5)'; }
-    if (o64) { o64.disabled = !(isT2 || fpgaHasV5); o64.textContent = (isT2 || fpgaHasV5) ? '64-QAM (6 b/sym · 3×)' : '64-QAM (Requires FPGA v5)'; }
-    if (o256) { o256.style.display = isT2 ? '' : 'none'; o256.disabled = !isT2; }
-    if (!isT2 && modSel.value === '256QAM') modSel.value = fpgaHasV5 ? '64QAM' : 'QPSK';
-    if (!isT2 && !fpgaHasV5 && modSel.value !== 'QPSK') modSel.value = 'QPSK';
+    const allow16 = isT2 ? (fpgaHasT2HwFec || curBw <= 1.25) : fpgaHasV5;
+    const allow64 = isT2 ? fpgaHasT2HwFec : fpgaHasV5;
+    const allow256 = isT2 && fpgaHasT2HwFec;
+    if (o16) { o16.disabled = !allow16; o16.textContent = allow16 ? '16-QAM (4 b/sym · 2×)' : (isT2 ? '16-QAM (1M / HW-T2 Core)' : '16-QAM (Requires FPGA v5)'); }
+    if (o64) { o64.disabled = !allow64; o64.textContent = allow64 ? '64-QAM (6 b/sym · 3×)' : (isT2 ? '64-QAM (HW-T2 Core)' : '64-QAM (Requires FPGA v5)'); }
+    if (o256) { o256.style.display = isT2 ? '' : 'none'; o256.disabled = !allow256; o256.textContent = allow256 ? '256-QAM (8 b/sym · 4×)' : '256-QAM (HW-T2 Core)'; }
+    if (modSel.value === '256QAM' && !allow256) modSel.value = allow64 ? '64QAM' : (allow16 ? '16QAM' : 'QPSK');
+    if (modSel.value === '64QAM' && !allow64) modSel.value = allow16 ? '16QAM' : 'QPSK';
+    if (modSel.value === '16QAM' && !allow16) modSel.value = 'QPSK';
   }
   const fecSel = document.getElementById('f-fec');
   if (fecSel) {
+    fecSel.disabled = isNtsc;
     ['3/5', '4/5'].forEach(v => { const o = fecSel.querySelector(`option[value="${v}"]`); if (o) { o.style.display = isT2 ? '' : 'none'; o.disabled = !isT2; } });
     const o78 = fecSel.querySelector('option[value="7/8"]');
     if (o78) { o78.style.display = isT2 ? 'none' : ''; o78.disabled = isT2; }
@@ -472,24 +501,28 @@ function syncStdOptions() {
   }
   const giSel = document.getElementById('f-gi');
   if (giSel) {
+    giSel.disabled = isNtsc;
     ['4', '5', '6'].forEach(v => { const o = giSel.querySelector(`option[value="${v}"]`); if (o) { o.style.display = isT2 ? '' : 'none'; o.disabled = !isT2; } });
     if (!isT2 && parseInt(giSel.value, 10) > 3) giSel.value = '0';
   }
+  if (srcEl) srcEl.disabled = isNtsc;
+  if (autoKeyEl) autoKeyEl.disabled = isNtsc;
 }
-function syncFpgaModSupport(hasV5, hasT2) {
+function syncFpgaModSupport(hasV5, hasT2, hasT2HwFec = false) {
   fpgaHasV5 = !!hasV5;
   fpgaHasT2 = !!hasT2;
+  fpgaHasT2HwFec = !!hasT2HwFec;
   const stdSel = document.getElementById('f-std');
   if (stdSel) {
     const oT2 = stdSel.querySelector('option[value="dvbt2"]');
     if (oT2) {
       oT2.disabled = !fpgaHasT2;
-      oT2.textContent = fpgaHasT2 ? 'DVB-T2 (2K Short LDPC)' : 'DVB-T2 (Requires FPGA v9.1)';
+      oT2.textContent = fpgaHasT2 ? (fpgaHasT2HwFec ? 'DVB-T2 (HW-FEC 2K)' : 'DVB-T2 (Hybrid v1)') : 'DVB-T2 (Requires Hybrid Core v1)';
     }
     if (!fpgaHasT2 && stdSel.value === 'dvbt2') stdSel.value = 'dvbt';
   }
   const capLbl = document.getElementById('lbl-std-cap');
-  if (capLbl) capLbl.textContent = fpgaHasT2 ? 'FPGA v9.1 (T + T2)' : '2K DVB-T';
+  if (capLbl) capLbl.textContent = fpgaHasT2HwFec ? 'HW-FEC DVB-T2' : (fpgaHasT2 ? 'Hybrid DVB-T / T2 v1' : '2K DVB-T');
   syncStdOptions();
   const sel = document.getElementById('f-mod');
   if (sel && (fpgaHasV5 || fpgaHasT2) && !savedModApplied && savedTxPrefs && savedTxPrefs.modulation &&
@@ -500,7 +533,20 @@ function syncFpgaModSupport(hasV5, hasT2) {
   updateMuxLabel();
 }
 function updateMuxLabel() {
-  const isT2 = curTxStd() === 'dvbt2';
+  const std = curTxStd();
+  if (std === 'ntsc_am' || std === 'ntsc_fm') {
+    const isFm = std === 'ntsc_fm';
+    document.getElementById('lbl-mux-info').textContent = isFm ? 'Analog FM-ATV (14.4 MSPS)' : 'Analog AM-VSB (9.6 MSPS)';
+    const hint = document.getElementById('lbl-mod-hint');
+    if (hint) {
+      hint.textContent = isFm
+        ? 'Built-in SMPTE + Multiburst + 1 kHz FM Audio (6.0 MHz · IQ gain clamped -12..+4.3 dB)'
+        : 'Built-in SMPTE + Multiburst + 1 kHz FM Audio (4.5 MHz · IQ gain clamped -12..+4.3 dB)';
+      hint.style.color = 'var(--accent)';
+    }
+    return;
+  }
+  const isT2 = std === 'dvbt2';
   const bw = parseFloat(document.getElementById('f-bw').value) || 2;
   const mod = document.getElementById('f-mod').value || 'QPSK';
   const fec = document.getElementById('f-fec').value || '2/3';
@@ -510,9 +556,10 @@ function updateMuxLabel() {
   document.getElementById('lbl-mux-info').textContent = `${(mux / 1e6).toFixed(3)} Mbps (${isT2 ? 'DVB-T2' : 'DVB-T'})`;
   const hint = document.getElementById('lbl-mod-hint');
   if (hint) {
-    const recKbps = Math.max(250, Math.floor(((mux / 1000) * 0.78 - 192) / 50) * 50);
-    const recStr = recKbps >= 1000 ? `${(recKbps / 1000).toFixed(2)} Mbps` : `${recKbps} kbps`;
-    hint.textContent = `${isT2 ? 'DVB-T2 2K Short LDPC · ' : ''}Video CBR ≤ ${recStr}`;
+    const abEst = (mux / 1000 < 1050) ? 64 : ((mux / 1000 < 1550) ? 128 : 192);
+    const maxKbps = Math.max(150, Math.floor(((mux / 1000) * 0.84 - abEst) / 50) * 50);
+    const recStr = maxKbps >= 1000 ? `${(maxKbps / 1000).toFixed(2)} Mbps` : `${maxKbps} kbps`;
+    hint.textContent = `${isT2 ? (fpgaHasT2HwFec ? 'DVB-T2 HW-FEC · ' : 'Hybrid v1 ARM T2 (1M QPSK/16QAM, 2M QPSK) · ') : ''}Max Video CBR ≤ ${recStr} (+${abEst}k audio)`;
     hint.style.color = isT2 ? 'var(--accent)' : 'var(--muted)';
   }
 }
@@ -535,7 +582,10 @@ function saveTxPrefs() {
 }
 const savedTxPrefs = loadTxPrefs();
 if (savedTxPrefs) {
-  if (savedTxPrefs.standard && document.getElementById('f-std')) document.getElementById('f-std').value = savedTxPrefs.standard === 'dvbt2' ? 'dvbt2' : 'dvbt';
+  if (savedTxPrefs.standard && document.getElementById('f-std')) {
+    const ss = savedTxPrefs.standard;
+    document.getElementById('f-std').value = (ss === 'dvbt2' || ss === 'ntsc_am' || ss === 'ntsc_fm') ? ss : 'dvbt';
+  }
   if (savedTxPrefs.t2_pp != null && document.getElementById('f-t2pp')) document.getElementById('f-t2pp').value = String(savedTxPrefs.t2_pp);
   syncStdOptions();
   if (isFinite(savedTxPrefs.freq_mhz)) document.getElementById('f-freq').value = Number(savedTxPrefs.freq_mhz).toFixed(3);
@@ -559,8 +609,17 @@ if (savedTxPrefs) {
   }
   if (typeof savedTxPrefs.auto_key === 'boolean') autoKeyEl.checked = savedTxPrefs.auto_key;
 }
-document.getElementById('f-std')?.addEventListener('change', () => { syncStdOptions(); updateMuxLabel(); saveTxPrefs(); });
-['f-freq', 'f-bw', 'f-mod', 'f-fec', 'f-gi', 'f-t2pp'].forEach(id => document.getElementById(id)?.addEventListener('change', () => { updateMuxLabel(); saveTxPrefs(); }));
+document.getElementById('f-std')?.addEventListener('change', () => {
+  const st = curTxStd();
+  const fe = document.getElementById('f-freq');
+  if (fe && st === 'ntsc_am' && !fe.value) {
+    fe.value = '434.000';
+  } else if (fe && st === 'ntsc_fm' && parseFloat(fe.value) < 900) {
+    fe.value = '1280.000';
+  }
+  syncStdOptions(); updateMuxLabel(); saveTxPrefs();
+});
+['f-freq', 'f-bw', 'f-mod', 'f-fec', 'f-gi', 'f-t2pp'].forEach(id => document.getElementById(id)?.addEventListener('change', () => { if (id === 'f-bw') syncStdOptions(); updateMuxLabel(); saveTxPrefs(); }));
 updateMuxLabel();
 
 let callLocked = false;
@@ -914,7 +973,7 @@ async function poll() {
     document.getElementById('btn-inh').textContent = s.inhibit ? 'Clear INHIBIT' : 'TX INHIBIT';
 
     const fp = s.fpga || {};
-    syncFpgaModSupport(!!fp.v5, !!fp.t2_ok);
+    syncFpgaModSupport(!!fp.v5, !!fp.t2_ok, !!fp.t2_hw_fec);
     const txPortSel = document.getElementById('f-tx-port');
     if (txPortSel) {
       const opt2 = txPortSel.querySelector('option[value="2"]');
@@ -925,8 +984,18 @@ async function poll() {
         txPortSel.value = String(s.rf_port);
       }
     }
+    const isHyb = !!(s.hybrid_core || fp.t2_ok);
+    const bHyb = document.getElementById('b-hybrid');
+    if (bHyb) {
+      bHyb.style.display = isHyb ? 'inline-block' : 'none';
+      if (isHyb) bHyb.textContent = fp.t2_hw_fec ? `HW-FEC DVB-T2 v${s.core_version || '1.0'}` : `HYBRID DVB-T / T2 v${s.core_version || '1.0'}`;
+    }
+    const txTitleEl = document.getElementById('tx-page-title');
+    if (txTitleEl) {
+      txTitleEl.textContent = isHyb ? `Tezuka · Hybrid DVB-T / T2 Transmitter v${s.core_version || '1.0'}` : 'Tezuka · DVB-T Transmitter';
+    }
     const bFpga = document.getElementById('b-fpga');
-    const vTag = fp.t2_ok ? ' v9.1' : (fp.v5 ? ' v5' : (fp.v4 ? ' v4' : ''));
+    const vTag = isHyb ? ` Hybrid v${s.core_version || '1.0'}` : (fp.v5 ? ' v5' : (fp.v4 ? ' v4' : ''));
     const stdTag = (s.standard === 'dvbt2') ? ' T2' : '';
     bFpga.textContent = fp.present ? (fp.tx_active ? `FPGA TX${vTag}${stdTag}: ACTIVE` : `FPGA TX${vTag}: READY`) : 'FPGA TX: N/A';
     bFpga.className = 'badge ' + (fp.present ? 'ok' : 'warn');

@@ -51,9 +51,9 @@ PROJECT_NAME="$BOARD"
 
 REQUIRED_VIVADO_VERSION="${REQUIRED_VIVADO_VERSION:-2023.2}"
 if [ -z "${VIVADO_BIN:-}" ] && ! command -v vivado >/dev/null 2>&1; then
-    for d in /c/Xilinx/Vivado/$REQUIRED_VIVADO_VERSION/bin \
+    for d in /runner-work/Xilinx/Vivado/$REQUIRED_VIVADO_VERSION/bin \
+             /c/Xilinx/Vivado/$REQUIRED_VIVADO_VERSION/bin \
              /tools/Xilinx/Vivado/$REQUIRED_VIVADO_VERSION/bin \
-             /runner-work/Xilinx/Vivado/$REQUIRED_VIVADO_VERSION/bin \
              /opt/Xilinx/Vivado/$REQUIRED_VIVADO_VERSION/bin; do
         [ -d "$d" ] && { VIVADO_BIN="$d"; break; }
     done
@@ -127,7 +127,26 @@ for b in libre plutoskyr2; do
     fi
 done
 
+DVBT_T2_UNIFIED="${DVBT_T2_UNIFIED:-0}"
+DVBT2_REPEATER="${DVBT2_REPEATER:-0}"
+DVBT2_HWFEC="${DVBT2_HWFEC:-0}"
+if [ "$DVBT_T2_UNIFIED" = "1" ]; then
+    DVBT2_REPEATER=1
+    DVBT2_HWFEC=1
+    DISABLE_MAIA=1
+elif [ "$DVBT2_REPEATER" = "1" ] || [ "$DVBT2_HWFEC" = "1" ]; then
+    DISABLE_MAIA=1
+fi
+export DVBT_T2_UNIFIED DVBT2_REPEATER DVBT2_HWFEC
 DISABLE_MAIA="${DISABLE_MAIA:-0}"
+if [ "$DVBT_T2_UNIFIED" = "1" ] || [ "$DVBT2_REPEATER" = "1" ]; then
+    echo ">>> Unified/Hybrid v2 area optimization: stripping unused txfir/xo_corrector/dac_dds (keeping vctcxo_lock!) <<<"
+    for b in libre plutoskyr2; do
+        sed -i '/"'"$b"'" {/,/^    }/ s/^\(\s*\)set txfir "txfir"/\1# set txfir "txfir" ;# Tezuka: unused (DVB-T\/T2 has own 3x FIR)/' "$BD"
+        sed -i '/"'"$b"'" {/,/^    }/ s/^\(\s*\)set xo_corrector "xo_corrector"/\1# set xo_corrector "xo_corrector" ;# Tezuka: freed for Unified HW-FEC (vctcxo_lock kept)/' "$BD"
+        sed -i '/"'"$b"'" {/,/^    }/ s/^\(\s*\)set dac_dds "dac_dds"/\1# set dac_dds "dac_dds" ;# Tezuka: unused ADI FPGA DDS/' "$BD"
+    done
+fi
 if [ "$DISABLE_MAIA" = "1" ]; then
     echo ">>> DISABLE_MAIA=1: stripping maia_sdr + maia_sdr_clk + sweeper + cs12_8mux (shared HP2 DMA crossbar) <<<"
     python3 - "$BD" <<'PY'
@@ -237,6 +256,12 @@ if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name e
     source "$dvbt_repo/vivado/integrate_dvbt_rx.tcl"
     source "$dvbt_repo/vivado/integrate_dvbt_tx.tcl"
     if {$project_name eq "libre" || $project_name eq "plutoskyr2"} {
+        if {([info exists ::env(DVBT_T2_UNIFIED)] && $::env(DVBT_T2_UNIFIED) eq "1") || ([info exists ::env(DVBT2_REPEATER)] && $::env(DVBT2_REPEATER) eq "1")} {
+            # AD9363A/AD9361 does its own RF quadrature & DC tracking; disabling unused ADI FPGA
+            # IQ/DC correction multipliers frees ~10% LUT & ~13% DSP for 100% HW-FEC DVB-T + DVB-T2.
+            set_property -dict [list CONFIG.ADC_IQCORRECTION_DISABLE {1} \\
+                CONFIG.DAC_IQCORRECTION_DISABLE {1} CONFIG.ADC_DCFILTER_DISABLE {1}] [get_bd_cells axi_ad9361]
+        }
         add_dvbt_rx_to_tezuka_bd "$dvbt_repo/rtl"
         add_dvbt_tx_to_tezuka_bd "$dvbt_repo/rtl"
     } elseif {$project_name eq "plutoplus"} {
@@ -263,6 +288,11 @@ if ! grep -q 'set_dvbt_rx_synth_options' "$PRJ_TCL"; then
     sed -i 's/^adi_project_run \$project_name/if {[llength [info procs set_dvbt_rx_synth_options]]} { set_dvbt_rx_synth_options }\n&/' "$PRJ_TCL"
 fi
 grep -q 'set_dvbt_rx_synth_options' "$PRJ_TCL" || { echo "ERROR: failed to patch system_project.tcl" >&2; exit 1; }
+
+# Evict stale dvbt_rx_0 / dvbt_tx_0 OOC IP cache entries so submodule RTL edits are never skipped
+if [ -d "$MAIA_DIR/maia-hdl/adi-hdl/ipcache" ]; then
+    find "$MAIA_DIR/maia-hdl/adi-hdl/ipcache" -maxdepth 3 \( -name "system_dvbt_rx_0_0.dcp" -o -name "system_dvbt_tx_0_0.dcp" \) -exec dirname {} \; 2>/dev/null | xargs -r rm -rf
+fi
 
 # 3. Build (skip the upstream 'install' target: it copies to a hard-coded path)
 # PROJECT_NAME must come from the environment: ADI's project-xilinx.mk moves

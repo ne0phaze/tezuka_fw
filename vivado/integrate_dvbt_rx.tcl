@@ -22,12 +22,11 @@
 set ::dvbt_rx_script_dir [file dirname [file normalize [info script]]]
 
 proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
+    set t2_unified [expr {[info exists ::env(DVBT_T2_UNIFIED)] && $::env(DVBT_T2_UNIFIED) eq "1"}]
+    set t2_repeater [expr {$t2_unified || ([info exists ::env(DVBT2_REPEATER)] && $::env(DVBT2_REPEATER) eq "1")}]
+    set t2_hwfec [expr {$t2_repeater || ([info exists ::env(DVBT2_HWFEC)] && $::env(DVBT2_HWFEC) eq "1")}]
     # 1. Add Verilog RTL sources + Verilog header (.vh) files
-    add_files -norecurse [list \
-        "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" \
-        "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" \
-        "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh" \
-        "${dvbt_rtl_dir}/dvbt2_qsin_lut.vh" \
+    set rx_files [list \
         "${dvbt_rtl_dir}/decim3_fir.v" \
         "${dvbt_rtl_dir}/dvbt2_p1_sync.v" \
         "${dvbt_rtl_dir}/dvbt_rx_axi.v" \
@@ -44,7 +43,37 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt_qam_demap.v" \
         "${dvbt_rtl_dir}/sym_deinterleaver.v" \
     ]
-    set_property file_type {Verilog Header} [get_files [list "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh" "${dvbt_rtl_dir}/dvbt2_qsin_lut.vh"]]
+    if {$t2_hwfec} {
+        lappend rx_files \
+            "${dvbt_rtl_dir}/dvbt2_rx_demod.v" \
+            "${dvbt_rtl_dir}/dvbt2_rx_ldpc.v" \
+            "${dvbt_rtl_dir}/dvbt2_rx_bch.v" \
+            "${dvbt_rtl_dir}/dvbt2_rx_top.v"
+    }
+    foreach f $rx_files {
+        if {[llength [get_files -quiet $f]] == 0} {
+            add_files -norecurse $f
+        }
+    }
+    set rx_vhs [list \
+        "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" \
+        "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" \
+        "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh" \
+        "${dvbt_rtl_dir}/dvbt2_qsin_lut.vh" \
+    ]
+    if {$t2_hwfec} {
+        lappend rx_vhs \
+            "${dvbt_rtl_dir}/dvbt2_tx_tables.vh" \
+            "${dvbt_rtl_dir}/dvbt2_frame_tables.vh" \
+            "${dvbt_rtl_dir}/dvbt2_rx_tables.vh" \
+            "${dvbt_rtl_dir}/dvbt2_ldpc_rx_tables.vh"
+    }
+    foreach vh $rx_vhs {
+        if {[llength [get_files -quiet $vh]] == 0} {
+            add_files -norecurse $vh
+            set_property file_type {Verilog Header} [get_files $vh]
+        }
+    }
     set_property include_dirs [concat [get_property include_dirs [current_fileset]] [list "${dvbt_rtl_dir}"]] [current_fileset]
     update_compile_order -fileset sources_1
 
@@ -67,7 +96,15 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
 
     # 3. Instantiate dvbt_rx_axi module reference (FFT_IN_BITREV=1 matches bit_reversed_order -> -2 BRAM36!)
     set dvbt_rx [create_bd_cell -type module -reference dvbt_rx_axi dvbt_rx_0]
-    set_property CONFIG.FFT_IN_BITREV {1} $dvbt_rx
+    if {$t2_repeater} {
+        set_property -dict [list CONFIG.FFT_IN_BITREV {1} CONFIG.ENABLE_T2_HWFEC {1} CONFIG.ENABLE_HW_FEC {1} CONFIG.ENABLE_DVBT_DEMOD {1}] $dvbt_rx
+        puts "dvbt_rx: Hybrid Core v2 Repeater (100% HW-FEC DVB-T + 100% HW-FEC DVB-T2 + NTSC, CAP_VER=0x000B03FF)"
+    } elseif {$t2_hwfec} {
+        set_property -dict [list CONFIG.FFT_IN_BITREV {1} CONFIG.ENABLE_T2_HWFEC {1} CONFIG.ENABLE_HW_FEC {0} CONFIG.ENABLE_DVBT_DEMOD {0}] $dvbt_rx
+        puts "dvbt_rx: ENABLE_T2_HWFEC=1 (Dedicated 100% HW-FEC DVB-T2 RX, CAP_VER=0x000A01FF)"
+    } else {
+        set_property CONFIG.FFT_IN_BITREV {1} $dvbt_rx
+    }
 
     # 4. Clocks & resets
     # AXI-Lite: 100 MHz sys_cpu_clk; IQ datapath & xfft: util_ad9361_divclk/clk_out (6.857 MHz)
@@ -202,9 +239,36 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
 # synthesizing dvbt_rx_0 with the default directive; RuntimeOptimized avoids it.
 # scripts/build_bitstream.sh calls this; the timing-clean 2023.2 builds used it.
 proc set_dvbt_rx_synth_options {} {
+    set pre_tcl [file join $::dvbt_rx_script_dir "t2_synth_pre.tcl"]
+    set t2_unified [expr {[info exists ::env(DVBT_T2_UNIFIED)] && $::env(DVBT_T2_UNIFIED) eq "1"}]
     foreach r [get_runs -quiet -filter {NAME =~ "*_dvbt_rx_0_*synth_1"}] {
-        set_property STEPS.SYNTH_DESIGN.ARGS.DIRECTIVE RuntimeOptimized $r
-        puts "DVB-T RX: $r -> synth directive RuntimeOptimized"
+        if {$t2_unified} {
+            set_property STEPS.SYNTH_DESIGN.ARGS.DIRECTIVE AreaOptimized_high $r
+            puts "DVB-T RX: $r -> synth directive AreaOptimized_high (Unified Core)"
+        } else {
+            set_property STEPS.SYNTH_DESIGN.ARGS.DIRECTIVE RuntimeOptimized $r
+            puts "DVB-T RX: $r -> synth directive RuntimeOptimized"
+        }
+        if {[file exists $pre_tcl]} {
+            set_property STEPS.SYNTH_DESIGN.TCL.PRE $pre_tcl $r
+        }
+    }
+    if {$t2_unified} {
+        foreach r [get_runs -quiet -filter {NAME =~ "*_dvbt_tx_0_*synth_1"}] {
+            set_property STEPS.SYNTH_DESIGN.ARGS.DIRECTIVE Default $r
+            puts "DVB-T TX: $r -> synth directive Default (Unified Core)"
+        }
+    }
+    set impl [get_runs -quiet impl_1]
+    if {$impl ne "" && $t2_unified} {
+        set_property STEPS.OPT_DESIGN.ARGS.DIRECTIVE ExploreArea $impl
+        set_property STEPS.PLACE_DESIGN.ARGS.DIRECTIVE Explore $impl
+        set_property STEPS.PHYS_OPT_DESIGN.IS_ENABLED true $impl
+        set_property STEPS.PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore $impl
+        set_property STEPS.ROUTE_DESIGN.ARGS.DIRECTIVE Explore $impl
+        set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED true $impl
+        set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore $impl
+        puts "DVB-T Unified: impl_1 -> opt ExploreArea, place/route Explore, phys_opt AggressiveExplore"
     }
     # xc7z010 (Pluto+, -1 speed grade, ~80% LUT / 96% DSP): the stock 125 MHz
     # adc_fifo -> cs12_8mux_chan0 path (9 logic levels) has almost no slack and
