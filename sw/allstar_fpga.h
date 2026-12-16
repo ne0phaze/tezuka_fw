@@ -312,9 +312,10 @@ static void allstar_fpga_apply_config(AllstarFpga* f, const AllstarConfig* c) {
     uint32_t ctrl = (1U << 0); // enable
     if (f->ptt_state && !c->tx_inhibit) ctrl |= (1U << 1);
     if (c->bw_narrow)    ctrl |= (1U << 2);
-    if (c->deemph_en)    ctrl |= (1U << 3);
+    // Keep FPGA deemph (bit 3) & preemph (bit 5) flat: precision 8 kSPS biquad DSP
+    // in allstar_audio_dsp.h handles exact 750 us pre/de-emphasis, 4th-order 300 Hz HPF
+    // (-45 dB CTCSS washout), and 3.0 kHz voice LPF with zero high-frequency droop!
     if (c->hpf_en)       ctrl |= (1U << 4);
-    if (c->preemph_en)   ctrl |= (1U << 5);
     if (c->rx_ctcss_hz > 50.0) ctrl |= (1U << 6);
     if (c->rx_dcs_code > 0)    ctrl |= (1U << 7);
     if (c->dcs_invert)   ctrl |= (1U << 8);

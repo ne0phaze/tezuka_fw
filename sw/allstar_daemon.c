@@ -32,6 +32,7 @@
 
 #include "allstar_config.h"
 #include "allstar_fpga.h"
+#include "allstar_audio_dsp.h"
 #include "allstar_net.h"
 
 #define ASL_DTMF_LOG_MAX   24
@@ -48,6 +49,7 @@ typedef struct {
     pthread_mutex_t lock;
     AllstarConfig   cfg;
     AllstarFpga     fpga;
+    AllstarAudioDsp adsp;
     AllstarNet      net;
     AllstarFpgaStatus hw_st;
 
@@ -369,9 +371,10 @@ static void* allstar_dsp_thread(void* arg) {
             d->dtmf_buf[0] = '\0';
         }
 
-        // 3. Drain FPGA RX Audio FIFO -> send to AllStar/EchoLink peers (or Parrot recorder)
+        // 3. Drain FPGA RX Audio FIFO -> precision 8 kSPS biquad DSP -> AllStar/EchoLink or Parrot
         int got = allstar_fpga_pop_rx_audio(&d->fpga, rx_pcm + rx_accum, 160 - rx_accum);
         if (eff_cor && got > 0) {
+            allstar_audio_dsp_rx(&d->adsp, rx_pcm + rx_accum, got, d->cfg.hpf_en, d->cfg.deemph_en);
             if (d->parrot_armed) {
                 d->parrot_armed = 0;
                 d->parrot_recording = 1;
@@ -392,6 +395,7 @@ static void* allstar_dsp_thread(void* arg) {
                 }
             }
         } else {
+            if (rx_accum > 0 || d->prev_cor) allstar_audio_dsp_reset_rx(&d->adsp);
             rx_accum = 0;
         }
 
@@ -426,7 +430,10 @@ static void* allstar_dsp_thread(void* arg) {
                 if (rem > 0) {
                     int chunk = (rem < tx_fill_room) ? rem : tx_fill_room;
                     if (chunk > 0) {
-                        allstar_fpga_push_tx_audio(&d->fpga, d->parrot_buf + d->parrot_pos, chunk, d->cfg.tx_audio_gain);
+                        int16_t tx_proc[240];
+                        allstar_audio_dsp_tx(&d->adsp, d->parrot_buf + d->parrot_pos, tx_proc, chunk,
+                                             d->cfg.tx_audio_gain, d->cfg.hpf_en, d->cfg.preemph_en);
+                        allstar_fpga_push_tx_audio(&d->fpga, tx_proc, chunk, 1.0);
                         d->parrot_pos += chunk;
                     }
                     want_tx = 1;
@@ -436,18 +443,24 @@ static void* allstar_dsp_thread(void* arg) {
                     d->last_tx_audio_ms = now_ms;
                 } else {
                     d->parrot_playing = 0;
+                    allstar_audio_dsp_reset_tx(&d->adsp);
                 }
             }
         } else if (!eff_cor) {
             // Simplex priority: only transmit remote network audio when local HT is not transmitting!
             int got_tx = (tx_fill_room > 0) ? allstar_net_mix_rx_audio(&d->net, tx_pcm, tx_fill_room) : 0;
             if (got_tx > 0) {
-                allstar_fpga_push_tx_audio(&d->fpga, tx_pcm, got_tx, d->cfg.tx_audio_gain);
+                int16_t tx_proc[240];
+                allstar_audio_dsp_tx(&d->adsp, tx_pcm, tx_proc, got_tx,
+                                     d->cfg.tx_audio_gain, d->cfg.hpf_en, d->cfg.preemph_en);
+                allstar_fpga_push_tx_audio(&d->fpga, tx_proc, got_tx, 1.0);
                 want_tx = 1;
                 d->last_tx_audio_ms = now_ms;
             } else if (d->fpga.ptt_state && d->hw_st.tx_fifo_lvl > 0) {
                 want_tx = 1;
                 d->last_tx_audio_ms = now_ms;
+            } else if (!d->fpga.ptt_state) {
+                allstar_audio_dsp_reset_tx(&d->adsp);
             }
         }
 
@@ -945,6 +958,7 @@ int main(int argc, char** argv) {
     g_asl.last_cw_id_ts = time(NULL);
 
     allstar_config_load(&g_asl.cfg);
+    allstar_audio_dsp_init(&g_asl.adsp);
     (void)allstar_fpga_open(&g_asl.fpga, fpga_base, force_sim);
     allstar_fpga_apply_config(&g_asl.fpga, &g_asl.cfg);
     allstar_net_init(&g_asl.net, &g_asl.cfg);
