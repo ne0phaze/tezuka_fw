@@ -1,6 +1,6 @@
-# LibreSDR FPGA AllStar & EchoLink Hotspot Node (`feat/allstar-node`)
+# FPGA AllStar & EchoLink Hotspot Node (`feat/allstar-node`)
 
-This branch adds a **SHARI-like standalone AllStarLink + EchoLink RF hotspot personality** to `ne0phaze/tezuka_fw` for the **LibreSDR Rev.5 (`XC7Z020` / AD9363A)**, with **zero-reboot live FPGA hot-swapping** alongside the existing `tezuka_fw` DVB-T transceiver.
+This branch adds a **SHARI-like standalone AllStarLink + EchoLink RF hotspot personality** to `ne0phaze/tezuka_fw` for **LibreSDR Rev.5 (`XC7Z020` / AD9363A)** and **PlutoSky R2 (`XC7Z020` / AD9361 + ADF4001 10 MHz refclk)**, with **zero-reboot live FPGA hot-swapping** alongside the existing `tezuka_fw` DVB-T transceiver.
 
 ## Architecture Overview
 
@@ -29,13 +29,15 @@ Zero-Asterisk static ARM Cortex-A9 NEON daemon (`sw/allstar_daemon_arm`, ~646 KB
   - In **DVB-T Mode**: All AllStar tabs and panels are **hidden**, keeping the DVB-T experience clean.
   - **Operator → FPGA Core Hot-Swap** lets admins switch live between DVB-T and AllStar modes with zero reboot.
 
-## Synthesized LibreSDR Bitstream (`firmware/allstar_fm.bin`)
+## Synthesized Bitstreams (Vivado 2023.2 + Maia-SDR Waterfall)
 
-Built with **Vivado 2023.2** for **LibreSDR Rev.5 (`xc7z020clg400-2`)** with full **Maia-SDR waterfall** preserved:
-- **SHA-256**: `73fc0c17eeffadc80125268d3b3217816f241f6a88ea09236c7b80041542c3dc` (`4,045,568` bytes)
-- **Timing Closure**: **WNS `+0.466 ns`**, **WHS `+0.042 ns`**, **WPWS `+0.264 ns`**, **`0 / 73,095` failing endpoints**
-- **Full-Design Utilization**: LUT `47.0%`, FF `26.8%`, BRAM `26.4%`, DSP `55.0%`
-- **`allstar_fm_0` Core Footprint**: `6,218` LUTs (`11.7%`), `3,388` FFs (`3.2%`), `0` BRAMs (`0.0%`), `43` DSPs (`19.5%`)
+| Board | Bitstream | Size | SHA-256 | Timing (WNS / WHS / WPWS) | Full Util (LUT / FF / BRAM / DSP) |
+|---|---|---:|---|---|---|
+| **LibreSDR Rev.5** (`xc7z020clg400-2`) | `firmware/allstar_fm.bin` | `4,045,568` B | `73fc0c17eeffadc80125268d3b3217816f241f6a88ea09236c7b80041542c3dc` | `+0.466 ns` / `+0.042 ns` / `+0.264 ns` (`0 / 73,095` failing) | `47.0%` / `26.8%` / `26.4%` / `55.0%` |
+| **PlutoSky R2** (`xc7z020clg400-2`) | `firmware/allstar_fm_plutoskyr2.bin` | `2,724,864` B | `3d259b6c970df4b2fb387758ae143a4078a1530ba9cb03f1742ac39dde5842f1` | `+0.100 ns` / `+0.016 ns` / `+0.264 ns` (`0 / 66,807` failing) | `40.9%` / `24.3%` / `26.4%` / `49.5%` |
+
+- **`allstar_fm_0` Core Footprint**: `~6,214` LUTs (`11.7%`), `3,388` FFs (`3.2%`), `0` BRAMs (`0.0%`), `43` DSPs (`19.5%`)
+- **PlutoSky R2 Notes**: Preserves the upstream ADF4001 10 MHz reference clock supervisor (re-applied automatically via `/etc/init.d/S22refclk` after zero-reboot hot-swap) and mutes both `TX1` & `TX2` at `-89.75 dB` when idle for always-on PA boards.
 
 ## Building & Verification
 
@@ -46,11 +48,18 @@ make build
 # 2. Run closed-loop Verilator Full-DSP FPGA verification (NBFM, CTCSS, DCS, HW DTMF, CW ID)
 make verify-allstar
 
-# 3. Rebuild AllStar FPGA bitstream (Vivado 2023.2, LibreSDR XC7Z020 + Maia waterfall)
-CORE=allstar BOARD=libre ./scripts/build_bitstream.sh ../maia-sdr
-# Output: build/bitstream-allstar/system_top.bin -> install as /boot/dvbt/cores/allstar_fm.bin
+# 3. Rebuild AllStar FPGA bitstreams (Vivado 2023.2 + Maia waterfall)
+CORE=allstar BOARD=libre      ./scripts/build_bitstream.sh ../maia-sdr
+CORE=allstar BOARD=plutoskyr2 ./scripts/build_bitstream.sh ../maia-sdr
+# Outputs:
+#   build/bitstream-allstar/system_top.bin            -> firmware/allstar_fm.bin
+#   build/bitstream-allstar-plutoskyr2/system_top.bin -> firmware/allstar_fm_plutoskyr2.bin
 
-# 4. Rebuild bundled Tezuka Web Dashboard
+# 4. Package SD card release zip (pre-seeds both DVB-T and AllStar hot-swap cores)
+python3 scripts/build_sd_release.py --board libre      <upstream_tezuka_libre_dir>      build/sdimg/tezuka-libre-allstar.zip
+python3 scripts/build_sd_release.py --board plutoskyr2 <upstream_tezuka_plutoskyr2_dir> build/sdimg/tezuka-plutoskyr2-allstar.zip
+
+# 5. Rebuild bundled Tezuka Web Dashboard
 python3 web/dashboard/bundle.py web/tezuka_index.html
 ```
 

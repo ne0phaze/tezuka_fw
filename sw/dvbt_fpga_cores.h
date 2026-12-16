@@ -463,6 +463,10 @@ static int fpga_core_execute_hotswap(const FpgaCoreInfo* target, int set_boot_de
     (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/out_voltage0_hardwaregain", "-89.75");
     (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/out_voltage1_hardwaregain", "-89.75");
     (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/out_altvoltage1_TX_LO_powerdown", "1");
+    // Re-apply board reference clock selection if present (e.g. PlutoSky R2 ADF4001 10 MHz refclk)
+    if (access("/etc/init.d/S22refclk", X_OK) == 0) {
+        if (system("/etc/init.d/S22refclk start >/dev/null 2>&1 || true") < 0) {}
+    }
     if (target->allstar_axi) {
         // Exact 1.536 MSPS = 32 x 48 kSPS = 192 x 8 kSPS for AllStar NBFM FPGA CIC/FIR DSP
         (void)fpga_core_write_text("/sys/bus/iio/devices/iio:device0/in_voltage_sampling_frequency", "1536000");

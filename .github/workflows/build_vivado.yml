@@ -14,7 +14,7 @@ on:
       board:
         description: 'Target FPGA board(s)'
         required: true
-        default: 'libre'
+        default: 'both'
         type: choice
         options:
           - libre

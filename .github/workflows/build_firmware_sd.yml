@@ -6,7 +6,7 @@ on:
       board:
         description: 'Board SD image(s) to package'
         required: false
-        default: 'libre'
+        default: 'both'
         type: choice
         options:
           - libre

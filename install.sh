@@ -116,13 +116,17 @@ BOARD="$(echo "${BOARD_INFO}"    | awk '{print $7}')"
 
 # Both LibreSDR and PlutoSky R2 use FPGA v8 bitstreams (RX=0x0008000F, TX=0x0008007F).
 FPGA_UTIL="${REL_DIR}/fpga_util.json"
+ALLSTAR_BITSTREAM="${REL_DIR}/allstar_fm.bin"
+ALLSTAR_UTIL="${REL_DIR}/fpga_util_allstar.json"
 EXP_RX_CAP="0x0008000F"
 EXP_TX_CAP="0x0008007F"
 FPGA_VER_LBL="v8"
 if [ "${BOARD}" = "plutoskyr2" ]; then
     BITSTREAM="${REL_DIR}/system_top_v8_plutoskyr2.bin"
     FPGA_UTIL="${REL_DIR}/fpga_util_plutoskyr2.json"
-    echo "Detected PlutoSky R2: installing its FPGA v8 bitstream ($(basename "${BITSTREAM}"))."
+    ALLSTAR_BITSTREAM="${REL_DIR}/allstar_fm_plutoskyr2.bin"
+    ALLSTAR_UTIL="${REL_DIR}/fpga_util_allstar_plutoskyr2.json"
+    echo "Detected PlutoSky R2: installing its FPGA v8 bitstream ($(basename "${BITSTREAM}")) + AllStar core."
     echo "NOTE: on boards with the always-on PA, bench-test into a dummy load or attenuator."
     [ -f "${BITSTREAM}" ] || { echo "Error: ${BITSTREAM} not found" >&2; exit 1; }
 fi
@@ -163,8 +167,8 @@ cp -f "${REL_DIR}/bin/dvbt_tx_daemon_arm" "${STAGE}/dvbt_tx_daemon"
 cp -f "${REL_DIR}/bin/dvbt_ssdpd_arm"     "${STAGE}/dvbt_ssdpd"
 cp -f "${REL_DIR}/bin/ffmpeg_remux_arm"   "${STAGE}/ffmpeg_remux"
 [ -f "${REL_DIR}/bin/allstar_daemon_arm" ] && cp -f "${REL_DIR}/bin/allstar_daemon_arm" "${STAGE}/allstar_daemon"
-[ -f "${REL_DIR}/allstar_fm.bin" ] && cp -f "${REL_DIR}/allstar_fm.bin" "${STAGE}/allstar_fm.bin"
-[ -f "${REL_DIR}/fpga_util_allstar.json" ] && cp -f "${REL_DIR}/fpga_util_allstar.json" "${STAGE}/allstar_fm_util.json"
+[ -f "${ALLSTAR_BITSTREAM}" ] && cp -f "${ALLSTAR_BITSTREAM}" "${STAGE}/allstar_fm.bin"
+[ -f "${ALLSTAR_UTIL}" ] && cp -f "${ALLSTAR_UTIL}" "${STAGE}/allstar_fm_util.json"
 [ -f "${FPGA_UTIL}" ] && cp -f "${FPGA_UTIL}" "${STAGE}/fpga_util.json"
 cp -f "${REL_DIR}/test_cards/"test_*.ts   "${STAGE}/test_cards/"
 for f in index.html tx_standalone.html webcam_browser.html mpegts.js h264_1slice_worker.js h264_1slice.js h264_1slice.wasm mp2_enc.wasm; do

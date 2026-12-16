@@ -27,6 +27,7 @@ BLOCKS = [
     ("dvbt_demod", [r"^dvbt_rx_0$"]),
     ("rx_fec",     [r"^dvbt_rx_0/.*u_(dvbt_rx_)?fec$"]),
     ("rx_fft",     [r"^xfft_dvbt_rx", r"^xfft_dvbt_2k$"]),
+    ("allstar_fm", [r"^allstar_fm_0$"]),
     ("tx_fir",     [r"^tx_fir_interpolator$"]),
     ("xo_corrector", [r"^iq_xo_corrector$", r"^vctcxo_lock$"]),
     ("TX DMA",     [r"^axi_ad9361_dac_dma$"]),
