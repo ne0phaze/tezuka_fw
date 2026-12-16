@@ -1660,6 +1660,11 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
   const [sdrBusy, setSdrBusy] = useS2(false);
   const [sdrMsg, setSdrMsg] = useS2("");
   const [sdrErr, setSdrErr] = useS2("");
+  const [fpgaCores, setFpgaCores] = useS2({ loaded: false, supported: false, swapping: false, active_id: "", active_mode: "dvbt", mgr_state: "", dvbt_rx_axi: true, dvbt_tx_axi: true, allstar_axi: false, last_error: "", cores: [] });
+  const [fpgaSwapDefault, setFpgaSwapDefault] = useS2(false);
+  const [fpgaSwapBusy, setFpgaSwapBusy] = useS2(false);
+  const [fpgaSwapMsg, setFpgaSwapMsg] = useS2("");
+  const [fpgaSwapErr, setFpgaSwapErr] = useS2("");
   const [sdrPresets, setSdrPresets] = useS2({ rx: [], tx: [] });
   const [rxFreqIn, setRxFreqIn] = useS2("");
   const [rxBwIn, setRxBwIn] = useS2("6");
@@ -1804,6 +1809,7 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
   };
   const isAdmin = !auth || !auth.enabled || auth.role === "admin";
   const canAdminSdr = isAdmin && (!auth || auth.enabled || !auth.viaCf);
+  const isAllstarMode = (auth && auth.activeMode === "allstar") || (fpgaCores.loaded && fpgaCores.active_mode === "allstar");
   const curRole = (auth && auth.enabled) ? (auth.role || "viewer") : "admin";
   const canTx = curRole === "admin" || curRole === "operator" || curRole === "operator_maia";
   const canMaia = curRole === "admin" || curRole === "maia" || curRole === "operator_maia";
@@ -2023,7 +2029,75 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
       setSdrBusy(false);
     }
   };
-  useE2(() => { loadUsers(); loadNetLock(); loadAccessLog(); loadNtp(); loadTxRfPolicy(); loadSdrMode(); }, [auth && auth.enabled, auth && auth.role, auth && auth.viaCf]);
+  const loadFpgaCores = async () => {
+    if (!hasApi || !canAdminSdr) return;
+    try {
+      const r = await fetch(apiBase + "/api/admin/fpga_cores", { cache: "no-store", credentials: "same-origin", headers: authHdrs(false) });
+      if (!r.ok) return;
+      const j = await r.json();
+      if (j.ok) {
+        setFpgaCores({
+          loaded: true,
+          supported: !!j.supported,
+          swapping: !!j.swapping,
+          active_id: j.active_id || "",
+          active_mode: j.active_mode || (j.allstar_axi ? "allstar" : "dvbt"),
+          mgr_state: j.mgr_state || "",
+          dvbt_rx_axi: !!j.dvbt_rx_axi,
+          dvbt_tx_axi: !!j.dvbt_tx_axi,
+          allstar_axi: !!j.allstar_axi,
+          last_error: j.last_error || "",
+          cores: Array.isArray(j.cores) ? j.cores : [],
+        });
+      }
+    } catch (e) {}
+  };
+  const swapFpgaCore = async (core) => {
+    if (!hasApi || !canAdminSdr || !core || !core.id) return;
+    if (sdrMode.tx_on_air) {
+      setFpgaSwapErr("Cannot hot-swap FPGA core while TX is ON AIR — stop transmitting first.");
+      return;
+    }
+    const defNote = fpgaSwapDefault ? "\n\nThis will ALSO overwrite /boot/system_top.bin as the cold-boot default." : "";
+    if (!window.confirm(`Hot-swap Zynq FPGA fabric live (zero reboot) to:\n\n${core.name} (${core.id})?${defNote}`)) return;
+    setFpgaSwapBusy(true); setFpgaSwapMsg(""); setFpgaSwapErr("");
+    try {
+      const r = await fetch(apiBase + "/api/admin/fpga_core", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: authHdrs(),
+        body: JSON.stringify({ id: core.id, set_default: !!fpgaSwapDefault }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) {
+        setFpgaSwapErr(j.error || `HTTP ${r.status}`);
+      } else {
+        setFpgaCores({
+          loaded: true,
+          supported: !!j.supported,
+          swapping: !!j.swapping,
+          active_id: j.active_id || core.id,
+          active_mode: j.active_mode || core.mode || (j.allstar_axi ? "allstar" : "dvbt"),
+          mgr_state: j.mgr_state || "operating",
+          dvbt_rx_axi: !!j.dvbt_rx_axi,
+          dvbt_tx_axi: !!j.dvbt_tx_axi,
+          allstar_axi: !!j.allstar_axi,
+          last_error: j.last_error || "",
+          cores: Array.isArray(j.cores) ? j.cores : fpgaCores.cores,
+        });
+        setFpgaSwapMsg(`Live hot-swap complete -> ${core.name} (zero reboot, RF muted & AD9363A recalibrated).`);
+        loadSdrMode();
+        loadAccessLog();
+        try { window.dispatchEvent(new Event("tezuka-fpga-core-changed")); } catch (e) {}
+      }
+    } catch (e) {
+      setFpgaSwapErr("Could not reach SDR FPGA hot-swap service on :8089 / :8489.");
+    } finally {
+      setFpgaSwapBusy(false);
+    }
+  };
+
+  useE2(() => { loadUsers(); loadNetLock(); loadAccessLog(); loadNtp(); loadTxRfPolicy(); loadSdrMode(); loadFpgaCores(); }, [auth && auth.enabled, auth && auth.role, auth && auth.viaCf]);
 
   const lastSyncedRef = useR2({ name: operator.name, callsign: operator.callsign, locator: operator.locator });
   useE2(() => {
@@ -2441,11 +2515,18 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
     return Math.min(23, Number(m[1])) * 60 + Math.min(59, Number(m[2]));
   };
   const startupOptions = [];
-  if (canTx) startupOptions.push({ v: "dvbt_webcam", l: "DVB-T Webcam" });
-  startupOptions.push({ v: "dvbt_rx", l: "DVB-T Receiver" });
-  if (canTx && !hideTxPage) startupOptions.push({ v: "dvbt_tx", l: "DVB-T Transmitter" });
-  if (canMaia) startupOptions.push({ v: "maiasdr", l: "Maia SDR" });
-  startupOptions.push({ v: "docs", l: "Documentation" });
+  if (isAllstarMode) {
+    startupOptions.push({ v: "allstar_node", l: "AllStar Node Dashboard" });
+    startupOptions.push({ v: "allstar_rf", l: "AllStar RF & Audio" });
+    if (canMaia) startupOptions.push({ v: "maiasdr", l: "Maia SDR" });
+    startupOptions.push({ v: "docs", l: "Documentation" });
+  } else {
+    if (canTx) startupOptions.push({ v: "dvbt_webcam", l: "DVB-T Webcam" });
+    startupOptions.push({ v: "dvbt_rx", l: "DVB-T Receiver" });
+    if (canTx && !hideTxPage) startupOptions.push({ v: "dvbt_tx", l: "DVB-T Transmitter" });
+    if (canMaia) startupOptions.push({ v: "maiasdr", l: "Maia SDR" });
+    startupOptions.push({ v: "docs", l: "Documentation" });
+  }
 
   const confirmGrantRole = (u, action, nextRole) => {
     if (nextRole === "admin") {
@@ -2558,7 +2639,7 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
           </table>
         </Card>
 
-        {(firstRun || canTx) && (
+        {!isAllstarMode && (firstRun || canTx) && (
           <Card
             title={firstRun ? "Initial Frequency Presets (Optional)" : "Saved Frequency Preset Pills"}
             sub="Saved to this SDR (/boot/dvbt/presets.json) and mirrored to your browser & desktop dvbt-cam"
@@ -2763,6 +2844,8 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
                 Allow Remote Operators to Adjust TX Gain
               </label>
             </div>
+            {!isAllstarMode && (
+              <>
             <div style={{ display: "flex", gap: 10, alignItems: "flex-end", marginTop: 14, flexWrap: "wrap" }}>
               <div style={{ flex: "1 1 240px", maxWidth: 340 }}>
                 <div className="field-label" style={{ marginBottom: 4, display: "flex", alignItems: "center", gap: 8 }}>
@@ -2853,6 +2936,8 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
                 Drops &amp; disarms TX automatically if the control browser/app disconnects past the deadman timer or exceeds the max TX timer.
               </span>
             </div>
+              </>
+            )}
             {secMsg && <div style={{ marginTop: 12 }}><Pill tone="ok" dot>{secMsg}</Pill></div>}
             {secErr && <div style={{ marginTop: 12 }}><Pill tone="warn" dot>{secErr}</Pill></div>}
 
@@ -2974,6 +3059,75 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
 
         {!firstRun && hasApi && canAdminSdr && (
           <Card
+            title="FPGA Core Hot-Swap (AllStar Hotspot ⇄ DVB-T)"
+            sub="Live zero-reboot Zynq-7020 PL fabric hot-swap via Linux fpga_manager (/boot/dvbt/cores/*.json + .bin) — automatically switches UI mode, AD9363A clocks, and board daemons"
+            className="span-12"
+            right={
+              <Pill tone={isAllstarMode ? "ok" : "warn"} dot>
+                Active Mode: {isAllstarMode ? "ALLSTAR HOTSPOT" : (fpgaCores.active_mode || "DVB-T").toUpperCase()}
+              </Pill>
+            }
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 14 }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "0.84rem", cursor: "pointer" }}>
+                <input type="checkbox" checked={fpgaSwapDefault} onChange={(e) => setFpgaSwapDefault(e.target.checked)} disabled={fpgaSwapBusy} />
+                Also save selected core as cold-boot default (<span className="mono">/boot/system_top.bin</span>)
+              </label>
+              <button type="button" className="btn ghost sm" style={{ marginLeft: "auto" }} disabled={fpgaSwapBusy} onClick={loadFpgaCores}>
+                Refresh Cores
+              </button>
+            </div>
+            {!fpgaCores.loaded ? (
+              <div className="dim" style={{ fontSize: "0.84rem" }}>Scanning /boot/dvbt/cores/...</div>
+            ) : fpgaCores.cores.length === 0 ? (
+              <div className="dim" style={{ fontSize: "0.84rem" }}>
+                No drop-in FPGA core bitstreams discovered in <span className="mono">/boot/dvbt/cores/</span> yet. Place <span className="mono">allstar_fm.bin</span> + <span className="mono">allstar_fm.json</span> alongside <span className="mono">tezuka_dvbt.bin</span> to enable 1-click live hot-swapping.
+              </div>
+            ) : (
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 12 }}>
+                {fpgaCores.cores.map((c) => {
+                  const isAct = !!c.active || c.id === fpgaCores.active_id;
+                  const modeTag = (c.mode || (c.allstar_axi ? "allstar" : "dvbt")).toUpperCase();
+                  return (
+                    <div
+                      key={c.id}
+                      style={{
+                        padding: 14, borderRadius: 10,
+                        border: isAct ? "1px solid var(--accent)" : "1px solid var(--border)",
+                        background: isAct ? "rgba(245,179,1,0.06)" : "var(--surface-2, rgba(255,255,255,0.02))",
+                        display: "flex", flexDirection: "column", gap: 8,
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <b style={{ fontSize: "0.9rem" }}>{c.name}</b>
+                        <Pill tone={modeTag === "ALLSTAR" ? "ok" : "warn"} dot>{modeTag}</Pill>
+                      </div>
+                      <div className="dim" style={{ fontSize: "0.78rem", lineHeight: 1.4 }}>{c.description || c.id}</div>
+                      <div className="mono dim" style={{ fontSize: "0.73rem" }}>
+                        ID: {c.id} · {(Number(c.size_bytes || 0) / (1024 * 1024)).toFixed(2)} MB {c.maia ? "· Maia Waterfall" : ""}
+                      </div>
+                      <div style={{ marginTop: "auto", paddingTop: 6 }}>
+                        <button
+                          type="button"
+                          className={`btn sm ${isAct ? "ghost" : "primary"}`}
+                          disabled={isAct || fpgaSwapBusy || !fpgaCores.supported}
+                          onClick={() => swapFpgaCore(c)}
+                        >
+                          {isAct ? "Active in FPGA" : (fpgaSwapBusy ? "Hot-Swapping PL..." : `Hot-Swap to ${modeTag} Mode`)}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {fpgaSwapMsg && <div style={{ marginTop: 10 }}><Pill tone="ok" dot>{fpgaSwapMsg}</Pill></div>}
+            {fpgaSwapErr && <div style={{ marginTop: 10 }}><Pill tone="bad" dot>{fpgaSwapErr}</Pill></div>}
+          </Card>
+        )}
+
+        {!firstRun && hasApi && canAdminSdr && !isAllstarMode && (
+          <Card
             title="SDR Hardware Mode (DVB-T / External SDR)"
             sub="Disarm DVB-T RX &amp; TX daemons and force FPGA cores to raw I/Q bypass (0x43C30000 = 0, 0x43C40000 = 0) so external SDR software such as OnAir can connect, or re-arm to restore normal DVB-T operation"
             className="span-12"
@@ -3081,7 +3235,7 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
           </Card>
         )}
 
-        {!firstRun && hasApi && isAdmin && (
+        {!firstRun && hasApi && isAdmin && !isAllstarMode && (
           <Card title="Net Time RX Frequency Lock" sub="Restrict RX frequency changes to administrators during net times" className="span-12">
             <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 14 }}>
               <Pill tone={netLock.active ? "warn" : "ok"} dot>

@@ -50,6 +50,23 @@
 #include "iio_dma.h"
 #include "dvbt_perf.h"
 #include "dvbt_mux.h"
+#include "dvbt_fpga_cores.h"
+
+#define ALLSTAR_FPGA_BASE  0x43C50000U
+#define ALLSTAR_FPGA_MAGIC 0x41534C46U  /* "ASLF" */
+
+// Live FPGA core registry / hot-swap state
+static pthread_mutex_t g_fpga_swap_mu = PTHREAD_MUTEX_INITIALIZER;
+static volatile int    g_fpga_swapping = 0;
+static volatile int    g_fpga_has_rx_axi = 1;
+static volatile int    g_fpga_has_tx_axi = 1;
+static volatile int    g_fpga_has_allstar_axi = 0;
+static volatile int    g_fpga_has_maia = 1;
+static uint32_t        g_tx_fpga_base = 0x43C40000U;
+static char            g_active_fpga_core_id[48] = "";
+static char            g_active_fpga_mode[24] = "dvbt";
+static char            g_fpga_swap_last_err[256] = "";
+static int             g_sim_mode_forced = 0;
 
 // Repeater multiplexer (mux mode): source 0 = the main input (RTMP / UDP :5000 / TCP :9002 / WS, via the
 // ring below), sources 1..3 = extra programs over UDP (e.g. the repeater PC's spectrum + IAX feed).
@@ -809,6 +826,7 @@ typedef struct {
     int      rtmp_port;    // default 1935
     int      rx_port;      // default 8088 (local reverse-proxy target for /rx/*)
     int      maia_port;    // default 80 (local reverse-proxy target for Maia SDR /waterfall/*)
+    int      allstar_port; // default 8090 (local reverse-proxy target for /api/allstar/*)
     int      rtmp_ready;   // 1 if ffmpeg_remux is running
     pid_t    rtmp_pid;
 
@@ -3052,7 +3070,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
     int fpga_ok = 0, tx_act = 0, fifo_lvl = 0, fpga_v4 = 0, fpga_v5 = 0, fpga_full = 0, fpga_hwfec = 0;
     uint32_t sym_cnt = 0, und_cnt = 0, clip_cnt = 0;
     uint16_t hdr_errs = 0, seq_errs = 0;
-    if (d->fpga && d->fpga->regs) {
+    if (!g_fpga_swapping && g_fpga_has_tx_axi && d->fpga && d->fpga->regs) {
         fpga_ok = 1;
         uint32_t st = d->fpga->regs[TX_REG_STATUS];
         tx_act   = (int)(st & 1U);
@@ -3317,12 +3335,12 @@ static void build_sdr_mode_json(TxDaemon* d, char* out, size_t sz) {
 
     long long rx_ctrl = -1, tx_ctrl = -1;
     uint32_t v = 0;
-    if (!pluto && fpga_read_ctrl_phys(DVBT_RX_BASE, DVBT_RX_MAGIC, &v) == 0) {
+    if (!g_fpga_swapping && !pluto && g_fpga_has_rx_axi && fpga_read_ctrl_phys(DVBT_RX_BASE, DVBT_RX_MAGIC, &v) == 0) {
         rx_ctrl = (long long)v;
     }
-    if (d->fpga && d->fpga->regs) {
+    if (!g_fpga_swapping && g_fpga_has_tx_axi && d->fpga && d->fpga->regs) {
         tx_ctrl = (long long)d->fpga->regs[TX_REG_CTRL];
-    } else if (fpga_read_ctrl_phys(0x43C40000U, DVBT_TX_MAGIC, &v) == 0) {
+    } else if (!g_fpga_swapping && g_fpga_has_tx_axi && fpga_read_ctrl_phys(0x43C40000U, DVBT_TX_MAGIC, &v) == 0) {
         tx_ctrl = (long long)v;
     }
 
@@ -3725,6 +3743,322 @@ static void copy_hdr_line(const char* req, const char* hdr_end, const char* name
             }
         }
     }
+}
+
+static void fpga_cores_init_state(void) {
+    if (g_sim_mode_forced) return;
+    FpgaCoreInfo cores[FPGA_CORES_MAX];
+    int n = fpga_cores_scan(cores, FPGA_CORES_MAX);
+    char active_id[48] = "";
+    (void)fpga_core_read_text(FPGA_ACTIVE_FILE, active_id, sizeof(active_id));
+    for (int i = 0; i < n; ++i) {
+        if (active_id[0] && strcmp(cores[i].id, active_id) == 0) {
+            snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "%.47s", cores[i].id);
+            snprintf(g_active_fpga_mode, sizeof(g_active_fpga_mode), "%.23s", fpga_core_infer_mode(&cores[i]));
+            g_fpga_has_rx_axi      = cores[i].dvbt_rx_axi;
+            g_fpga_has_tx_axi      = cores[i].dvbt_tx_axi;
+            g_fpga_has_allstar_axi = cores[i].allstar_axi;
+            g_fpga_has_maia        = cores[i].maia;
+            return;
+        }
+    }
+    if (n > 0) {
+        snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "%.47s", cores[0].id);
+        snprintf(g_active_fpga_mode, sizeof(g_active_fpga_mode), "%.23s", fpga_core_infer_mode(&cores[0]));
+        g_fpga_has_rx_axi      = cores[0].dvbt_rx_axi;
+        g_fpga_has_tx_axi      = cores[0].dvbt_tx_axi;
+        g_fpga_has_allstar_axi = cores[0].allstar_axi;
+        g_fpga_has_maia        = cores[0].maia;
+    }
+}
+
+static void fpga_cores_reconcile_hw(const TxFpga* f) {
+    if (g_sim_mode_forced) return;
+    uint32_t v = 0;
+    int hw_has_tx      = (f && f->regs != NULL) ? 1 : 0;
+    int hw_has_allstar = (fpga_read_ctrl_phys(ALLSTAR_FPGA_BASE, ALLSTAR_FPGA_MAGIC, &v) == 0) ? 1 : 0;
+    if (hw_has_allstar && !g_fpga_has_allstar_axi) {
+        g_fpga_has_allstar_axi = 1;
+        g_fpga_has_rx_axi = 0;
+        g_fpga_has_tx_axi = 0;
+        snprintf(g_active_fpga_mode, sizeof(g_active_fpga_mode), "allstar");
+        FpgaCoreInfo cores[FPGA_CORES_MAX];
+        int n = fpga_cores_scan(cores, FPGA_CORES_MAX);
+        for (int i = 0; i < n; ++i) {
+            if (cores[i].allstar_axi) {
+                snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "%.47s", cores[i].id);
+                g_fpga_has_maia = cores[i].maia;
+                break;
+            }
+        }
+    } else if (hw_has_tx && !g_fpga_has_tx_axi) {
+        g_fpga_has_tx_axi = 1;
+        g_fpga_has_rx_axi = is_pluto_board() ? 0 : 1;
+        g_fpga_has_allstar_axi = 0;
+        snprintf(g_active_fpga_mode, sizeof(g_active_fpga_mode), "dvbt");
+    }
+}
+
+static void json_escape_copy(const char* src, char* dst, size_t sz) {
+    if (!dst || sz == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t o = 0;
+    for (const unsigned char* p = (const unsigned char*)src; *p && o + 2 < sz; ++p) {
+        if (*p == '"' || *p == '\\') {
+            dst[o++] = '\\';
+            dst[o++] = (char)*p;
+        } else if (*p == '\n') {
+            dst[o++] = '\\'; dst[o++] = 'n';
+        } else if (*p == '\r') {
+            dst[o++] = '\\'; dst[o++] = 'r';
+        } else if (*p == '\t') {
+            dst[o++] = '\\'; dst[o++] = 't';
+        } else if (*p >= 0x20) {
+            dst[o++] = (char)*p;
+        }
+    }
+    dst[o] = '\0';
+}
+
+static void build_fpga_cores_json(char* out, size_t sz) {
+    FpgaCoreInfo cores[FPGA_CORES_MAX];
+    int n = fpga_cores_scan(cores, FPGA_CORES_MAX);
+    int supported = fpga_cores_mgr_available();
+    char mgr_state[48] = "";
+    (void)fpga_core_read_text(FPGA_MGR_DIR "/state", mgr_state, sizeof(mgr_state));
+
+    if (g_sim_mode_forced && n == 0) {
+        // Provide virtual cores for host simulation / UI verification
+        supported = 1;
+        snprintf(mgr_state, sizeof(mgr_state), "sim");
+        memset(&cores[0], 0, sizeof(cores[0]));
+        snprintf(cores[0].id, sizeof(cores[0].id), "tezuka_dvbt");
+        snprintf(cores[0].name, sizeof(cores[0].name), "Tezuka DVB-T Full-Duplex (RX/TX + Maia)");
+        snprintf(cores[0].mode, sizeof(cores[0].mode), "dvbt");
+        snprintf(cores[0].description, sizeof(cores[0].description), "Hardware RX/TX 2K DVB-T (QPSK/16/64-QAM, HW FEC) + Maia Waterfall");
+        snprintf(cores[0].rx_modes, sizeof(cores[0].rx_modes), "[\"dvbt\"]");
+        snprintf(cores[0].tx_modes, sizeof(cores[0].tx_modes), "[\"dvbt\"]");
+        cores[0].maia = 1; cores[0].dvbt_rx_axi = 1; cores[0].dvbt_tx_axi = 1; cores[0].size_bytes = 4045568; cores[0].valid = 1;
+
+        memset(&cores[1], 0, sizeof(cores[1]));
+        snprintf(cores[1].id, sizeof(cores[1].id), "allstar_fm");
+        snprintf(cores[1].name, sizeof(cores[1].name), "AllStar / EchoLink Hotspot (FPGA NBFM + DTMF + CW)");
+        snprintf(cores[1].mode, sizeof(cores[1].mode), "allstar");
+        snprintf(cores[1].description, sizeof(cores[1].description), "Full-DSP Zynq-7020 NBFM transceiver (CTCSS/DCS, HW DTMF, CW ID, 2m/70cm simplex) + Maia Waterfall");
+        snprintf(cores[1].rx_modes, sizeof(cores[1].rx_modes), "[\"nbfm\",\"allstar\",\"echolink\"]");
+        snprintf(cores[1].tx_modes, sizeof(cores[1].tx_modes), "[\"nbfm\",\"allstar\",\"echolink\"]");
+        cores[1].maia = 1; cores[1].allstar_axi = 1; cores[1].size_bytes = 2850000; cores[1].valid = 1;
+        n = 2;
+    }
+
+    char active_id[48] = "";
+    if (g_active_fpga_core_id[0]) {
+        snprintf(active_id, sizeof(active_id), "%s", g_active_fpga_core_id);
+    } else if (fpga_core_read_text(FPGA_ACTIVE_FILE, active_id, sizeof(active_id)) != 0 || !active_id[0]) {
+        if (n > 0) snprintf(active_id, sizeof(active_id), "%s", cores[0].id);
+    }
+
+    char err_esc[256];
+    json_escape_copy(g_fpga_swap_last_err, err_esc, sizeof(err_esc));
+    char st_esc[64];
+    json_escape_copy(mgr_state, st_esc, sizeof(st_esc));
+
+    size_t pos = 0;
+    pos += (size_t)snprintf(out + pos, (pos < sz) ? (sz - pos) : 0,
+                            "{\"ok\":true,\"supported\":%s,\"swapping\":%s,"
+                            "\"active_id\":\"%s\",\"active_mode\":\"%s\",\"mgr_state\":\"%s\","
+                            "\"dvbt_rx_axi\":%s,\"dvbt_tx_axi\":%s,\"allstar_axi\":%s,"
+                            "\"last_error\":\"%s\",\"cores\":[",
+                            supported ? "true" : "false",
+                            g_fpga_swapping ? "true" : "false",
+                            active_id, g_active_fpga_mode, st_esc,
+                            g_fpga_has_rx_axi ? "true" : "false",
+                            g_fpga_has_tx_axi ? "true" : "false",
+                            g_fpga_has_allstar_axi ? "true" : "false",
+                            err_esc);
+    for (int i = 0; i < n; ++i) {
+        char name_esc[192], desc_esc[384];
+        json_escape_copy(cores[i].name, name_esc, sizeof(name_esc));
+        json_escape_copy(cores[i].description, desc_esc, sizeof(desc_esc));
+        int is_act = (strcmp(cores[i].id, active_id) == 0) ? 1 : 0;
+        pos += (size_t)snprintf(out + pos, (pos < sz) ? (sz - pos) : 0,
+                                "%s{\"id\":\"%s\",\"name\":\"%s\",\"mode\":\"%s\",\"description\":\"%s\","
+                                "\"rx_modes\":%s,\"tx_modes\":%s,"
+                                "\"maia\":%s,\"dvbt_rx_axi\":%s,\"dvbt_tx_axi\":%s,\"allstar_axi\":%s,"
+                                "\"size_bytes\":%llu,\"active\":%s}",
+                                (i > 0) ? "," : "",
+                                cores[i].id, name_esc, fpga_core_infer_mode(&cores[i]), desc_esc,
+                                cores[i].rx_modes, cores[i].tx_modes,
+                                cores[i].maia ? "true" : "false",
+                                cores[i].dvbt_rx_axi ? "true" : "false",
+                                cores[i].dvbt_tx_axi ? "true" : "false",
+                                cores[i].allstar_axi ? "true" : "false",
+                                (unsigned long long)cores[i].size_bytes,
+                                is_act ? "true" : "false");
+    }
+    snprintf(out + pos, (pos < sz) ? (sz - pos) : 0, "]}");
+}
+
+static int admin_hotswap_fpga_core(TxDaemon* d, const char* target_id, int set_default,
+                                   char* err_out, size_t err_sz) {
+    if (!fpga_core_id_safe(target_id)) {
+        snprintf(err_out, err_sz, "Invalid FPGA core id");
+        return -400;
+    }
+    pthread_mutex_lock(&d->lock);
+    int tx_busy = d->on_air;
+    pthread_mutex_unlock(&d->lock);
+    if (tx_busy) {
+        snprintf(err_out, err_sz, "Cannot hot-swap FPGA core while TX is ON AIR — stop transmitting first");
+        return -409;
+    }
+    if (pthread_mutex_trylock(&g_fpga_swap_mu) != 0) {
+        snprintf(err_out, err_sz, "Another FPGA core hot-swap is already in progress");
+        return -409;
+    }
+
+    if (g_sim_mode_forced) {
+        if (strcmp(target_id, "allstar_fm") == 0) {
+            snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "allstar_fm");
+            snprintf(g_active_fpga_mode, sizeof(g_active_fpga_mode), "allstar");
+            g_fpga_has_rx_axi = 0; g_fpga_has_tx_axi = 0; g_fpga_has_allstar_axi = 1; g_fpga_has_maia = 1;
+            pthread_mutex_lock(&d->lock);
+            d->sdr_disarmed = 1; d->want_run = 0; d->auto_key = 0;
+            snprintf(d->status_msg, sizeof(d->status_msg), "FPGA Core Active: AllStar / EchoLink Hotspot (Sim)");
+            pthread_mutex_unlock(&d->lock);
+            pthread_mutex_unlock(&g_fpga_swap_mu);
+            return 0;
+        } else if (strcmp(target_id, "tezuka_dvbt") == 0) {
+            snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "tezuka_dvbt");
+            snprintf(g_active_fpga_mode, sizeof(g_active_fpga_mode), "dvbt");
+            g_fpga_has_rx_axi = 1; g_fpga_has_tx_axi = 1; g_fpga_has_allstar_axi = 0; g_fpga_has_maia = 1;
+            pthread_mutex_lock(&d->lock);
+            d->sdr_disarmed = 0;
+            snprintf(d->status_msg, sizeof(d->status_msg), "FPGA Core Active: Tezuka DVB-T (Sim)");
+            pthread_mutex_unlock(&d->lock);
+            pthread_mutex_unlock(&g_fpga_swap_mu);
+            return 0;
+        }
+        pthread_mutex_unlock(&g_fpga_swap_mu);
+        snprintf(err_out, err_sz, "Simulated core '%s' not found", target_id);
+        return -404;
+    }
+
+    FpgaCoreInfo cores[FPGA_CORES_MAX];
+    int n = fpga_cores_scan(cores, FPGA_CORES_MAX);
+    const FpgaCoreInfo* target = NULL;
+    for (int i = 0; i < n; ++i) {
+        if (strcmp(cores[i].id, target_id) == 0) { target = &cores[i]; break; }
+    }
+    if (!target) {
+        pthread_mutex_unlock(&g_fpga_swap_mu);
+        snprintf(err_out, err_sz, "FPGA core '%s' not found in %s", target_id, FPGA_CORES_DIR);
+        return -404;
+    }
+
+    g_fpga_swapping = 1;
+    g_fpga_swap_last_err[0] = '\0';
+
+    // 1. Disarm DVB-T cleanly & unmap /dev/mem before reprogramming PL
+    sdr_disarm_for_external(d);
+    if (d->fpga) tx_fpga_close(d->fpga);
+
+    // 2. Execute live Zynq fpga_manager hot-swap + driver unbind/rebind + RF safety mute
+    char swap_err[192] = "";
+    int rc = fpga_core_execute_hotswap(target, set_default, d->rx_port, d->allstar_port, swap_err, sizeof(swap_err));
+    if (rc != 0) {
+        snprintf(g_fpga_swap_last_err, sizeof(g_fpga_swap_last_err), "%s", swap_err);
+        snprintf(err_out, err_sz, "%s", swap_err);
+        g_fpga_swapping = 0;
+        pthread_mutex_unlock(&g_fpga_swap_mu);
+        return -500;
+    }
+
+    // 3. Update active core flags & re-open DVB-T TX AXI + arm if target supports DVB-T
+    g_fpga_has_rx_axi      = target->dvbt_rx_axi;
+    g_fpga_has_tx_axi      = target->dvbt_tx_axi;
+    g_fpga_has_allstar_axi = target->allstar_axi;
+    g_fpga_has_maia        = target->maia;
+    snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "%.47s", target->id);
+    snprintf(g_active_fpga_mode, sizeof(g_active_fpga_mode), "%.23s", fpga_core_infer_mode(target));
+
+    if (target->dvbt_tx_axi && d->fpga && g_tx_fpga_base != 0) {
+        (void)tx_fpga_open(d->fpga, g_tx_fpga_base);
+        sdr_arm_dvbt(d);
+    } else {
+        pthread_mutex_lock(&d->lock);
+        d->sdr_disarmed = 1;
+        d->want_run = 0;
+        d->auto_key = 0;
+        snprintf(d->status_msg, sizeof(d->status_msg),
+                 "FPGA Core Active: %.95s (DVB-T Standby)", target->name);
+        pthread_mutex_unlock(&d->lock);
+    }
+
+    g_fpga_swapping = 0;
+    pthread_mutex_unlock(&g_fpga_swap_mu);
+    return 0;
+}
+
+static int launch_allstar_proxy(int cfd, TxDaemon* d, const char* method, const char* raw_path,
+                                const char* req, const char* hdr_end, const char* body, size_t body_len,
+                                const char* client_ip, int is_admin) {
+    if (!dvbt_path_is_safe(raw_path)) return 0;
+    pthread_mutex_lock(&d->lock);
+    if (d->rx_proxy_active >= 64) {
+        pthread_mutex_unlock(&d->lock);
+        return 0;
+    }
+    d->rx_proxy_active++;
+    int asl_port = d->allstar_port > 0 ? d->allstar_port : 8090;
+    pthread_mutex_unlock(&d->lock);
+
+    char ct_hdr[128] = "";
+    copy_hdr_line(req, hdr_end, "\r\nContent-Type:", ct_hdr, sizeof(ct_hdr));
+    char role_hdr[128];
+    snprintf(role_hdr, sizeof(role_hdr), "X-Tezuka-Role: %s\r\nX-Real-IP: %.47s\r\n",
+             is_admin ? "admin" : "operator", client_ip ? client_ip : "");
+
+    size_t cap = 1024 + body_len;
+    char* fwd = (char*)malloc(cap);
+    if (!fwd) {
+        pthread_mutex_lock(&d->lock); if (d->rx_proxy_active > 0) d->rx_proxy_active--; pthread_mutex_unlock(&d->lock);
+        return 0;
+    }
+    int hl = snprintf(fwd, cap,
+                      "%s %s HTTP/1.1\r\n"
+                      "Host: 127.0.0.1:%d\r\n"
+                      "%s%s"
+                      "Content-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n",
+                      method, raw_path, asl_port, ct_hdr, role_hdr, body_len);
+    if (hl < 0 || (size_t)hl + body_len > cap) {
+        free(fwd);
+        pthread_mutex_lock(&d->lock); if (d->rx_proxy_active > 0) d->rx_proxy_active--; pthread_mutex_unlock(&d->lock);
+        return 0;
+    }
+    if (body_len > 0) memcpy(fwd + hl, body, body_len);
+
+    RxProxyArg* pa = (RxProxyArg*)malloc(sizeof(RxProxyArg));
+    if (!pa) {
+        free(fwd);
+        pthread_mutex_lock(&d->lock); if (d->rx_proxy_active > 0) d->rx_proxy_active--; pthread_mutex_unlock(&d->lock);
+        return 0;
+    }
+    pa->cfd = cfd;
+    pa->upstream_port = asl_port;
+    pa->bidi = 0;
+    pa->d = d;
+    pa->fwd_req = fwd;
+    pa->fwd_len = (size_t)hl + body_len;
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, rx_proxy_thread, pa) != 0) {
+        free(fwd); free(pa);
+        pthread_mutex_lock(&d->lock); if (d->rx_proxy_active > 0) d->rx_proxy_active--; pthread_mutex_unlock(&d->lock);
+        return 0;
+    }
+    pthread_detach(tid);
+    return 1;
 }
 
 static int launch_rx_proxy(int cfd, TxDaemon* d, const char* method, const char* raw_path,
@@ -4279,6 +4613,7 @@ int main(int argc, char** argv) {
     int port = 8089;
     int rx_port = 8088;
     int maia_port = 80;
+    int allstar_port = 8090;
     uint32_t fpga_base = 0x43C40000U;
     const char* html_path = "/root/dvbt-web/tx_standalone.html";
     const char* ts_file   = "/boot/dvbt/test_pattern.ts";
@@ -4287,10 +4622,23 @@ int main(int argc, char** argv) {
 
     int cli_rf_port = 0;
     int opt;
-    while ((opt = getopt(argc, argv, "p:R:M:f:H:t:c:U:C:h")) != -1) {
+    while ((opt = getopt(argc, argv, "p:R:M:A:S:f:H:t:c:U:C:h")) != -1) {
         switch (opt) {
             case 'p': port = atoi(optarg); break;
             case 'R': rx_port = atoi(optarg); break;
+            case 'A': allstar_port = atoi(optarg); break;
+            case 'S':
+                g_sim_mode_forced = 1;
+                if (strcmp(optarg, "allstar") == 0) {
+                    snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "allstar_fm");
+                    snprintf(g_active_fpga_mode, sizeof(g_active_fpga_mode), "allstar");
+                    g_fpga_has_rx_axi = 0; g_fpga_has_tx_axi = 0; g_fpga_has_allstar_axi = 1; g_fpga_has_maia = 1;
+                } else {
+                    snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "tezuka_dvbt");
+                    snprintf(g_active_fpga_mode, sizeof(g_active_fpga_mode), "dvbt");
+                    g_fpga_has_rx_axi = 1; g_fpga_has_tx_axi = 1; g_fpga_has_allstar_axi = 0; g_fpga_has_maia = 1;
+                }
+                break;
             case 'c': cli_rf_port = (atoi(optarg) == 2) ? 2 : 1; g_tx_rf_port = cli_rf_port; break;
             case 'U': unkey_idle_ms = atoi(optarg); break;
             case 'C': catchup_ms = atoi(optarg); break;
@@ -4299,10 +4647,11 @@ int main(int argc, char** argv) {
             case 'H': html_path = optarg; break;
             case 't': ts_file = optarg; break;
             default:
-                fprintf(stderr, "Usage: %s [-p 8089] [-R 8088] [-M 80] [-f 0x43C40000] [-H tx_standalone.html] [-t test_pattern.ts] [-c 1|2 (TX port)] [-U unkey_idle_ms (2000)] [-C catchup_ms (50, 0 = off)]\n", argv[0]);
+                fprintf(stderr, "Usage: %s [-p 8089] [-R 8088] [-M 80] [-A 8090] [-S dvbt|allstar] [-f 0x43C40000] [-H tx_standalone.html] [-t test_pattern.ts] [-c 1|2 (TX port)] [-U unkey_idle_ms (2000)] [-C catchup_ms (50, 0 = off)]\n", argv[0]);
                 return 1;
         }
     }
+    g_tx_fpga_base = fpga_base;
 
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
@@ -4313,7 +4662,9 @@ int main(int argc, char** argv) {
     rf_tx_mute();
 
     TxFpga fpga = {.fd = -1, .regs = NULL, .base = 0};
+    fpga_cores_init_state();
     if (fpga_base != 0) (void)tx_fpga_open(&fpga, fpga_base);
+    fpga_cores_reconcile_hw(&fpga);
     vcxo_open();
 
     memset(&g_tx, 0, sizeof(g_tx));
@@ -4364,10 +4715,18 @@ int main(int argc, char** argv) {
     g_tx.keyup_ms = -1.0;
     g_tx.last_unkey_ms = -1.0;
     g_tx.rtmp_port   = 1935;
-    g_tx.rx_port     = rx_port;
-    g_tx.maia_port   = maia_port;
-    g_tx.rtmp_pid    = -1;
-    strcpy(g_tx.status_msg, "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :9002...");
+    g_tx.rx_port      = rx_port;
+    g_tx.maia_port    = maia_port;
+    g_tx.allstar_port = allstar_port;
+    g_tx.rtmp_pid     = -1;
+    if (g_fpga_has_allstar_axi) {
+        g_tx.sdr_disarmed = 1;
+        g_tx.want_run = 0;
+        g_tx.auto_key = 0;
+        strcpy(g_tx.status_msg, "AllStar Hotspot Mode Active (DVB-T Standby)");
+    } else {
+        strcpy(g_tx.status_msg, "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :9002...");
+    }
 
     mux_init(&g_mux);
     mux_defaults(&g_mux);
@@ -4574,15 +4933,23 @@ int main(int argc, char** argv) {
                 snprintf(u_call, sizeof(u_call), "%.23s", g_tx.callsign);
                 pthread_mutex_unlock(&g_tx.lock);
             }
-            char j[512];
+            char j[768];
             snprintf(j, sizeof(j),
                      "{\"ok\":true,\"enabled\":%s,\"allow_register\":%s,\"authenticated\":%s,\"via_cf\":%s,\"remote_locked\":%s,"
+                     "\"maia_available\":%s,\"active_core\":\"%s\",\"active_mode\":\"%s\","
+                     "\"dvbt_rx_axi\":%s,\"dvbt_tx_axi\":%s,\"allstar_axi\":%s,"
                      "\"username\":\"%s\",\"role\":\"%s\",\"callsign\":\"%s\",\"pending_callsign\":\"%s\",\"pending_count\":%d}",
                      auth_en ? "true" : "false",
                      ac_cur.allow_register ? "true" : "false",
                      authed ? "true" : "false",
                      via_cf ? "true" : "false",
                      st_remote_locked ? "true" : "false",
+                     g_fpga_has_maia ? "true" : "false",
+                     g_active_fpga_core_id,
+                     g_active_fpga_mode,
+                     g_fpga_has_rx_axi ? "true" : "false",
+                     g_fpga_has_tx_axi ? "true" : "false",
+                     g_fpga_has_allstar_axi ? "true" : "false",
                      (auth_en && authed) ? auth_user : "",
                      authed ? dvbt_role_to_str(auth_role) : "none",
                      u_call, u_pend_call, pend);
@@ -5272,13 +5639,79 @@ int main(int argc, char** argv) {
                         build_sdr_mode_json(&g_tx, j, sizeof(j));
                         send_json(cfd, j);
                     } else {
-                        sdr_arm_dvbt(&g_tx);
-                        dvbt_access_log(client_ip, req_user, "admin", "SDR_ARM",
-                                        "Re-armed DVB-T TX & restarted DVB-T RX daemon (6.857143 MSPS full-duplex restored)");
-                        char j[768];
-                        build_sdr_mode_json(&g_tx, j, sizeof(j));
+                        if (!g_fpga_has_tx_axi && !g_fpga_has_rx_axi) {
+                            send_json_ex(cfd, 409, "Conflict", NULL,
+                                         "{\"ok\":false,\"error\":\"Active FPGA core does not include DVB-T hardware — hot-swap to a DVB-T core first.\"}");
+                        } else {
+                            sdr_arm_dvbt(&g_tx);
+                            dvbt_access_log(client_ip, req_user, "admin", "SDR_ARM",
+                                            "Re-armed DVB-T TX & restarted DVB-T RX daemon (6.857143 MSPS full-duplex restored)");
+                            char j[768];
+                            build_sdr_mode_json(&g_tx, j, sizeof(j));
+                            send_json(cfd, j);
+                        }
+                    }
+                }
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/admin/fpga_cores") == 0) {
+                if (!dvbt_role_is_admin(req_role) || (via_cf && !ac_cur.enabled)) {
+                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Unauthorized GET /api/admin/fpga_cores");
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
+                } else {
+                    char j[8192];
+                    build_fpga_cores_json(j, sizeof(j));
+                    send_json(cfd, j);
+                }
+            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/admin/fpga_core") == 0) {
+                if (!dvbt_role_is_admin(req_role) || (via_cf && !ac_cur.enabled)) {
+                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Unauthorized POST /api/admin/fpga_core");
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
+                } else {
+                    char core_id[48] = "";
+                    int set_def = 0;
+                    (void)json_get_str(body, "id", core_id, sizeof(core_id));
+                    (void)json_get_bool(body, "set_default", &set_def);
+                    char err[256] = "";
+                    int rc = admin_hotswap_fpga_core(&g_tx, core_id, set_def, err, sizeof(err));
+                    if (rc != 0) {
+                        int code = (rc == -400) ? 400 : (rc == -404) ? 404 : (rc == -409) ? 409 : 500;
+                        const char* st = (code == 400) ? "Bad Request" : (code == 404) ? "Not Found" :
+                                         (code == 409) ? "Conflict" : "Internal Server Error";
+                        char e_esc[320], resp[512];
+                        json_escape_copy(err, e_esc, sizeof(e_esc));
+                        snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", e_esc);
+                        dvbt_access_log(client_ip, req_user, "admin", "FPGA_CORE_ERR", err);
+                        send_json_ex(cfd, code, st, NULL, resp);
+                    } else {
+                        char dt[128];
+                        snprintf(dt, sizeof(dt), "Hot-swapped FPGA core to '%s'%s",
+                                 core_id, set_def ? " (saved as boot default)" : "");
+                        dvbt_access_log(client_ip, req_user, "admin", "FPGA_CORE_SWAP", dt);
+                        char j[8192];
+                        build_fpga_cores_json(j, sizeof(j));
                         send_json(cfd, j);
                     }
+                }
+            } else if (strncmp(path, "/api/allstar/", 13) == 0 || strcmp(path, "/api/allstar") == 0) {
+                // Role enforcement for AllStar/EchoLink hotspot node API:
+                //   - Config/Credentials/Macros/Favorites POST -> Admin only
+                //   - Connect/Disconnect/DTMF/Test POST -> Operator or Admin
+                //   - Status/Config GET -> Authenticated (passwords are always redacted by allstar_daemon)
+                int is_post = (strcmp(method, "POST") == 0 || strcmp(method, "DELETE") == 0);
+                int needs_admin = is_post && (
+                    strcmp(path, "/api/allstar/config") == 0 ||
+                    strcmp(path, "/api/allstar/dtmf_macros") == 0 ||
+                    strcmp(path, "/api/allstar/favorites") == 0
+                );
+                if (needs_admin && (!dvbt_role_is_admin(req_role) || (via_cf && !ac_cur.enabled))) {
+                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Non-admin attempted AllStar config/credential write");
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required to modify AllStar node configuration or credentials\"}");
+                } else if (is_post && req_role < DVBT_ROLE_OPERATOR) {
+                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Viewer attempted AllStar control action");
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required\"}");
+                } else if (launch_allstar_proxy(cfd, &g_tx, method, raw_path, req, hdr_end, body, body_len, client_ip, dvbt_role_is_admin(req_role))) {
+                    continue; // cfd now owned by proxy thread
+                } else {
+                    send_json_ex(cfd, 502, "Bad Gateway", NULL, "{\"ok\":false,\"error\":\"AllStar daemon offline — hot-swap to the AllStar FPGA core first\"}");
                 }
             } else if (is_maia_path(path)) {
                 if (!dvbt_role_can_maia(req_role)) {

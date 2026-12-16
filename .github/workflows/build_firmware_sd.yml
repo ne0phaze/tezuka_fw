@@ -1,0 +1,78 @@
+name: Build SDR ARM Firmware & SD Card Images (Self-Hosted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: 'Board SD image(s) to package'
+        required: false
+        default: 'libre'
+        type: choice
+        options:
+          - libre
+          - plutoskyr2
+          - both
+
+concurrency:
+  group: build-firmware-sd-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_TAG: v0.3.24
+  UPSTREAM_COMMIT: a304a1f
+
+jobs:
+  build-sd-images:
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cross-compile static ARM Cortex-A9 NEON daemons & verify AllStar RTL
+        run: |
+          make arm
+          make verify-allstar
+          cp -f sw/dvbt_rx_daemon_arm sw/dvbt_tx_daemon_arm sw/dvbt_ssdpd_arm sw/allstar_daemon_arm firmware/bin/
+          ls -lh firmware/bin/
+
+      - name: Package SD card release zip(s)
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/upstream_tezuka build/sdimg
+          TAG_LABEL="${GITHUB_SHA::7}"
+
+          build_board() {
+            local board="$1"
+            local up_zip=".cache/upstream_tezuka/tezuka-${board}-${UPSTREAM_TAG}-${UPSTREAM_COMMIT}.zip"
+            local up_url="https://github.com/F5OEO/tezuka_fw/releases/download/${UPSTREAM_TAG}/tezuka-${board}-${UPSTREAM_TAG}-${UPSTREAM_COMMIT}.zip"
+            if [ ! -f "${up_zip}" ]; then
+              curl -fsSL --retry 3 -o "${up_zip}" "${up_url}"
+            fi
+            local up_extract="build/upstream_${board}"
+            rm -rf "${up_extract}" && mkdir -p "${up_extract}"
+            unzip -q -o "${up_zip}" -d "${up_extract}"
+            local up_root
+            up_root="$(dirname "$(dirname "$(find "${up_extract}" -name uramdisk.image.xz | head -n 1)")")"
+            local out_zip="build/sdimg/tezuka-${board}-allstar-${TAG_LABEL}.zip"
+            python3 scripts/build_sd_release.py --board "${board}" "${up_root}" "${out_zip}"
+            local uram_out="build/sdimg/uramdisk-${board}-${TAG_LABEL}.image.xz"
+            unzip -p "${out_zip}" '*/sdimg/uramdisk.image.xz' > "${uram_out}"
+            test -s "${uram_out}"
+            rm -rf "${up_extract}"
+          }
+
+          TARGET="${{ inputs.board || 'libre' }}"
+          if [ "${TARGET}" = "both" ] || [ "${TARGET}" = "libre" ]; then build_board libre; fi
+          if [ "${TARGET}" = "both" ] || [ "${TARGET}" = "plutoskyr2" ]; then build_board plutoskyr2; fi
+          sha256sum build/sdimg/* firmware/bin/*_arm >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SD card images & ARM binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: tezuka-allstar-sdimg
+          retention-days: 1
+          path: |
+            build/sdimg/*
+            firmware/bin/*_arm

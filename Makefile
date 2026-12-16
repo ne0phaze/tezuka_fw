@@ -9,7 +9,7 @@ HOST_CFLAGS  := -O3 -Wall -Wextra -Werror
 HOST_CXXFLAG := -O3 -march=native -Wall -Wextra -Werror
 ARM_CFLAGS   := -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -static -Wall -Wextra -Werror
 
-.PHONY: all build host arm verify verify-qam verify-rx-fec deploy vivado-pkg clean help
+.PHONY: all build host arm verify verify-qam verify-rx-fec verify-allstar deploy vivado-pkg clean help
 
 all: build
 
@@ -32,9 +32,9 @@ build: host
 		echo "[make] $(ARM_CC) not found — skipped ARM cross-compile (run ./scripts/setup_host.sh to install)."; \
 	fi
 
-host: sw/pl_demod_live sim/dvbt_rx_daemon sim/dvbt_tx_daemon sim/dvbt_ssdpd
+host: sw/pl_demod_live sim/dvbt_rx_daemon sim/dvbt_tx_daemon sim/dvbt_ssdpd sim/allstar_daemon
 
-arm: sw/dvbt_rx_daemon_arm sw/dvbt_tx_daemon_arm sw/dvbt_ssdpd_arm
+arm: sw/dvbt_rx_daemon_arm sw/dvbt_tx_daemon_arm sw/dvbt_ssdpd_arm sw/allstar_daemon_arm
 
 sw/pl_demod_live: sw/pl_demod_live.cpp
 	$(CXX) $(HOST_CXXFLAG) $< -lfftw3f -lm -pthread -o $@
@@ -45,10 +45,17 @@ sim/dvbt_rx_daemon: sw/dvbt_rx_daemon.c sw/dvbt_auth.h sw/iio_dma.h
 sw/dvbt_rx_daemon_arm: sw/dvbt_rx_daemon.c sw/dvbt_auth.h sw/iio_dma.h
 	$(ARM_CC) $(ARM_CFLAGS) $< -lm -pthread -o $@
 
-sim/dvbt_tx_daemon: sw/dvbt_tx_daemon.c sw/dvbt_tx_fec.h sw/dvbt_auth.h sw/dvbt_stream_key.h sw/iio_dma.h sw/dvbt_perf.h sw/dvbt_mux.h sw/dvbt_si.h
+sim/dvbt_tx_daemon: sw/dvbt_tx_daemon.c sw/dvbt_tx_fec.h sw/dvbt_auth.h sw/dvbt_stream_key.h sw/iio_dma.h sw/dvbt_perf.h sw/dvbt_mux.h sw/dvbt_si.h sw/dvbt_fpga_cores.h
 	$(CC) $(HOST_CFLAGS) $< -lm -pthread -o $@
 
-sw/dvbt_tx_daemon_arm: sw/dvbt_tx_daemon.c sw/dvbt_tx_fec.h sw/dvbt_auth.h sw/dvbt_stream_key.h sw/iio_dma.h sw/dvbt_perf.h sw/dvbt_mux.h sw/dvbt_si.h
+sw/dvbt_tx_daemon_arm: sw/dvbt_tx_daemon.c sw/dvbt_tx_fec.h sw/dvbt_auth.h sw/dvbt_stream_key.h sw/iio_dma.h sw/dvbt_perf.h sw/dvbt_mux.h sw/dvbt_si.h sw/dvbt_fpga_cores.h
+	$(ARM_CC) $(ARM_CFLAGS) $< -lm -pthread -o $@
+
+# Standalone AllStar / EchoLink Hotspot daemon (drives FPGA 0x43C50000 ASLF)
+sim/allstar_daemon: sw/allstar_daemon.c sw/allstar_config.h sw/allstar_fpga.h sw/allstar_net.h sw/dvbt_auth.h
+	$(CC) $(HOST_CFLAGS) $< -lm -pthread -o $@
+
+sw/allstar_daemon_arm: sw/allstar_daemon.c sw/allstar_config.h sw/allstar_fpga.h sw/allstar_net.h sw/dvbt_auth.h
 	$(ARM_CC) $(ARM_CFLAGS) $< -lm -pthread -o $@
 
 # SSDP / DNS-SD discovery daemon (installed with scripts/install_ssdp.sh)
@@ -103,6 +110,15 @@ verify-rx-fec: host
 		$(CURDIR)/sim/tb_dvbt_rx_axi.cpp -o Vdvbt_rx_axi
 	"$(TMPDIR)/obj_rx_axi/Vdvbt_rx_axi" captures/repeater_6m_qpsk.cs16
 	@rm -rf "$(TMPDIR)/obj_rs204" "$(TMPDIR)/obj_rx_fec" "$(TMPDIR)/obj_rx_axi" "$(TMPDIR)/hw_r12.ts" "$(TMPDIR)/hw_r12_auto.ts"
+
+verify-allstar:
+	@echo "=== Verilator Full-DSP AllStar NBFM FPGA Verification (NBFM + CTCSS + DCS + HW DTMF + CW ID) ==="
+	verilator --cc --exe --build -j 0 -Wall -Irtl --Mdir "$(TMPDIR)/obj_allstar_fm" \
+		rtl/allstar_fm_axi.v rtl/allstar_cic_decim.v rtl/allstar_fm_demod.v \
+		rtl/allstar_ctcss_dcs.v rtl/allstar_dtmf_hw.v rtl/allstar_tone_cw_gen.v rtl/allstar_fm_mod.v \
+		$(CURDIR)/sim/tb_allstar_fm.cpp -o Vallstar_fm
+	"$(TMPDIR)/obj_allstar_fm/Vallstar_fm"
+	@rm -rf "$(TMPDIR)/obj_allstar_fm"
 
 deploy: arm
 	./sw/deploy_to_libresdr.sh "$(SDR_IP)"

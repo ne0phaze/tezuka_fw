@@ -14,7 +14,7 @@ Usage:
 import os, sys, subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ESBUILD = os.path.join(HERE, 'node_modules', '.bin', 'esbuild')
+ESBUILD = os.environ.get('ESBUILD') or os.path.join(HERE, 'node_modules', '.bin', 'esbuild')
 
 def npm_install():
     """Install exactly what package-lock.json pins -- never touches
@@ -46,7 +46,8 @@ def build_signals():
 
 if not os.path.exists(ESBUILD):
     npm_install()
-build_signals()
+if os.path.exists(os.path.join(HERE, 'node_modules', '@jtarrio')) or not os.path.exists(os.path.join(HERE, 'vendor', 'signals.bundle.js')):
+    build_signals()
 
 VENDOR = [
     ('vendor/react.js',     'https://unpkg.com/react@18.3.1/umd/react.production.min.js'),
@@ -74,6 +75,7 @@ SOURCES = [
     ('js',  'tsanalyzer-core.js'),
     ('jsx', 'tsanalyzer.jsx'),
     ('jsx', 'rftest.jsx'),
+    ('jsx', 'allstar.jsx'),
     ('jsx', 'app.jsx'),
 ]
 

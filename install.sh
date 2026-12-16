@@ -162,6 +162,9 @@ cp -f "${REL_DIR}/bin/dvbt_rx_daemon_arm" "${STAGE}/dvbt_rx_daemon"
 cp -f "${REL_DIR}/bin/dvbt_tx_daemon_arm" "${STAGE}/dvbt_tx_daemon"
 cp -f "${REL_DIR}/bin/dvbt_ssdpd_arm"     "${STAGE}/dvbt_ssdpd"
 cp -f "${REL_DIR}/bin/ffmpeg_remux_arm"   "${STAGE}/ffmpeg_remux"
+[ -f "${REL_DIR}/bin/allstar_daemon_arm" ] && cp -f "${REL_DIR}/bin/allstar_daemon_arm" "${STAGE}/allstar_daemon"
+[ -f "${REL_DIR}/allstar_fm.bin" ] && cp -f "${REL_DIR}/allstar_fm.bin" "${STAGE}/allstar_fm.bin"
+[ -f "${REL_DIR}/fpga_util_allstar.json" ] && cp -f "${REL_DIR}/fpga_util_allstar.json" "${STAGE}/allstar_fm_util.json"
 [ -f "${FPGA_UTIL}" ] && cp -f "${FPGA_UTIL}" "${STAGE}/fpga_util.json"
 cp -f "${REL_DIR}/test_cards/"test_*.ts   "${STAGE}/test_cards/"
 for f in index.html tx_standalone.html webcam_browser.html mpegts.js h264_1slice_worker.js h264_1slice.js h264_1slice.wasm mp2_enc.wasm; do
@@ -186,13 +189,16 @@ if ! grep -q " /boot " /proc/mounts 2>/dev/null; then
     exit 1
 fi
 ST=/tmp/dvbt_install_stage
-mkdir -p /root/dvbt-web /root/DVB-T /boot/dvbt/web
+mkdir -p /root/dvbt-web /root/DVB-T /boot/dvbt/web /boot/dvbt/cores
 
 # Persist on microSD card (/boot/dvbt/) — preserves existing auth/users/operator/tx_rf JSON configs!
 cp -f "$ST/dvbt_rx_daemon" /boot/dvbt/dvbt_rx_daemon
 cp -f "$ST/dvbt_tx_daemon" /boot/dvbt/dvbt_tx_daemon
 cp -f "$ST/dvbt_ssdpd"     /boot/dvbt/dvbt_ssdpd
 cp -f "$ST/ffmpeg_remux"   /boot/dvbt/ffmpeg_remux
+[ -f "$ST/allstar_daemon" ] && cp -f "$ST/allstar_daemon" /boot/dvbt/allstar_daemon
+[ -f "$ST/allstar_fm.bin" ] && cp -f "$ST/allstar_fm.bin" /boot/dvbt/cores/allstar_fm.bin
+[ -f "$ST/allstar_fm_util.json" ] && cp -f "$ST/allstar_fm_util.json" /boot/dvbt/cores/allstar_fm_util.json
 [ -f "$ST/fpga_util.json" ] && cp -f "$ST/fpga_util.json" /boot/dvbt/fpga_util.json
 cp -f "$ST/test_cards/"test_*.ts /boot/dvbt/
 cp -f "$ST/web/"* /boot/dvbt/web/
@@ -206,6 +212,7 @@ cp -f /boot/dvbt/dvbt_rx_daemon /usr/bin/dvbt_rx_daemon.new && chmod 755 /usr/bi
 cp -f /boot/dvbt/dvbt_tx_daemon /usr/bin/dvbt_tx_daemon.new && chmod 755 /usr/bin/dvbt_tx_daemon.new && mv -f /usr/bin/dvbt_tx_daemon.new /usr/bin/dvbt_tx_daemon
 cp -f /boot/dvbt/dvbt_ssdpd     /usr/bin/dvbt_ssdpd.new     && chmod 755 /usr/bin/dvbt_ssdpd.new     && mv -f /usr/bin/dvbt_ssdpd.new     /usr/bin/dvbt_ssdpd
 cp -f /boot/dvbt/ffmpeg_remux   /usr/bin/ffmpeg_remux.new   && chmod 755 /usr/bin/ffmpeg_remux.new   && mv -f /usr/bin/ffmpeg_remux.new   /usr/bin/ffmpeg_remux
+[ -f /boot/dvbt/allstar_daemon ] && cp -f /boot/dvbt/allstar_daemon /usr/bin/allstar_daemon.new && chmod 755 /usr/bin/allstar_daemon.new && mv -f /usr/bin/allstar_daemon.new /usr/bin/allstar_daemon
 cp -f /boot/dvbt/web/* /root/dvbt-web/
 cp -f /root/dvbt-web/tx_standalone.html /root/dvbt-web/tx.html 2>/dev/null || true
 cp -f /root/dvbt-web/webcam_browser.html /root/dvbt-web/webcam.html 2>/dev/null || true

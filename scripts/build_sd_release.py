@@ -75,12 +75,13 @@ start() {
       sleep 3
     fi
 
-    killall -q zynqrx classifier pluto_stream pluto_mqtt_ctrl mqtt_pubd mosquitto mosquitto_sub api_controller.sh mqtt_longmynd.sh mqtt_obs_ctrl.sh bitrate_strategy.sh watchconsolefreq.sh iio_readdev dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd ffmpeg_remux socat 2>/dev/null || true
+    killall -q zynqrx classifier pluto_stream pluto_mqtt_ctrl mqtt_pubd mosquitto mosquitto_sub api_controller.sh mqtt_longmynd.sh mqtt_obs_ctrl.sh bitrate_strategy.sh watchconsolefreq.sh iio_readdev dvbt_rx_daemon dvbt_tx_daemon allstar_daemon dvbt_ssdpd ffmpeg_remux socat 2>/dev/null || true
     sleep 1
 
     # Allow optional SD-card overrides under /boot/dvbt/ if present
     [ -f /boot/dvbt/dvbt_rx_daemon ] && cp -f /boot/dvbt/dvbt_rx_daemon /usr/bin/dvbt_rx_daemon && chmod 755 /usr/bin/dvbt_rx_daemon
     [ -f /boot/dvbt/dvbt_tx_daemon ] && cp -f /boot/dvbt/dvbt_tx_daemon /usr/bin/dvbt_tx_daemon && chmod 755 /usr/bin/dvbt_tx_daemon
+    [ -f /boot/dvbt/allstar_daemon ] && cp -f /boot/dvbt/allstar_daemon /usr/bin/allstar_daemon && chmod 755 /usr/bin/allstar_daemon
     [ -f /boot/dvbt/dvbt_ssdpd ]     && cp -f /boot/dvbt/dvbt_ssdpd /usr/bin/dvbt_ssdpd && chmod 755 /usr/bin/dvbt_ssdpd
     [ -f /boot/dvbt/ffmpeg_remux ]   && cp -f /boot/dvbt/ffmpeg_remux /usr/bin/ffmpeg_remux && chmod 755 /usr/bin/ffmpeg_remux
     [ -f /boot/dvbt/tezuka_index.html ] && cp -f /boot/dvbt/tezuka_index.html /root/index.html
@@ -127,9 +128,26 @@ SSLEOF
       /usr/bin/dvbt_ssdpd -c /boot/dvbt >/tmp/dvbt_ssdpd.log 2>&1 </dev/null &
     fi
 
+    ASL_MAGIC=$(devmem 0x43C50008 2>/dev/null)
     TX_MAGIC=$(devmem 0x43C40004 2>/dev/null)
-    if [ "$TX_MAGIC" = "0x44565458" ] && [ -x /usr/bin/dvbt_tx_daemon ]; then
+    if [ "$ASL_MAGIC" = "0x41534C46" ]; then
+      # Cold-booted directly into AllStar FPGA NBFM core (1.536 MSPS)
+      if [ -d "$SYS" ]; then
+        echo 1536000 > "$SYS/in_voltage_sampling_frequency" 2>/dev/null || true
+        echo 1536000 > "$SYS/out_voltage_sampling_frequency" 2>/dev/null || true
+        echo 200000  > "$SYS/in_voltage_rf_bandwidth" 2>/dev/null || true
+        echo 200000  > "$SYS/out_voltage_rf_bandwidth" 2>/dev/null || true
+      fi
+      if [ -x /usr/bin/dvbt_tx_daemon ]; then
+        /usr/bin/dvbt_tx_daemon -p 8089 -f 0 -H /root/dvbt-web/tx_standalone.html -t /boot/dvbt/test_pattern.ts >/tmp/dvbt_tx.log 2>&1 </dev/null &
+      fi
+      if [ -x /usr/bin/allstar_daemon ]; then
+        exec nice -n -10 /usr/bin/allstar_daemon -f 0x43C50000 -w 8090 >/tmp/allstar_daemon.log 2>&1
+      fi
+    elif [ "$TX_MAGIC" = "0x44565458" ] && [ -x /usr/bin/dvbt_tx_daemon ]; then
       /usr/bin/dvbt_tx_daemon -p 8089 -f 0x43C40000 -H /root/dvbt-web/tx_standalone.html -t /boot/dvbt/test_pattern.ts >/tmp/dvbt_tx.log 2>&1 </dev/null &
+    elif [ -x /usr/bin/dvbt_tx_daemon ]; then
+      /usr/bin/dvbt_tx_daemon -p 8089 -f 0 -H /root/dvbt-web/tx_standalone.html -t /boot/dvbt/test_pattern.ts >/tmp/dvbt_tx.log 2>&1 </dev/null &
     fi
 
     case "$(tr -d "\\000" < /proc/device-tree/model 2>/dev/null)" in *PlutoSky*) RX_MAGIC=$(devmem 0x43C30004 2>/dev/null) ;; *Pluto*) RX_MAGIC=none ;; *) RX_MAGIC=$(devmem 0x43C30004 2>/dev/null) ;; esac
@@ -141,7 +159,7 @@ SSLEOF
 }
 
 stop() {
-  killall -q dvbt_tx_daemon ffmpeg_remux iio_writedev dvbt_rx_daemon iio_readdev dvbt_ssdpd socat 2>/dev/null || true
+  killall -q dvbt_tx_daemon allstar_daemon ffmpeg_remux iio_writedev dvbt_rx_daemon iio_readdev dvbt_ssdpd socat 2>/dev/null || true
   SYS=/sys/bus/iio/devices/iio:device0
   if [ -d "$SYS" ]; then
     echo -89 > "$SYS/out_voltage0_hardwaregain" 2>/dev/null || true
@@ -339,6 +357,11 @@ def build_overlay(root_dir: str, bin_dir: str) -> list:
         ("usr/bin/dvbt_tx_daemon",      0o100755, rd(os.path.join(bin_dir, "dvbt_tx_daemon_arm"))),
         ("usr/bin/dvbt_ssdpd",          0o100755, rd(os.path.join(bin_dir, "dvbt_ssdpd_arm"))),
         ("usr/bin/ffmpeg_remux",        0o100755, rd(os.path.join(bin_dir, "ffmpeg_remux_arm"))),
+    ]
+    asl_bin = os.path.join(bin_dir, "allstar_daemon_arm")
+    if os.path.exists(asl_bin):
+        overlay.append(("usr/bin/allstar_daemon", 0o100755, rd(asl_bin)))
+    overlay.extend([
         ("etc/init.d/S96plutostream",   0o100755, NOOP_DVBS2_STUB.encode("utf-8")),
         ("etc/init.d/S97datv",          0o100755, NOOP_DVBS2_STUB.encode("utf-8")),
         ("etc/init.d/S99dvbt",          0o100755, S99DVBT_SCRIPT.encode("utf-8")),
@@ -363,7 +386,7 @@ def build_overlay(root_dir: str, bin_dir: str) -> list:
         ("root/DVB-T/h264_1slice.js",        0o100644, rd(os.path.join(root_dir, "web", "h264_1slice.js"))),
         ("root/DVB-T/h264_1slice.wasm",      0o100644, rd(os.path.join(root_dir, "web", "h264_1slice.wasm"))),
         ("root/DVB-T/mp2_enc.wasm",          0o100644, rd(os.path.join(root_dir, "web", "mp2_enc.wasm"))),
-    ]
+    ])
     return overlay
 
 
@@ -478,6 +501,55 @@ def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, 
     fpga_util = os.path.join(rel_dir, fpga_util_name)
     if os.path.exists(fpga_util):
         shutil.copy2(fpga_util, os.path.join(sd_dvbt, "fpga_util.json"))
+
+    # Pre-seed MiSTer-style hot-swappable FPGA cores under sdimg/dvbt/cores/
+    sd_cores = os.path.join(sd_dvbt, "cores")
+    os.makedirs(sd_cores, exist_ok=True)
+    shutil.copy2(bitstream_path, os.path.join(sd_cores, "tezuka_dvbt.bin"))
+    if os.path.exists(fpga_util):
+        shutil.copy2(fpga_util, os.path.join(sd_cores, "tezuka_dvbt_util.json"))
+    with open(os.path.join(sd_cores, "tezuka_dvbt.json"), "w", encoding="utf-8") as cf:
+        cf.write(
+            '{\n'
+            '  "id": "tezuka_dvbt",\n'
+            '  "name": "Tezuka DVB-T Full-Duplex (RX/TX + Maia)",\n'
+            '  "mode": "dvbt",\n'
+            '  "description": "Hardware RX/TX 2K DVB-T (QPSK/16/64-QAM, HW FEC) + Maia Waterfall",\n'
+            '  "bin": "/boot/dvbt/cores/tezuka_dvbt.bin",\n'
+            '  "util": "/boot/dvbt/cores/tezuka_dvbt_util.json",\n'
+            '  "rx_modes": ["dvbt"],\n'
+            '  "tx_modes": ["dvbt"],\n'
+            '  "maia": true,\n'
+            '  "dvbt_rx_axi": true,\n'
+            '  "dvbt_tx_axi": true,\n'
+            '  "allstar_axi": false\n'
+            '}\n'
+        )
+    asl_bs_name = "allstar_fm_plutoskyr2.bin" if "plutoskyr2" in bitstream_name else "allstar_fm.bin"
+    asl_ut_name = "fpga_util_allstar_plutoskyr2.json" if "plutoskyr2" in bitstream_name else "fpga_util_allstar.json"
+    asl_bs_path = os.path.join(rel_dir, asl_bs_name)
+    if os.path.exists(asl_bs_path):
+        shutil.copy2(asl_bs_path, os.path.join(sd_cores, "allstar_fm.bin"))
+        asl_ut_path = os.path.join(rel_dir, asl_ut_name)
+        if os.path.exists(asl_ut_path):
+            shutil.copy2(asl_ut_path, os.path.join(sd_cores, "allstar_fm_util.json"))
+        with open(os.path.join(sd_cores, "allstar_fm.json"), "w", encoding="utf-8") as cf:
+            cf.write(
+                '{\n'
+                '  "id": "allstar_fm",\n'
+                '  "name": "AllStar / EchoLink Hotspot (FPGA NBFM + DTMF + CW)",\n'
+                '  "mode": "allstar",\n'
+                '  "description": "Full-DSP Zynq-7020 NBFM transceiver (CTCSS/DCS, HW DTMF, CW ID, 2m/70cm simplex) + Maia Waterfall",\n'
+                '  "bin": "/boot/dvbt/cores/allstar_fm.bin",\n'
+                '  "util": "/boot/dvbt/cores/allstar_fm_util.json",\n'
+                '  "rx_modes": ["nbfm", "allstar", "echolink"],\n'
+                '  "tx_modes": ["nbfm", "allstar", "echolink"],\n'
+                '  "maia": true,\n'
+                '  "dvbt_rx_axi": false,\n'
+                '  "dvbt_tx_axi": false,\n'
+                '  "allstar_axi": true\n'
+                '}\n'
+            )
     if presets_file:
         import json
         with open(presets_file, "r", encoding="utf-8") as pf:

@@ -20,8 +20,9 @@
 #    activate a venv first; maia-hdl generates its IP cores with Amaranth)
 #   BOARD         libre (default; DVB-T RX + TX), plutoskyr2 (PlutoSky R2,
 #                 xc7z020; DVB-T RX + TX) or plutoplus (xc7z010; TX only)
+#   CORE          dvbt (default) or allstar (Full-DSP NBFM AllStar/EchoLink + Maia)
 #   OUT_DIR       where system_top.bin is written (default: build/bitstream,
-#                 build/bitstream-<BOARD> for the other boards)
+#                 build/bitstream-<BOARD> or build/bitstream-allstar-<BOARD>)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,9 +40,18 @@ MAIA_REF="${MAIA_REF:-refactor}"
 # plutoplus (xc7z010): DVB-T TX only -- the RX core alone (~20k LUT) is larger
 # than the 7010.
 BOARD="${BOARD:-libre}"
+CORE="${CORE:-dvbt}"
+case "$CORE" in
+    dvbt|allstar) ;;
+    *) echo "ERROR: CORE must be dvbt or allstar (got '$CORE')" >&2; exit 1 ;;
+esac
 case "$BOARD" in
-    libre)     OUT_DIR="${OUT_DIR:-$REPO/build/bitstream}" ;;
-    plutoplus|plutoskyr2) OUT_DIR="${OUT_DIR:-$REPO/build/bitstream-$BOARD}" ;;
+    libre)
+        if [ "$CORE" = "allstar" ]; then OUT_DIR="${OUT_DIR:-$REPO/build/bitstream-allstar}"
+        else OUT_DIR="${OUT_DIR:-$REPO/build/bitstream}"; fi ;;
+    plutoplus|plutoskyr2)
+        if [ "$CORE" = "allstar" ]; then OUT_DIR="${OUT_DIR:-$REPO/build/bitstream-allstar-$BOARD}"
+        else OUT_DIR="${OUT_DIR:-$REPO/build/bitstream-$BOARD}"; fi ;;
     *) echo "ERROR: BOARD must be libre, plutoskyr2 or plutoplus (got '$BOARD')" >&2; exit 1 ;;
 esac
 PROJECT_NAME="$BOARD"
@@ -122,19 +132,34 @@ for b in libre plutoskyr2; do
 done
 
 # Strip any previous DVB-T hook block (old absolute-path or marked block) and rewrite cleanly
-python3 - "$BD" <<'PY'
+python3 - "$BD" "$CORE" <<'PY'
 import re, sys
 path = sys.argv[1]
+core = sys.argv[2]
 txt = open(path, "r", encoding="utf-8").read()
 txt = re.sub(
-    r"\n?# ---- [A-Za-z0-9_-]+ DVB-T RX/TX hooks.*?# ---- END [A-Za-z0-9_-]+ DVB-T RX/TX hooks\n?",
+    r"\n?# ---- [A-Za-z0-9_-]+ (?:DVB-T|ALLSTAR) RX/TX hooks.*?# ---- END [A-Za-z0-9_-]+ (?:DVB-T|ALLSTAR) RX/TX hooks\n?",
     "\n", txt, flags=re.S,
 )
 txt = re.sub(
     r"\n?# ---- [A-Za-z0-9_-]+ DVB-T RX/TX hooks \(added by [^\n]*\)\n(?:source [^\n]*\n)*if \{\$project_name eq \"libre\"\} \{.*?\n\}[ \t]*(?:\n|$)",
     "\n", txt, flags=re.S,
 )
-hook = """
+if core == "allstar":
+    hook = """
+# ---- TEZUKA ALLSTAR RX/TX hooks (portable via LIBRESDR_DVBT_REPO)
+if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name eq "plutoplus"} {
+    if {![info exists ::env(LIBRESDR_DVBT_REPO)] || $::env(LIBRESDR_DVBT_REPO) eq ""} {
+        error "LIBRESDR_DVBT_REPO environment variable is not set"
+    }
+    set dvbt_repo $::env(LIBRESDR_DVBT_REPO)
+    source "$dvbt_repo/vivado/integrate_allstar_fm.tcl"
+    add_allstar_fm_to_tezuka_bd "$dvbt_repo/rtl"
+}
+# ---- END TEZUKA ALLSTAR RX/TX hooks
+"""
+else:
+    hook = """
 # ---- TEZUKA DVB-T RX/TX hooks (portable via LIBRESDR_DVBT_REPO)
 if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name eq "plutoplus"} {
     if {![info exists ::env(LIBRESDR_DVBT_REPO)] || $::env(LIBRESDR_DVBT_REPO) eq ""} {

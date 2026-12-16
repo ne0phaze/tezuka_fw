@@ -28,12 +28,14 @@ sim/obj_*/
 sim/dvbt_rx_daemon
 sim/dvbt_tx_daemon
 sim/dvbt_ssdpd
+sim/allstar_daemon
 sw/pl_demod_live
 sw/dvbt_rx_daemon
 sw/dvbt_tx_daemon
 sw/dvbt_rx_daemon_arm
 sw/dvbt_tx_daemon_arm
 sw/dvbt_ssdpd_arm
+sw/allstar_daemon_arm
 sw/ffmpeg_remux_arm
 __pycache__/
 *.pyc

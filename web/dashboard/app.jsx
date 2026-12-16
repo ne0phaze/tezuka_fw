@@ -53,10 +53,38 @@ function roleCanMaia(role) {
   return !role || role === "admin" || role === "maia" || role === "operator_maia";
 }
 
-function getNavForSession(singlePort, role, hideTxPage = false) {
-  if (!singlePort) return NAV;
+function getNavForSession(singlePort, role, hideTxPage = false, activeMode = "dvbt", maiaAvailable = true) {
+  const isAllstar = activeMode === "allstar";
   const canTx = roleCanTx(role);
-  const canMaia = roleCanMaia(role);
+  const canMaia = roleCanMaia(role) && maiaAvailable;
+
+  if (isAllstar) {
+    const aslItems = [
+      ["allstar_node",  "AllStar Node",       "headphone"],
+      ["allstar_rf",    "RF & Audio",         "rf"],
+      ["allstar_links", "AllStar & EchoLink", "network"],
+      ["allstar_dtmf",  "DTMF Controls",      "sliders"],
+    ];
+    if (canMaia) aslItems.push(["maiasdr", "Maia SDR", "spectrum"]);
+    if (singlePort) {
+      return [
+        { group: "AllStar Hotspot", items: aslItems },
+        { group: "Documentation", items: [["docs", "Documentation", "book"]] },
+      ];
+    }
+    return [
+      { group: "AllStar Hotspot", items: aslItems },
+      { group: "System", items: NAV.find((g) => g.group === "System").items },
+      { group: "Documentation", items: [["docs", "Documentation", "book"]] },
+    ];
+  }
+
+  if (!singlePort) {
+    return NAV.map((sec) => ({
+      ...sec,
+      items: sec.items.filter(([k]) => (maiaAvailable || k !== "maiasdr")),
+    }));
+  }
   const dvbtItems = [];
   if (canTx) dvbtItems.push(["dvbt_webcam", "DVB-T Webcam", "wave"]);
   dvbtItems.push(["dvbt_rx", "DVB-T Receiver", "play"]);
@@ -68,12 +96,13 @@ function getNavForSession(singlePort, role, hideTxPage = false) {
   ];
 }
 
-function Sidebar({ route, setRoute, collapsed, labels, operator, authEnabled, pendingCount, onLogout, navItems }) {
+function Sidebar({ route, setRoute, collapsed, labels, operator, authEnabled, pendingCount, onLogout, navItems, activeMode = "dvbt" }) {
+  const isAllstar = activeMode === "allstar";
   return (
     <aside className={`sidebar ${collapsed ? "collapsed" : ""}`}>
-      <a className="brand" href="https://github.com/F5OEO/tezuka_fw" target="_blank" rel="noopener noreferrer">
-        <div className="brand-mark"><Icon name="wave" size={20} /></div>
-        {!collapsed && <div className="brand-text">Tezuka<span>DVB-T Control</span></div>}
+      <a className="brand" href="https://github.com/ne0phaze/tezuka_fw" target="_blank" rel="noopener noreferrer">
+        <div className="brand-mark"><Icon name={isAllstar ? "headphone" : "wave"} size={20} /></div>
+        {!collapsed && <div className="brand-text">Tezuka<span>{isAllstar ? "AllStar Hotspot" : "DVB-T Control"}</span></div>}
       </a>
       <nav className="nav">
         {(navItems || NAV).map((sec, i) => (
@@ -128,21 +157,23 @@ function Sidebar({ route, setRoute, collapsed, labels, operator, authEnabled, pe
   );
 }
 
-const TITLES = { dashboard: "Dashboard", spectrum: "Spectrum", radioastro: "Radio Astronomy", classifier: "Signal Classifier", dvbt_rx: "DVB-T Receiver", dvbt_tx: "DVB-T Transmitter", dvbt_webcam: "DVB-T Webcam", webtioune: "Webtioune", rftest: "RF Test Frequencies", maiasdr: "Maia SDR", transverter: "Transverter", iqtape: "IQ Tape", siggen: "Signal generator", radio: "Radio", calibrate: "Calibrate", analysis: "Analysis", arch: "Architecture", versions: "Versions & system", network: "Network", diagnostic: "Diagnostic", kalibrate: "Kalibrate from RF", performance: "Performance", gpio: "GPIO", persistent: "Persistent storage", gps: "GPS", clkref: "Reference Clock", midi: "MIDI controller", reboot: "Reboot", operator: "Operator", docs: "Documentation" };
+const TITLES = { dashboard: "Dashboard", spectrum: "Spectrum", radioastro: "Radio Astronomy", classifier: "Signal Classifier", dvbt_rx: "DVB-T Receiver", dvbt_tx: "DVB-T Transmitter", dvbt_webcam: "DVB-T Webcam", allstar_node: "AllStar Node", allstar_rf: "AllStar RF & Audio", allstar_links: "AllStar & EchoLink", allstar_dtmf: "AllStar DTMF Controls", webtioune: "Webtioune", rftest: "RF Test Frequencies", maiasdr: "Maia SDR", transverter: "Transverter", iqtape: "IQ Tape", siggen: "Signal generator", radio: "Radio", calibrate: "Calibrate", analysis: "Analysis", arch: "Architecture", versions: "Versions & system", network: "Network", diagnostic: "Diagnostic", kalibrate: "Kalibrate from RF", performance: "Performance", gpio: "GPIO", persistent: "Persistent storage", gps: "GPS", clkref: "Reference Clock", midi: "MIDI controller", reboot: "Reboot", operator: "Operator", docs: "Documentation" };
 
-function Topbar({ onMenu, route, mqtt, ver, singlePort, auth }) {
+function Topbar({ onMenu, route, mqtt, ver, singlePort, auth, activeMode = "dvbt" }) {
+  const isAllstar = activeMode === "allstar";
   return (
     <header className="topbar">
       <button className="icon-btn" onClick={onMenu}><Icon name="menu" size={20} /></button>
-      <div className="crumb"><span className="dim">Tezuka</span><span className="sep">/</span><b>{TITLES[route] || "DVB-T"}</b></div>
-      <div className="topbar-title">Tezuka<span className="topbar-sub">{ver.model}</span></div>
+      <div className="crumb"><span className="dim">{isAllstar ? "AllStar" : "Tezuka"}</span><span className="sep">/</span><b>{TITLES[route] || (isAllstar ? "AllStar Node" : "DVB-T")}</b></div>
+      <div className="topbar-title">Tezuka<span className="topbar-sub">{isAllstar ? "LibreSDR FPGA AllStar / EchoLink Node" : ver.model}</span></div>
       <div className="top-actions">
+        <span className="mqtt-chip up" style={isAllstar ? { borderColor: "#38bdf8", color: "#38bdf8", background: "rgba(56,189,248,0.12)" } : undefined}>
+          <i style={isAllstar ? { background: "#38bdf8" } : undefined} />{isAllstar ? "ALLSTAR MODE" : "DVB-T MODE"}
+        </span>
         {singlePort ? (
           auth && auth.enabled ? (
             <span className="mqtt-chip up"><i />{auth.username || "user"} · {auth.role || "viewer"}</span>
-          ) : (
-            <span className="mqtt-chip up"><i />DVB-T</span>
-          )
+          ) : null
         ) : (
           <span className={`mqtt-chip ${mqtt ? "up" : ""}`}><i />MQTT</span>
         )}
@@ -368,6 +399,9 @@ function App() {
             unreachable: false,
             remoteLocked: isRemoteLocked,
             viaCf: !!a.via_cf || !isPrivateHost,
+            maiaAvailable: a.maia_available !== false,
+            activeCore: a.active_core || "",
+            activeMode: a.active_mode || (a.allstar_axi ? "allstar" : "dvbt"),
             username: a.username || "",
             role: isRemoteLocked ? "none" : (a.role || "admin"),
             callsign: isRemoteLocked ? "" : (a.callsign || ""),
@@ -376,15 +410,22 @@ function App() {
           });
           if (!isRemoteLocked && a.authenticated) loadOperator();
         } else {
-          setAuth({ checked: true, enabled: true, allowRegister: true, authenticated: false, unreachable: true, remoteLocked: false, viaCf: !isPrivateHost, username: "", role: "none", callsign: "", pendingCallsign: "", pendingCount: 0 });
+          setAuth({ checked: true, enabled: true, allowRegister: true, authenticated: false, unreachable: true, remoteLocked: false, viaCf: !isPrivateHost, maiaAvailable: true, activeCore: "", activeMode: "dvbt", username: "", role: "none", callsign: "", pendingCallsign: "", pendingCount: 0 });
         }
       })
       .catch(() => {
-        setAuth({ checked: true, enabled: true, allowRegister: true, authenticated: false, unreachable: true, remoteLocked: false, viaCf: !isPrivateHost, username: "", role: "none", callsign: "", pendingCallsign: "", pendingCount: 0 });
+        setAuth({ checked: true, enabled: true, allowRegister: true, authenticated: false, unreachable: true, remoteLocked: false, viaCf: !isPrivateHost, maiaAvailable: true, activeCore: "", activeMode: "dvbt", username: "", role: "none", callsign: "", pendingCallsign: "", pendingCount: 0 });
       });
   };
 
-  useAE(() => { refreshAuthStatus(); }, []);
+  useAE(() => {
+    refreshAuthStatus();
+    const onCore = () => refreshAuthStatus();
+    window.addEventListener("tezuka-fpga-core-changed", onCore);
+    return () => {
+      window.removeEventListener("tezuka-fpga-core-changed", onCore);
+    };
+  }, []);
 
   const handleLogout = async () => {
     await fetch(txApiBase() + "/api/auth/logout", { method: "POST", headers: dashAuthHeaders({ "Content-Type": "application/json" }), body: "{}" }).catch(() => {});
@@ -405,7 +446,7 @@ function App() {
   };
   const isAdminSession = !auth.enabled || auth.role === "admin";
   useAE(() => {
-    if (!auth.checked || !auth.authenticated || !isAdminSession) return;
+    if (!auth.checked || !auth.authenticated || !isAdminSession || auth.activeMode === "allstar") return;
     let dismissed = false;
     try { dismissed = sessionStorage.getItem("dvbt_weak_key_dismissed") === "1"; } catch (e) {}
     if (dismissed) return;
@@ -505,20 +546,29 @@ function App() {
   }, [t.accent, t.accent2, t.density]);
 
   const activeRole = auth.enabled ? auth.role : "admin";
+  const activeMode = auth.activeMode || "dvbt";
+  const isAllstarMode = activeMode === "allstar";
+  const maiaAvailable = auth.maiaAvailable !== false;
   const canTx = roleCanTx(activeRole);
-  const canMaia = roleCanMaia(activeRole);
+  const canMaia = roleCanMaia(activeRole) && maiaAvailable;
   const isPrivateClient = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/i.test(location.hostname);
   const viaCf = !!window.__DVBT_VIA_CF__ || !!auth.viaCf || !isPrivateClient;
   const hideTxPage = viaCf && !isAdminSession;
-  const isRouteAllowedSinglePort = (r) =>
-    ["dvbt_rx", "docs", "operator"].includes(r) ||
-    (canTx && r === "dvbt_webcam") ||
-    (canTx && !hideTxPage && r === "dvbt_tx") ||
-    (canMaia && r === "maiasdr");
+  const isAllstarRoute = (r) => ["allstar_node", "allstar_rf", "allstar_links", "allstar_dtmf"].includes(r);
+  const isDvbtRoute = (r) => ["dvbt_rx", "dvbt_tx", "dvbt_webcam", "webtioune"].includes(r);
+  const isRouteAllowedSinglePort = (r) => {
+    if (isAllstarMode) {
+      return isAllstarRoute(r) || ["docs", "operator"].includes(r) || (canMaia && r === "maiasdr");
+    }
+    return ["dvbt_rx", "docs", "operator"].includes(r) ||
+      (canTx && r === "dvbt_webcam") ||
+      (canTx && !hideTxPage && r === "dvbt_tx") ||
+      (canMaia && r === "maiasdr");
+  };
   const effectiveRoute = singlePort
-    ? (isRouteAllowedSinglePort(route) ? route : (isRouteAllowedSinglePort(startupApp) ? startupApp : (canTx ? "dvbt_webcam" : "dvbt_rx")))
-    : route;
-  const navItems = getNavForSession(singlePort, activeRole, hideTxPage);
+    ? (isRouteAllowedSinglePort(route) ? route : (isAllstarMode ? "allstar_node" : (isRouteAllowedSinglePort(startupApp) ? startupApp : (canTx ? "dvbt_webcam" : "dvbt_rx"))))
+    : (isAllstarMode && isDvbtRoute(route) ? "allstar_node" : (!isAllstarMode && isAllstarRoute(route) ? "dashboard" : route));
+  const navItems = getNavForSession(singlePort, activeRole, hideTxPage, activeMode, maiaAvailable);
 
   // When returning to DVB-T Webcam or DVB-T Receiver from an RF-altering page (e.g., Maia SDR / Spectrum),
   // restore the shared 6.857143 MSPS clock (and the user's first saved RX preset if configured).
@@ -581,6 +631,23 @@ function App() {
 
   const page = () => {
     if (needsOperator) return <Operator d={d} operator={op} firstRun={true} apiBase={txApiBase()} auth={auth} hideTxPage={hideTxPage} startupApp={startupApp} onStartupAppChange={handleStartupAppChange} onAuthChanged={handleAuthChanged} onSaved={handleOperatorSaved} />;
+    if (isAllstarMode) {
+      switch (effectiveRoute) {
+        case "allstar_node":  return <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        case "allstar_rf":    return <AllstarRfPage isAdmin={isAdminSession} />;
+        case "allstar_links": return <AllstarLinksPage isAdmin={isAdminSession} />;
+        case "allstar_dtmf":  return <AllstarDtmfPage isAdmin={isAdminSession} />;
+        case "maiasdr":       return canMaia ? <MaiaSdr /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        case "operator":      return <Operator d={d} operator={op} firstRun={false} apiBase={txApiBase()} auth={auth} hideTxPage={hideTxPage} startupApp={startupApp} onStartupAppChange={handleStartupAppChange} onAuthChanged={handleAuthChanged} onSaved={handleOperatorSaved} />;
+        case "docs":          return <Documentation singlePort={singlePort} isAdmin={isAdminSession} />;
+        case "versions":      return !singlePort ? <Versions ver={ver} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        case "network":       return !singlePort ? <Network d={d} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        case "diagnostic":    return !singlePort ? <Diagnostic d={d} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        case "performance":   return !singlePort ? <Performance d={d} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        case "reboot":        return !singlePort ? <Reboot d={d} ver={ver} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        default:              return <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+      }
+    }
     if (singlePort) {
       switch (effectiveRoute) {
         case "dvbt_webcam": return canTx ? <DvbtWebcamPage /> : <DvbtRxPage />;
@@ -679,9 +746,9 @@ function App() {
 
   return (
     <div className="app" data-density={t.density}>
-      <Sidebar route={effectiveRoute} setRoute={(r) => setRoute(r)} collapsed={collapsed} labels={t.labels} operator={sidebarOp} authEnabled={auth.enabled} pendingCount={auth.pendingCount} onLogout={handleLogout} navItems={navItems} />
+      <Sidebar route={effectiveRoute} setRoute={(r) => setRoute(r)} collapsed={collapsed} labels={t.labels} operator={sidebarOp} authEnabled={auth.enabled} pendingCount={auth.pendingCount} onLogout={handleLogout} navItems={navItems} activeMode={activeMode} />
       <div className="main">
-        <Topbar onMenu={() => setCollapsed((c) => !c)} route={effectiveRoute} mqtt={d.mqtt} ver={ver} singlePort={singlePort} auth={auth} />
+        <Topbar onMenu={() => setCollapsed((c) => !c)} route={effectiveRoute} mqtt={d.mqtt} ver={ver} singlePort={singlePort} auth={auth} activeMode={activeMode} />
         <div className="scroll" key={effectiveRoute}>{page()}</div>
       </div>
 
