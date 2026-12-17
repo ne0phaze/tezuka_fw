@@ -313,11 +313,24 @@ int main(int argc, char** argv) {
     double snr_db = 10.0 * std::log10(tone_e / std::max(1.0, tot_e - tone_e));
     printf("[2/8] NBFM 1 kHz Loopback: samples=%zu RSSI=%u Noise=%u PeakDev=%u (%.2f kHz) SQL=%d SNR=%.1f dB\n",
            rx_pcm.size(), rssi, noise, dev, (dev * 5.0) / 6827.0, (st >> 2) & 1, snr_db);
-    if (!((st >> 2) & 1) || rssi < 5000 || snr_db < 15.0) {
-        fprintf(stderr, "FAIL: NBFM loopback check failed\n");
+    if (!((st >> 2) & 1) || rssi < 5000 || snr_db < 40.0) {
+        fprintf(stderr, "FAIL: NBFM loopback check failed (SNR=%.1f dB < 40.0 dB)\n", snr_db);
         return 1;
     }
-    printf("      PASS: Clean NBFM modulation/demodulation + RSSI + Squelch verified.\n");
+    // High-slew TX 6x interpolator QA (2.5 kHz @ amp=10000 -> catches 24-bit wrap overflows!)
+    sim.axi_write(REG_FIFO_CLR, 0x1U);
+    std::vector<int16_t> rx_hf;
+    for (int n = 0; n < 640; ++n) {
+        int16_t s = (int16_t)llround(10000.0 * std::sin(2.0 * PI * 2500.0 * n / 8000.0));
+        sim.step_audio_sample(s, &rx_hf, nullptr);
+    }
+    double snr_2500 = measure_tone_sinad_db(rx_hf, 2500.0);
+    printf("      TX High-Slew 2.5 kHz (amp=10000) Loopback SINAD=%.1f dB\n", snr_2500);
+    if (snr_2500 < 45.0) {
+        fprintf(stderr, "FAIL: TX 6x interpolator high-slew SINAD too low (%.1f dB < 45.0 dB)\n", snr_2500);
+        return 1;
+    }
+    printf("      PASS: Clean NBFM modulation/demodulation + high-slew TX interpolator + RSSI + Squelch verified.\n");
 
     // ------------------------------------------------------------------------
     // TEST 3: Hardware CTCSS 100.0 Hz Encode -> Goertzel Decode Lock & Reject

@@ -191,14 +191,16 @@ module allstar_fm_mod (
                     reg signed [23:0] lim_v;
                     reg signed [23:0] total_mod;
                     /* verilator lint_off UNUSEDSIGNAL */
+                    reg signed [39:0] interp_prod;
                     reg signed [39:0] step_48k;
                     /* verilator lint_on UNUSEDSIGNAL */
 
                     cnt_32   <= 5'd0;
                     tick_48k <= 1'b1;
 
-                    // 6x linear interpolation from 8 kSPS voice_prev -> voice_cur
-                    interp_v = {{8{voice_prev[15]}}, voice_prev} + ((v_diff * $signed({21'd0, cnt_6})) * 24'sd1365 >>> 13);
+                    // 6x linear interpolation from 8 kSPS voice_prev -> voice_cur (full 40-bit intermediate: zero wrap!)
+                    interp_prod = ({{16{v_diff[23]}}, v_diff} * $signed({37'd0, cnt_6})) * 40'sd1365;
+                    interp_v    = {{8{voice_prev[15]}}, voice_prev} + interp_prod[36:13];
 
                     // 2-pole 3.5 kHz splatter LPF @ 48 kSPS: alpha = 1/2 (flat across 300-3000 Hz voice band, rejects 8 kHz images!)
                     n_lpf1 = lpf1 + ((interp_v - lpf1) >>> 1);

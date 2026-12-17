@@ -112,10 +112,10 @@ static void allstar_audio_dsp_rx(AllstarAudioDsp* d, int16_t* pcm, int n, int hp
     // 2. 4th-order 275 Hz Butterworth HPF (-50 dB @ 67 Hz CTCSS, rich 300-500 Hz warmth)
     // 3. Exact matched 750 us de-emphasis @ 8 kSPS (a = 0.8465, unity at 1 kHz: g = 4.69)
     // 4. 2nd-order 3.0 kHz voice LPF + transparent linear envelope limiter (>20000 only -> 0% THD!)
-    const double rx_cal_gain = 4.20;
+    const double rx_cal_gain = 2.85;
     const double a_de = 0.8465;
     const double g_de = 4.69;
-    const double rx_ceil = 20000.0; // -4.3 dBFS transparent ceiling
+    const double rx_ceil = 13200.0; // -7.9 dBFS transparent AllStar peak ceiling
     for (int i = 0; i < n; ++i) {
         double x = (double)pcm[i] * rx_cal_gain;
         if (hpf_en) {
@@ -127,13 +127,13 @@ static void allstar_audio_dsp_rx(AllstarAudioDsp* d, int16_t* pcm, int n, int hp
             x = d->rx_deemph_y * g_de;
         }
         x = asl_bq_step(&d->rx_lpf, x);
-        // Zero-THD linear peak-envelope limiter (1.000x exact linear below 20000!)
+        // Zero-THD linear peak-envelope limiter (1.000x exact linear below 13200 = -7.9 dBFS!)
         double ax = fabs(x);
         if (ax > d->rx_env) d->rx_env = 0.35 * d->rx_env + 0.65 * ax; // ~0.2 ms fast attack
         else                d->rx_env = 0.996 * d->rx_env + 0.004 * ax; // ~31 ms smooth release
         if (d->rx_env > rx_ceil) x *= (rx_ceil / d->rx_env);
-        if (x > 28000.0)  x = 28000.0;
-        if (x < -28000.0) x = -28000.0;
+        if (x > 14500.0)  x = 14500.0;
+        if (x < -14500.0) x = -14500.0;
         pcm[i] = (int16_t)llround(x);
     }
 }
@@ -147,7 +147,7 @@ static void allstar_audio_dsp_tx(AllstarAudioDsp* d, const int16_t* in, int16_t*
     // 3. Mild HF tilt (+12%) to compensate FPGA 3.5 kHz 2-pole splatter LPF
     // 4. Transparent linear peak-envelope limiter (1.000x exact linear below +/-13500 = +/-4.1 kHz,
     //    zero tanh() harmonic fuzz on speech vowels, smoothly caps rare peaks at +/-4.6 kHz!)
-    const double tx_cal_gain = 1.25;
+    const double tx_cal_gain = 1.55;
     const double a_pre = 0.8465;
     const double g_pre = 1.39;
     const double tx_ceil = 13800.0; // +/-4.2 kHz clean linear ceiling

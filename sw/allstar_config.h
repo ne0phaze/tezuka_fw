@@ -366,13 +366,13 @@ static void allstar_config_defaults(AllstarConfig* c) {
     c->tx_inhibit         = 0;
     c->bench_allow_oob    = 0;
 
-    snprintf(c->sql_mode, sizeof(c->sql_mode), "ctcss");
+    snprintf(c->sql_mode, sizeof(c->sql_mode), "carrier");
     c->rssi_open_th       = 250;
     c->rssi_close_th      = 150;
     c->noise_open_th      = 2800;
     c->noise_close_th     = 4200;
-    c->rx_ctcss_hz        = 100.0;
-    c->tx_ctcss_hz        = 100.0;
+    c->rx_ctcss_hz        = 0.0;
+    c->tx_ctcss_hz        = 0.0;
     c->rx_dcs_code        = 0;
     c->tx_dcs_code        = 0;
     c->dcs_invert         = 0;

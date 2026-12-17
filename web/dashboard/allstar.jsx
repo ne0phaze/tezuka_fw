@@ -123,6 +123,50 @@ function AllstarNodePage({ isAdmin, canOperate }) {
   const [busy, setBusy] = useAslS(false);
   const [msg, setMsg] = useAslS("");
   const [actErr, setActErr] = useAslS("");
+  const lastRxPlRef = useAslR(100.0);
+  const lastTxPlRef = useAslR(100.0);
+
+  useAslE(() => {
+    if (cfg && Number(cfg.rx_ctcss_hz || 0) > 50) lastRxPlRef.current = Number(cfg.rx_ctcss_hz);
+    if (cfg && Number(cfg.tx_ctcss_hz || 0) > 50) lastTxPlRef.current = Number(cfg.tx_ctcss_hz);
+  }, [cfg]);
+
+  const rxPlEnabled = !!(cfg && Number(cfg.rx_ctcss_hz || 0) > 50);
+  const txPlEnabled = !!(cfg && Number(cfg.tx_ctcss_hz || 0) > 50);
+
+  const toggleRxPl = async () => {
+    if (!isAdmin || !cfg) return;
+    if (rxPlEnabled) {
+      lastRxPlRef.current = Number(cfg.rx_ctcss_hz);
+      await doPost("/api/allstar/config", {
+        rx_ctcss_hz: 0,
+        sql_mode: (cfg.sql_mode === "ctcss" || !cfg.sql_mode) ? "carrier" : cfg.sql_mode
+      }, "RX PL Gate (HT -> Node) turned OFF — Carrier Squelch active");
+    } else {
+      const tone = lastRxPlRef.current > 50 ? lastRxPlRef.current : (lastTxPlRef.current > 50 ? lastTxPlRef.current : 100.0);
+      await doPost("/api/allstar/config", {
+        rx_ctcss_hz: tone,
+        sql_mode: "ctcss"
+      }, `RX PL Gate (HT -> Node) turned ON (${tone.toFixed(1)} Hz)`);
+    }
+    loadConfig();
+  };
+
+  const toggleTxPl = async () => {
+    if (!isAdmin || !cfg) return;
+    if (txPlEnabled) {
+      lastTxPlRef.current = Number(cfg.tx_ctcss_hz);
+      await doPost("/api/allstar/config", {
+        tx_ctcss_hz: 0
+      }, "TX PL Encode (Node -> HT) turned OFF");
+    } else {
+      const tone = lastTxPlRef.current > 50 ? lastTxPlRef.current : (lastRxPlRef.current > 50 ? lastRxPlRef.current : 100.0);
+      await doPost("/api/allstar/config", {
+        tx_ctcss_hz: tone
+      }, `TX PL Encode (Node -> HT) turned ON (${tone.toFixed(1)} Hz)`);
+    }
+    loadConfig();
+  };
 
   const doPost = async (path, payload, okMsg) => {
     setBusy(true); setMsg(""); setActErr("");
@@ -259,7 +303,29 @@ function AllstarNodePage({ isAdmin, canOperate }) {
                 );
               })}
               {canOperate && (
-                <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
+                <div style={{ marginLeft: "auto", display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {isAdmin && cfg && (
+                    <>
+                      <button
+                        type="button"
+                        className={`btn sm ${rxPlEnabled ? "primary" : "ghost"}`}
+                        disabled={busy}
+                        onClick={toggleRxPl}
+                        title="Gate HT transmissions into the node with RX CTCSS PL tone (Off = Carrier Squelch)"
+                      >
+                        {rxPlEnabled ? `RX PL: ${Number(cfg.rx_ctcss_hz).toFixed(1)} Hz` : "RX PL: OFF"}
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn sm ${txPlEnabled ? "primary" : "ghost"}`}
+                        disabled={busy}
+                        onClick={toggleTxPl}
+                        title="Encode TX CTCSS PL tone from the node to your handheld (usually Off)"
+                      >
+                        {txPlEnabled ? `TX PL: ${Number(cfg.tx_ctcss_hz).toFixed(1)} Hz` : "TX PL: OFF"}
+                      </button>
+                    </>
+                  )}
                   <button type="button" className="btn ghost sm" disabled={busy} onClick={() => doPost("/api/allstar/cw_id", {}, "Triggered Hardware CW ID")}>
                     Send CW ID
                   </button>
@@ -440,11 +506,15 @@ function AllstarRfPage({ isAdmin }) {
   const [msg, setMsg] = useAslS("");
   const [err, setErr] = useAslS("");
   const [newPrLabel, setNewPrLabel] = useAslS("");
+  const lastRxPlRef = useAslR(100.0);
+  const lastTxPlRef = useAslR(100.0);
 
   useAslE(() => {
     if (cfg && !form) {
       setForm({ ...cfg });
       setSimplex(Math.abs(Number(cfg.rx_freq_mhz) - Number(cfg.tx_freq_mhz)) < 0.0001);
+      if (Number(cfg.rx_ctcss_hz || 0) > 50) lastRxPlRef.current = Number(cfg.rx_ctcss_hz);
+      if (Number(cfg.tx_ctcss_hz || 0) > 50) lastTxPlRef.current = Number(cfg.tx_ctcss_hz);
     }
   }, [cfg]);
 
@@ -452,12 +522,43 @@ function AllstarRfPage({ isAdmin }) {
     return <div className="page"><Card title="RF &amp; Audio Configuration" className="span-12"><div className="dim">Loading AllStar RF configuration...</div></Card></div>;
   }
 
+  const rxPlOn = Number(form.rx_ctcss_hz || 0) > 50;
+  const txPlOn = Number(form.tx_ctcss_hz || 0) > 50;
+
   const upd = (k, v) => setForm((p) => {
     const n = { ...p, [k]: v };
     if (simplex && k === "rx_freq_mhz") n.tx_freq_mhz = v;
-    if (simplex && k === "rx_ctcss_hz") n.tx_ctcss_hz = v;
+    if (k === "rx_ctcss_hz") {
+      if (v > 50) {
+        lastRxPlRef.current = v;
+        if (n.sql_mode === "carrier") n.sql_mode = "ctcss";
+      } else if (n.sql_mode === "ctcss") {
+        n.sql_mode = "carrier";
+      }
+    }
+    if (k === "tx_ctcss_hz" && v > 50) {
+      lastTxPlRef.current = v;
+    }
     if (simplex && k === "rx_dcs_code") n.tx_dcs_code = v;
     return n;
+  });
+
+  const setRxPlToggle = (enabled) => setForm((p) => {
+    if (enabled) {
+      const tone = lastRxPlRef.current > 50 ? lastRxPlRef.current : (lastTxPlRef.current > 50 ? lastTxPlRef.current : 100.0);
+      return { ...p, rx_ctcss_hz: tone, sql_mode: "ctcss" };
+    }
+    if (Number(p.rx_ctcss_hz || 0) > 50) lastRxPlRef.current = Number(p.rx_ctcss_hz);
+    return { ...p, rx_ctcss_hz: 0, sql_mode: p.sql_mode === "ctcss" ? "carrier" : p.sql_mode };
+  });
+
+  const setTxPlToggle = (enabled) => setForm((p) => {
+    if (enabled) {
+      const tone = lastTxPlRef.current > 50 ? lastTxPlRef.current : (lastRxPlRef.current > 50 ? lastRxPlRef.current : 100.0);
+      return { ...p, tx_ctcss_hz: tone };
+    }
+    if (Number(p.tx_ctcss_hz || 0) > 50) lastTxPlRef.current = Number(p.tx_ctcss_hz);
+    return { ...p, tx_ctcss_hz: 0 };
   });
 
   const save = async (overrideForm = null) => {
@@ -527,9 +628,9 @@ function AllstarRfPage({ isAdmin }) {
             <label style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.84rem", cursor: "pointer" }}>
               <input type="checkbox" checked={simplex} onChange={(e) => {
                 setSimplex(e.target.checked);
-                if (e.target.checked) setForm((p) => ({ ...p, tx_freq_mhz: p.rx_freq_mhz, tx_ctcss_hz: p.rx_ctcss_hz, tx_dcs_code: p.rx_dcs_code }));
+                if (e.target.checked) setForm((p) => ({ ...p, tx_freq_mhz: p.rx_freq_mhz }));
               }} />
-              Simplex Mode (TX = RX)
+              Simplex Mode (TX Freq = RX Freq)
             </label>
           </div>
 
@@ -584,23 +685,63 @@ function AllstarRfPage({ isAdmin }) {
           </div>
         </Card>
 
-        <Card title="Hardware Squelch, CTCSS (PL) &amp; DCS (FPGA DSP)" sub="Processed in real time by Zynq-7020 Goertzel CTCSS &amp; Golay(23,12) DCS blocks" className="span-6">
+        <Card title="Hardware Squelch, CTCSS (PL) &amp; DCS (FPGA DSP)" sub="Independent RX (HT -> Node) and TX (Node -> HT) PL tone gating in Zynq-7020 FPGA" className="span-6">
+          <div style={{ display: "grid", gap: 8, marginBottom: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "8px 12px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)" }}>
+              <div>
+                <div style={{ fontWeight: 600, fontSize: "0.84rem" }}>RX PL Gate (HT → Node)</div>
+                <div className="dim" style={{ fontSize: "0.74rem" }}>
+                  {rxPlOn
+                    ? `Required (${Number(form.rx_ctcss_hz).toFixed(1)} Hz) — only HT transmissions with this PL tone open the node`
+                    : "Off — pure Carrier + Noise Squelch (no PL tone needed from your HT)"}
+                </div>
+              </div>
+              <button
+                type="button"
+                className={`btn sm ${rxPlOn ? "primary" : "ghost"}`}
+                disabled={!isAdmin}
+                onClick={() => setRxPlToggle(!rxPlOn)}
+              >
+                {rxPlOn ? "RX PL: ON" : "RX PL: OFF"}
+              </button>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "8px 12px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)" }}>
+              <div>
+                <div style={{ fontWeight: 600, fontSize: "0.84rem" }}>TX PL Encode (Node → HT)</div>
+                <div className="dim" style={{ fontSize: "0.74rem" }}>
+                  {txPlOn
+                    ? `Transmitting ${Number(form.tx_ctcss_hz).toFixed(1)} Hz PL tone to gate your handheld's tone squelch`
+                    : "Off (recommended default) — clean voice carrier to your handheld with no PL tone"}
+                </div>
+              </div>
+              <button
+                type="button"
+                className={`btn sm ${txPlOn ? "primary" : "ghost"}`}
+                disabled={!isAdmin}
+                onClick={() => setTxPlToggle(!txPlOn)}
+              >
+                {txPlOn ? "TX PL: ON" : "TX PL: OFF"}
+              </button>
+            </div>
+          </div>
           <div className="form-grid">
             <Field label="COR Squelch Mode">
               <select className="inp" value={form.sql_mode} onChange={(e) => upd("sql_mode", e.target.value)} disabled={!isAdmin}>
+                <option value="carrier">Carrier + Noise Squelch Only (No PL)</option>
                 <option value="ctcss">Carrier + CTCSS (PL Tone)</option>
                 <option value="dcs">Carrier + DCS (Digital Squelch)</option>
-                <option value="carrier">Carrier + Noise Squelch Only</option>
                 <option value="open">Open Squelch (Bench Monitor)</option>
               </select>
             </Field>
-            <Field label="RX CTCSS PL Tone">
-              <select className="inp mono" value={form.rx_ctcss_hz} onChange={(e) => upd("rx_ctcss_hz", parseFloat(e.target.value))} disabled={!isAdmin}>
-                {ALLSTAR_CTCSS_TONES.map((t) => <option key={t} value={t}>{t === 0 ? "Off" : `${t.toFixed(1)} Hz`}</option>)}
-              </select>
-            </Field>
-            {!simplex && (
-              <Field label="TX CTCSS PL Tone">
+            {rxPlOn && (
+              <Field label="RX PL Tone (HT → Node)">
+                <select className="inp mono" value={form.rx_ctcss_hz} onChange={(e) => upd("rx_ctcss_hz", parseFloat(e.target.value))} disabled={!isAdmin}>
+                  {ALLSTAR_CTCSS_TONES.map((t) => <option key={t} value={t}>{t === 0 ? "Off" : `${t.toFixed(1)} Hz`}</option>)}
+                </select>
+              </Field>
+            )}
+            {txPlOn && (
+              <Field label="TX PL Tone (Node → HT)">
                 <select className="inp mono" value={form.tx_ctcss_hz} onChange={(e) => upd("tx_ctcss_hz", parseFloat(e.target.value))} disabled={!isAdmin}>
                   {ALLSTAR_CTCSS_TONES.map((t) => <option key={t} value={t}>{t === 0 ? "Off" : `${t.toFixed(1)} Hz`}</option>)}
                 </select>

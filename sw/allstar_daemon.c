@@ -338,6 +338,16 @@ static void asl_write_wav_8k(const char* path, const int16_t* pcm, int n) {
     fclose(f);
 }
 
+static void asl_append_raw_pcm(const char* env_name, const int16_t* pcm, int n) {
+    if (!pcm || n <= 0) return;
+    const char* p = getenv(env_name);
+    if (!p || !*p) return;
+    FILE* f = fopen(p, "ab");
+    if (!f) return;
+    fwrite(pcm, sizeof(int16_t), (size_t)n, f);
+    fclose(f);
+}
+
 // ----------------------------------------------------------------------------
 // Real-Time DSP / Audio / PTT / DTMF Worker Thread (10 ms tick = 80 samples)
 // ----------------------------------------------------------------------------
@@ -390,6 +400,11 @@ static void* allstar_dsp_thread(void* arg) {
             d->dtmf_buf[0] = '\0';
         }
 
+        // Signal AllStarLink app_rpt RADIO_KEY (12) on local HT COR rising edge!
+        if (!rx_blanked && !d->prev_cor && eff_cor && !d->parrot_armed && !d->parrot_recording) {
+            allstar_net_set_local_key(&d->net, 1);
+        }
+
         // 3. Drain FPGA RX Audio FIFO -> precision 8 kSPS biquad DSP -> AllStar/EchoLink or Parrot
         int got = allstar_fpga_pop_rx_audio(&d->fpga, rx_pcm + rx_accum, 160 - rx_accum);
         if (eff_cor && got > 0) {
@@ -409,6 +424,7 @@ static void* allstar_dsp_thread(void* arg) {
             } else {
                 rx_accum += got;
                 if (rx_accum >= 160) {
+                    asl_append_raw_pcm("ALLSTAR_DUMP_NET_TX", rx_pcm, 160);
                     allstar_net_send_audio(&d->net, rx_pcm, 160);
                     rx_accum = 0;
                 }
@@ -419,6 +435,9 @@ static void* allstar_dsp_thread(void* arg) {
         }
 
         // Detect HT unkey (COR falling edge, never triggered by our own TX!)
+        if (!eff_cor && d->prev_cor) {
+            allstar_net_set_local_key(&d->net, 0);
+        }
         if (!rx_blanked && d->prev_cor && !eff_cor) {
             if (d->parrot_recording && d->parrot_len > 1200) {
                 // Trim 50 ms head & tail squelch transient and wait 220 ms for HT TX->RX turnaround
@@ -499,6 +518,13 @@ static void* allstar_dsp_thread(void* arg) {
             // Simplex priority: only transmit remote network audio when local HT is not transmitting!
             int got_tx = (tx_fill_room > 0) ? allstar_net_mix_rx_audio(&d->net, tx_pcm, tx_fill_room) : 0;
             if (got_tx > 0) {
+                asl_append_raw_pcm("ALLSTAR_DUMP_NET_RX", tx_pcm, got_tx);
+                if (!d->fpga.ptt_state) {
+                    // Key TX LO first + 20 ms clean carrier lead-in so HT CTCSS opens cleanly!
+                    static const int16_t net_lead[160] = {0};
+                    allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
+                    allstar_fpga_push_tx_audio(&d->fpga, net_lead, 160, 1.0);
+                }
                 int16_t tx_proc[384];
                 allstar_audio_dsp_tx(&d->adsp, tx_pcm, tx_proc, got_tx,
                                      d->cfg.tx_audio_gain, d->cfg.hpf_en, d->cfg.preemph_en);
@@ -1050,6 +1076,7 @@ int main(int argc, char** argv) {
 
     close(sfd);
     pthread_join(dsp_tid, NULL);
+    allstar_net_disconnect(&g_asl.net, "all");
     allstar_net_close(&g_asl.net);
     allstar_fpga_close(&g_asl.fpga);
     free(g_asl.parrot_buf);
