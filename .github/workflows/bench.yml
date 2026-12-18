@@ -51,7 +51,7 @@ permissions:
 
 jobs:
   bench:
-    if: github.repository == 'cpicoto/tezuka_fw' && inputs.stages != ''
+    if: github.repository == 'ne0phaze/tezuka_fw' && inputs.stages != ''
     runs-on: [ self-hosted, windows, rf-bench ]
     timeout-minutes: 40
     env:
@@ -88,7 +88,7 @@ jobs:
   matrix:
     needs: bench
     # after the bench stages (or without them): jobs of one run would otherwise key in parallel
-    if: always() && !cancelled() && github.repository == 'cpicoto/tezuka_fw' && inputs.matrix_cells != ''
+    if: always() && !cancelled() && github.repository == 'ne0phaze/tezuka_fw' && inputs.matrix_cells != ''
     runs-on: [ self-hosted, windows, rf-bench ]
     timeout-minutes: 90
     env:

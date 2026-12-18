@@ -85,7 +85,7 @@ jobs:
             unzip -q -o "${up_zip}" -d "${up_extract}"
             local up_root
             up_root="$(dirname "$(dirname "$(find "${up_extract}" -name uramdisk.image.xz | head -n 1)")")"
-            local out_zip="build/sdimg/tezuka-${board}-tezuka-${TAG_LABEL}.zip"
+            local out_zip="build/sdimg/tezuka-${board}-dvbt-${TAG_LABEL}.zip"
             python3 scripts/build_sd_release.py --board "${board}" "${up_root}" "${out_zip}"
             # Extract the freshly patched uramdisk for fast SD-card refresh
             local uram_out="build/sdimg/uramdisk-${board}-${TAG_LABEL}.image.xz"
@@ -134,14 +134,14 @@ jobs:
         if: inputs.board == '' || inputs.board == 'both' || inputs.board == 'plutoskyr2'
         uses: actions/upload-artifact@v4
         with:
-          name: tezuka-plutoskyr2-tezuka-sdimg
+          name: tezuka-plutoskyr2-dvbt-sdimg
           retention-days: 1
           path: |
-            build/sdimg/tezuka-plutoskyr2-tezuka-*.zip
+            build/sdimg/tezuka-plutoskyr2-dvbt-*.zip
             build/sdimg/uramdisk-plutoskyr2-*.image.xz
 
       - name: Attest SD card release provenance (public repos)
         if: github.event.repository.private == false
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: build/sdimg/tezuka-*-tezuka-*.zip
+          subject-path: build/sdimg/tezuka-*-dvbt-*.zip

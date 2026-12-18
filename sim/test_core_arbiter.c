@@ -25,21 +25,24 @@ int main(void) {
     const double fs = 6857143.0;
     int fails = 0;
 
-    // 1. Live Repeater DVB-T Capture (captures/repeater_6m_qpsk.cs16)
+    // 1. Live Repeater DVB-T Capture (captures/repeater_6m_qpsk.cs16, optional local fixture)
     {
         FILE* f = fopen("captures/repeater_6m_qpsk.cs16", "rb");
-        if (!f) { perror("captures/repeater_6m_qpsk.cs16"); return 1; }
-        size_t n = 40000;
-        int16_t* iq = (int16_t*)malloc(n * 4);
-        size_t got = fread(iq, 4, n, f);
-        fclose(f);
-        ArbiterMetrics m;
-        arbiter_classify_iq(iq, got, fs, &m);
-        free(iq);
-        printf("[1. Live DVB-T ] class=%-7s conf=%.2f kurt=%.2f CP=%.2f P1=%.2f AM=%.2f FM=%.2f | %s\n",
-               arbiter_class_name(m.sig_class), m.confidence, m.kurtosis,
-               m.ofdm_cp_score, m.t2_p1_score, m.am_hsync_score, m.fm_hsync_score, m.reason);
-        if (m.sig_class != ARB_SIG_DVBT) fails++;
+        if (!f) {
+            printf("[1. Live DVB-T ] SKIP (optional captures/repeater_6m_qpsk.cs16 not present)\n");
+        } else {
+            size_t n = 40000;
+            int16_t* iq = (int16_t*)malloc(n * 4);
+            size_t got = fread(iq, 4, n, f);
+            fclose(f);
+            ArbiterMetrics m;
+            arbiter_classify_iq(iq, got, fs, &m);
+            free(iq);
+            printf("[1. Live DVB-T ] class=%-7s conf=%.2f kurt=%.2f CP=%.2f P1=%.2f AM=%.2f FM=%.2f | %s\n",
+                   arbiter_class_name(m.sig_class), m.confidence, m.kurtosis,
+                   m.ofdm_cp_score, m.t2_p1_score, m.am_hsync_score, m.fm_hsync_score, m.reason);
+            if (m.sig_class != ARB_SIG_DVBT) fails++;
+        }
     }
 
     // 2. Synthetic ETSI EN 302 755 DVB-T2 (P1 C-A-B + OFDM)

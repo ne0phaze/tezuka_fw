@@ -50,11 +50,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -d /runner-work ] && [ -w /runner-work ]; then
-            MAIA_DIR="/runner-work/maia-sdr"
-          else
-            MAIA_DIR="${HOME}/maia-sdr-ci"
-          fi
+          MAIA_DIR="${MAIA_DIR:-${HOME}/maia-sdr-ci}"
           echo "MAIA_DIR=${MAIA_DIR}" >> "$GITHUB_ENV"
 
           if [ "${{ inputs.clean_maia }}" = "true" ] && [ -d "${MAIA_DIR}" ]; then
@@ -70,9 +66,12 @@ jobs:
           git -C "${MAIA_DIR}" submodule update --init --recursive --quiet
 
           python3 -m pip install --no-deps -e "${MAIA_DIR}/maia-hdl"
-          if [ -d "/runner-work/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" ]; then
-            echo "/runner-work/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" >> "$GITHUB_PATH"
-            export PATH="/runner-work/Xilinx/Vivado/${{ inputs.vivado_version }}/bin:$PATH"
+          if [ -n "${VIVADO_BIN:-}" ] && [ -d "${VIVADO_BIN}" ]; then
+            echo "${VIVADO_BIN}" >> "$GITHUB_PATH"
+            export PATH="${VIVADO_BIN}:$PATH"
+          elif [ -d "/tools/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" ]; then
+            echo "/tools/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" >> "$GITHUB_PATH"
+            export PATH="/tools/Xilinx/Vivado/${{ inputs.vivado_version }}/bin:$PATH"
           elif [ -d "/opt/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" ]; then
             echo "/opt/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" >> "$GITHUB_PATH"
             export PATH="/opt/Xilinx/Vivado/${{ inputs.vivado_version }}/bin:$PATH"
