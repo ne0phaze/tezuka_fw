@@ -582,6 +582,33 @@ def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, 
                 '  "dvbt_tx_axi": true\n'
                 '}\n'
             )
+    uni_bin_name = "system_top_v1_unified_plutoskyr2.bin" if "plutoskyr2" in bitstream_name else "system_top_v1_unified.bin"
+    uni_util_name = "fpga_util_v1_unified_plutoskyr2.json" if "plutoskyr2" in bitstream_name else "fpga_util_v1_unified.json"
+    uni_bin = os.path.join(rel_dir, uni_bin_name)
+    if os.path.exists(uni_bin):
+        sd_cores = os.path.join(sd_dvbt, "cores")
+        os.makedirs(sd_cores, exist_ok=True)
+        shutil.copy2(uni_bin, os.path.join(sd_cores, "tezuka_unified.bin"))
+        uni_util = os.path.join(rel_dir, uni_util_name)
+        if os.path.exists(uni_util):
+            shutil.copy2(uni_util, os.path.join(sd_cores, "tezuka_unified_util.json"))
+        with open(os.path.join(sd_cores, "tezuka_unified.json"), "w", encoding="utf-8") as cf:
+            cf.write(
+                '{\n'
+                '  "id": "tezuka_unified",\n'
+                '  "name": "Unified 100% HW-FEC DVB-T + DVB-T2 Core v1.0",\n'
+                '  "version": "1.0",\n'
+                '  "hybrid": true,\n'
+                '  "description": "100% FPGA HW-FEC DVB-T TX/RX + 100% FPGA HW-FEC DVB-T2 TX/RX (QPSK/16/64/256-QAM, P=30 QC-LDPC + BCH, P1 auto-switch) + Analog NTSC TX/RX + 10 MHz GPSDO — Maia-Free",\n'
+                '  "bin": "/boot/dvbt/cores/tezuka_unified.bin",\n'
+                '  "util": "/boot/dvbt/cores/tezuka_unified_util.json",\n'
+                '  "rx_modes": ["dvbt", "dvbt2", "ntsc_am", "ntsc_fm"],\n'
+                '  "tx_modes": ["dvbt", "dvbt2", "ntsc_am", "ntsc_fm"],\n'
+                '  "maia": false,\n'
+                '  "dvbt_rx_axi": true,\n'
+                '  "dvbt_tx_axi": true\n'
+                '}\n'
+            )
     if presets_file:
         import json
         with open(presets_file, "r", encoding="utf-8") as pf:

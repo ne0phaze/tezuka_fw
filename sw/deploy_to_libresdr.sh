@@ -64,6 +64,12 @@ if [ -f "${ROOT_DIR}/firmware/system_top_v2_hybrid.bin" ]; then
         cp -f "${ROOT_DIR}/firmware/fpga_util_v2_hybrid.json" "${STAGE}/tezuka_hybrid_v2_util.json"
     fi
 fi
+if [ -f "${ROOT_DIR}/firmware/system_top_v1_unified.bin" ]; then
+    cp -f "${ROOT_DIR}/firmware/system_top_v1_unified.bin" "${STAGE}/tezuka_unified.bin"
+    if [ -f "${ROOT_DIR}/firmware/fpga_util_v1_unified.json" ]; then
+        cp -f "${ROOT_DIR}/firmware/fpga_util_v1_unified.json" "${STAGE}/tezuka_unified_util.json"
+    fi
+fi
 if [ -n "${BITSTREAM}" ]; then
     if [ ! -f "${BITSTREAM}" ]; then
         echo "ERROR: Bitstream file not found: ${BITSTREAM}" >&2
@@ -115,9 +121,17 @@ if [ -f "$ST/tezuka_index.html" ]; then put_file "$ST/tezuka_index.html" /boot/d
 if [ -f "$ST/fpga_util.json" ]; then
     # Only overwrite /boot/dvbt/fpga_util.json when live PL is not v9.1 (or util doesn't exist yet)
     _RXCAP=$(devmem 0x43C30020 2>/dev/null || echo "")
+    _TXCAP=$(devmem 0x43C40024 2>/dev/null || echo "")
     case "$_RXCAP" in
         0x000B03FF|0x000b03ff)
-            if [ -f "$ST/tezuka_hybrid_v2_util.json" ]; then put_file "$ST/tezuka_hybrid_v2_util.json" /boot/dvbt/fpga_util.json; fi
+            case "$_TXCAP" in
+                0x000B037F|0x000b037f)
+                    if [ -f "$ST/tezuka_unified_util.json" ]; then put_file "$ST/tezuka_unified_util.json" /boot/dvbt/fpga_util.json; fi
+                    ;;
+                *)
+                    if [ -f "$ST/tezuka_hybrid_v2_util.json" ]; then put_file "$ST/tezuka_hybrid_v2_util.json" /boot/dvbt/fpga_util.json; fi
+                    ;;
+            esac
             ;;
         0x000A01FF|0x000a01ff)
             if [ -f "$ST/tezuka_dvbt2_hw_util.json" ]; then put_file "$ST/tezuka_dvbt2_hw_util.json" /boot/dvbt/fpga_util.json; fi
@@ -294,6 +308,29 @@ if [ -f "$ST/tezuka_hybrid_v2.bin" ]; then
   "dvbt_tx_axi": true
 }
 HYBV2JSON
+fi
+if [ -f "$ST/tezuka_unified.bin" ]; then
+    mkdir -p /boot/dvbt/cores
+    put_file "$ST/tezuka_unified.bin" /boot/dvbt/cores/tezuka_unified.bin
+    if [ -f "$ST/tezuka_unified_util.json" ]; then
+        put_file "$ST/tezuka_unified_util.json" /boot/dvbt/cores/tezuka_unified_util.json
+    fi
+    cat > /boot/dvbt/cores/tezuka_unified.json << 'UNIJSON'
+{
+  "id": "tezuka_unified",
+  "name": "Unified 100% HW-FEC DVB-T + DVB-T2 Core v1.0",
+  "version": "1.0",
+  "hybrid": true,
+  "description": "100% FPGA HW-FEC DVB-T TX/RX + 100% FPGA HW-FEC DVB-T2 TX/RX (QPSK/16/64/256-QAM, P=30 QC-LDPC + BCH, P1 auto-switch) + Analog NTSC TX/RX + 10 MHz GPSDO — Maia-Free",
+  "bin": "/boot/dvbt/cores/tezuka_unified.bin",
+  "util": "/boot/dvbt/cores/tezuka_unified_util.json",
+  "rx_modes": ["dvbt", "dvbt2", "ntsc_am", "ntsc_fm"],
+  "tx_modes": ["dvbt", "dvbt2", "ntsc_am", "ntsc_fm"],
+  "maia": false,
+  "dvbt_rx_axi": true,
+  "dvbt_tx_axi": true
+}
+UNIJSON
 fi
 
 if [ -f "$ST/system_top.bin" ]; then
