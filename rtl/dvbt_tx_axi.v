@@ -43,10 +43,11 @@
 // ============================================================================
 
 module dvbt_tx_axi #(
-    parameter integer C_S_AXI_ADDR_WIDTH = 6,
+    parameter integer C_S_AXI_ADDR_WIDTH = 7,
     parameter integer C_S_AXI_DATA_WIDTH = 32,
     parameter integer FFT_OUT_BITREV     = 1,  // must match the xfft IP output_ordering
-    parameter integer ENABLE_HW_FEC      = 1
+    parameter integer ENABLE_HW_FEC      = 1,
+    parameter integer ENABLE_T2_HWFEC    = 0
 ) (
     // AXI4-Lite Slave Interface (100 MHz FCLK_CLK0 domain)
     input  wire                          s_axi_aclk,
@@ -111,8 +112,11 @@ module dvbt_tx_axi #(
 );
 
     localparam [31:0] CORE_MAGIC = 32'h4456_5458; // "DVTX"
-    // v9.1: bit5 = 1x full rate, bit6 = DVB-T2 2K OFDM + P1 TX mode (CTRL[14])
-    localparam [31:0] CAP_VER    = ((ENABLE_HW_FEC != 0) ? 32'h0009_00DF : 32'h0009_006F);
+    // bit5 = 1x full rate, bit6 = DVB-T2 2K OFDM + P1 TX mode (CTRL[14]),
+    // bit8 (0x100) = Dedicated 100% Hardware-FEC DVB-T2 TX pipeline (CTRL[15])
+    localparam [31:0] CAP_VER    = (ENABLE_T2_HWFEC != 0 && ENABLE_HW_FEC != 0) ? 32'h000B_037F :
+                                   ((ENABLE_T2_HWFEC != 0) ? 32'h000A_017F :
+                                   ((ENABLE_HW_FEC != 0)  ? 32'h0009_007F : 32'h0009_006F));
 
     // ------------------------------------------------------------------------
     // AXI4-Lite Control Registers (s_axi_aclk domain)
@@ -127,11 +131,19 @@ module dvbt_tx_axi #(
     reg        reg_chan2;
     reg        reg_hw_fec_en;
     reg        reg_t2_mode;
+    reg        reg_t2_hw_fec_en;
     reg [15:0] reg_tx_gain;
     reg [15:0] reg_fft_cfg;
+    // Dedicated HW-FEC DVB-T2 TX configuration & L1 loader (s_axi_aclk domain)
+    reg [26:0] reg_t2_tx_cfg;
+    reg [12:0] reg_t2_l1_addr;
+    reg        t2_l1_wr_en_q;
+    reg [12:0] t2_l1_wr_addr_q;
+    reg [1:0]  t2_l1_wr_data_q;
+    wire [31:0] w_t2_tx_frames;
 
     // CDC Control Shadow Registers (s_axi_aclk -> iq_clk req/ack handshake)
-    reg [14:0] cdc_ctrl_shadow;
+    reg [15:0] cdc_ctrl_shadow;
     reg [15:0] cdc_gain_shadow;
     reg [15:0] cdc_fft_shadow;
     reg        cdc_fft_pulse_shadow;
@@ -199,10 +211,16 @@ module dvbt_tx_axi #(
             reg_chan2            <= 1'b0;       // Default TX1
             reg_hw_fec_en        <= 1'b0;       // Default legacy packed-symbol mode
             reg_t2_mode          <= 1'b0;       // Default DVB-T mode (1 = DVB-T2 2K OFDM + P1)
+            reg_t2_hw_fec_en     <= 1'b0;
             reg_tx_gain          <= 16'd4096;   // 1.0x Q12
             reg_fft_cfg          <= 16'h0AB4;   // FWD_INV=0 (IFFT), SCALE_SCH=/256
+            reg_t2_tx_cfg        <= 27'd0;
+            reg_t2_l1_addr       <= 13'd0;
+            t2_l1_wr_en_q        <= 1'b0;
+            t2_l1_wr_addr_q      <= 13'd0;
+            t2_l1_wr_data_q      <= 2'd0;
 
-            cdc_ctrl_shadow      <= 15'h0030;   // t2=0, hw_fec=0, chan2=0, mod=QPSK, win=00, fec=001, interp3=1, enable=0
+            cdc_ctrl_shadow      <= 16'h0030;   // t2_hw=0, t2=0, hw_fec=0, chan2=0, mod=QPSK, win=00, fec=001, interp3=1, enable=0
             cdc_gain_shadow      <= 16'd4096;
             cdc_fft_shadow       <= 16'h0AB4;
             cdc_fft_pulse_shadow <= 1'b0;
@@ -221,6 +239,9 @@ module dvbt_tx_axi #(
             axi_clip_snap        <= 32'd0;
             axi_err_snap         <= 32'd0;
         end else begin
+            // Default 1-cycle pulse clear for L1 RAM writer
+            t2_l1_wr_en_q <= 1'b0;
+
             // 2-FF sync handshake acks from iq_clk
             cdc_ctrl_ack_s1 <= cdc_ctrl_ack_iq;
             cdc_ctrl_ack_s2 <= cdc_ctrl_ack_s1;
@@ -229,7 +250,7 @@ module dvbt_tx_axi #(
 
             // Launch coalesced control shadow transfer when previous req has been acked
             if ((cdc_ctrl_req_tog == cdc_ctrl_ack_s2) && cdc_ctrl_dirty) begin
-                cdc_ctrl_shadow      <= {reg_t2_mode, reg_hw_fec_en, reg_chan2, reg_mod_sel, reg_win_sel, reg_fec_code, reg_interp3, reg_soft_rst, reg_gi_sel, reg_enable};
+                cdc_ctrl_shadow      <= {reg_t2_hw_fec_en, reg_t2_mode, reg_hw_fec_en, reg_chan2, reg_mod_sel, reg_win_sel, reg_fec_code, reg_interp3, reg_soft_rst, reg_gi_sel, reg_enable};
                 cdc_gain_shadow      <= reg_tx_gain;
                 cdc_fft_shadow       <= reg_fft_cfg;
                 cdc_fft_pulse_shadow <= cdc_fft_dirty;
@@ -265,8 +286,8 @@ module dvbt_tx_axi #(
                 w_hold        <= 1'b0;
                 s_axi_bvalid  <= 1'b1;
                 s_axi_bresp   <= 2'b00;
-                case (wr_addr_eff[5:2])
-                    4'h0: begin
+                case (wr_addr_eff[6:2])
+                    5'h00: begin
                         if (wr_strb_eff[0]) begin
                             reg_enable   <= wr_data_eff[0];
                             reg_gi_sel   <= wr_data_eff[2:1];
@@ -275,28 +296,47 @@ module dvbt_tx_axi #(
                             reg_fec_code <= wr_data_eff[7:5];
                         end
                         if (wr_strb_eff[1]) begin
-                            reg_win_sel   <= wr_data_eff[9:8];
-                            reg_mod_sel   <= wr_data_eff[11:10];
-                            reg_chan2     <= wr_data_eff[12];
-                            reg_hw_fec_en <= (ENABLE_HW_FEC != 0) ? wr_data_eff[13] : 1'b0;
-                            reg_t2_mode   <= wr_data_eff[14];
+                            reg_win_sel      <= wr_data_eff[9:8];
+                            reg_mod_sel      <= wr_data_eff[11:10];
+                            reg_chan2        <= wr_data_eff[12];
+                            reg_hw_fec_en    <= (ENABLE_HW_FEC != 0) ? wr_data_eff[13] : 1'b0;
+                            reg_t2_mode      <= wr_data_eff[14];
+                            reg_t2_hw_fec_en <= (ENABLE_T2_HWFEC != 0) ? wr_data_eff[15] : 1'b0;
                         end
                         if (wr_strb_eff[0] || wr_strb_eff[1]) begin
                             cdc_ctrl_dirty <= 1'b1;
                             if (wr_strb_eff[0]) cdc_fft_dirty <= 1'b1;
                         end
                     end
-                    4'h5: begin
+                    5'h05: begin
                         if (wr_strb_eff[0]) reg_tx_gain[7:0]  <= wr_data_eff[7:0];
                         if (wr_strb_eff[1]) reg_tx_gain[15:8] <= wr_data_eff[15:8];
                         if (wr_strb_eff[0] || wr_strb_eff[1]) cdc_ctrl_dirty <= 1'b1;
                     end
-                    4'h6: begin
+                    5'h06: begin
                         if (wr_strb_eff[0]) reg_fft_cfg[7:0]  <= wr_data_eff[7:0];
                         if (wr_strb_eff[1]) reg_fft_cfg[15:8] <= wr_data_eff[15:8];
                         if (wr_strb_eff[0] || wr_strb_eff[1]) begin
                             cdc_ctrl_dirty <= 1'b1;
                             cdc_fft_dirty  <= 1'b1;
+                        end
+                    end
+                    5'h0A: begin // 0x28 T2_TX_CFG
+                        if (wr_strb_eff[0]) reg_t2_tx_cfg[7:0]   <= wr_data_eff[7:0];
+                        if (wr_strb_eff[1]) reg_t2_tx_cfg[15:8]  <= wr_data_eff[15:8];
+                        if (wr_strb_eff[2]) reg_t2_tx_cfg[23:16] <= wr_data_eff[23:16];
+                        if (wr_strb_eff[3]) reg_t2_tx_cfg[26:24] <= wr_data_eff[26:24];
+                    end
+                    5'h0B: begin // 0x2C T2_TX_L1_ADDR
+                        if (wr_strb_eff[0]) reg_t2_l1_addr[7:0]  <= wr_data_eff[7:0];
+                        if (wr_strb_eff[1]) reg_t2_l1_addr[12:8] <= wr_data_eff[12:8];
+                    end
+                    5'h0C: begin // 0x30 T2_TX_L1_DATA (write + auto-increment addr)
+                        if (ENABLE_T2_HWFEC != 0 && wr_strb_eff[0]) begin
+                            t2_l1_wr_en_q   <= 1'b1;
+                            t2_l1_wr_addr_q <= reg_t2_l1_addr;
+                            t2_l1_wr_data_q <= wr_data_eff[1:0];
+                            reg_t2_l1_addr  <= reg_t2_l1_addr + 13'd1;
                         end
                     end
                     default: ;
@@ -313,17 +353,20 @@ module dvbt_tx_axi #(
                 s_axi_arready <= 1'b0;
                 s_axi_rvalid  <= 1'b1;
                 s_axi_rresp   <= 2'b00;
-                case (s_axi_araddr[5:2])
-                    4'h0: s_axi_rdata <= {17'd0, reg_t2_mode, reg_hw_fec_en, reg_chan2, reg_mod_sel, reg_win_sel, reg_fec_code, reg_interp3, reg_soft_rst, reg_gi_sel, reg_enable};
-                    4'h1: s_axi_rdata <= CORE_MAGIC;
-                    4'h2: s_axi_rdata <= {11'd0, axi_stat_snap};
-                    4'h3: s_axi_rdata <= axi_sym_snap;
-                    4'h4: s_axi_rdata <= axi_und_snap;
-                    4'h5: s_axi_rdata <= {16'd0, reg_tx_gain};
-                    4'h6: s_axi_rdata <= {16'd0, reg_fft_cfg};
-                    4'h7: s_axi_rdata <= axi_clip_snap;
-                    4'h8: s_axi_rdata <= axi_err_snap;
-                    4'h9: s_axi_rdata <= CAP_VER;
+                case (s_axi_araddr[6:2])
+                    5'h00: s_axi_rdata <= {16'd0, reg_t2_hw_fec_en, reg_t2_mode, reg_hw_fec_en, reg_chan2, reg_mod_sel, reg_win_sel, reg_fec_code, reg_interp3, reg_soft_rst, reg_gi_sel, reg_enable};
+                    5'h01: s_axi_rdata <= CORE_MAGIC;
+                    5'h02: s_axi_rdata <= {11'd0, axi_stat_snap};
+                    5'h03: s_axi_rdata <= axi_sym_snap;
+                    5'h04: s_axi_rdata <= axi_und_snap;
+                    5'h05: s_axi_rdata <= {16'd0, reg_tx_gain};
+                    5'h06: s_axi_rdata <= {16'd0, reg_fft_cfg};
+                    5'h07: s_axi_rdata <= axi_clip_snap;
+                    5'h08: s_axi_rdata <= axi_err_snap;
+                    5'h09: s_axi_rdata <= CAP_VER;
+                    5'h0A: s_axi_rdata <= {5'd0, reg_t2_tx_cfg};
+                    5'h0B: s_axi_rdata <= {19'd0, reg_t2_l1_addr};
+                    5'h0D: s_axi_rdata <= w_t2_tx_frames;
                     default: s_axi_rdata <= 32'd0;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin
@@ -341,20 +384,21 @@ module dvbt_tx_axi #(
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq1;
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq2;
 
-    reg [14:0] iq_ctrl;
+    reg [15:0] iq_ctrl;
     reg [15:0] iq_gain;
     reg [15:0] iq_fft_cfg;
 
-    wire       iq_enable    = iq_ctrl[0];
-    wire [1:0] iq_gi_sel    = iq_ctrl[2:1];
-    wire       iq_soft_rst  = iq_ctrl[3];
-    wire       iq_interp3   = iq_ctrl[4];
-    wire [2:0] iq_fec_code  = iq_ctrl[7:5];
-    wire [1:0] iq_win_sel   = iq_ctrl[9:8];
-    wire [1:0] iq_mod_sel   = iq_ctrl[11:10];
-    wire       iq_chan2     = iq_ctrl[12];
-    wire       iq_hw_fec_en = iq_ctrl[13];
-    wire       iq_t2_mode   = iq_ctrl[14];
+    wire       iq_enable        = iq_ctrl[0];
+    wire [1:0] iq_gi_sel        = iq_ctrl[2:1];
+    wire       iq_soft_rst      = iq_ctrl[3];
+    wire       iq_interp3       = iq_ctrl[4];
+    wire [2:0] iq_fec_code      = iq_ctrl[7:5];
+    wire [1:0] iq_win_sel       = iq_ctrl[9:8];
+    wire [1:0] iq_mod_sel       = iq_ctrl[11:10];
+    wire       iq_chan2         = iq_ctrl[12];
+    wire       iq_hw_fec_en     = iq_ctrl[13];
+    wire       iq_t2_mode       = iq_ctrl[14];
+    wire       iq_t2_hw_fec_en  = iq_ctrl[15];
 
     // Hold Xilinx xfft_dvbt_tx_2k in reset whenever disabled or soft_reset=1!
     assign fft_aresetn = iq_rst_n && iq_enable && !iq_soft_rst;
@@ -392,9 +436,147 @@ module dvbt_tx_axi #(
     assign dac_i2_out = !iq_enable ? upack_i2_in : (iq_chan2 ? core_i_out : 16'd0);
     assign dac_q2_out = !iq_enable ? upack_q2_in : (iq_chan2 ? core_q_out : 16'd0);
 
+    // ------------------------------------------------------------------------
+    // Optional Dedicated 100% Hardware-FEC DVB-T2 TX Engine (100 MHz s_axi_aclk)
+    //   upack (iq_clk, raw 188B TS 32b LE) -> async FIFO -> dvbt2_tx_top (100 MHz)
+    //   -> async FIFO -> dvbt_tx_core (iq_clk, t2_mode=1, 0x5432 stream)
+    // ------------------------------------------------------------------------
+    wire        core_upack_rd_en;
+    wire        core_upack_rd_valid;
+    wire [15:0] core_feed_i;
+    wire [15:0] core_feed_q;
+
+    generate
+        if (ENABLE_T2_HWFEC != 0) begin : gen_t2_hwfec_tx
+            wire iq_t2_active  = iq_rst_n && iq_enable && !iq_soft_rst && iq_t2_hw_fec_en;
+            wire axi_t2_active = s_axi_aresetn && reg_enable && !reg_soft_rst && reg_t2_hw_fec_en;
+
+            // iq_clk -> s_axi_aclk raw 188B MPEG-TS FIFO (256 x 32-bit, 0.5 BRAM36)
+            wire        t2_in_full;
+            wire        t2_in_empty;
+            wire [31:0] t2_in_rdata;
+            reg         t2_rd_tog;
+            always @(posedge iq_clk) begin
+                if (!iq_t2_active) t2_rd_tog <= 1'b0;
+                else               t2_rd_tog <= ~t2_rd_tog;
+            end
+            wire t2_upack_rd_en = iq_t2_active && !t2_in_full && t2_rd_tog;
+
+            // s_axi_aclk 1-word FWFT adapter into dvbt2_tx_top
+            reg         t2_in_pend;
+            reg         t2_in_v;
+            reg  [31:0] t2_in_word;
+            wire        t2_tx_in_ready;
+            wire        t2_in_r_en = !t2_in_empty && !t2_in_v && !t2_in_pend;
+            always @(posedge s_axi_aclk) begin
+                if (!axi_t2_active) begin
+                    t2_in_pend <= 1'b0;
+                    t2_in_v    <= 1'b0;
+                    t2_in_word <= 32'd0;
+                end else begin
+                    t2_in_pend <= t2_in_r_en;
+                    if (t2_in_pend) begin
+                        t2_in_word <= t2_in_rdata;
+                        t2_in_v    <= 1'b1;
+                    end else if (t2_in_v && t2_tx_in_ready) begin
+                        t2_in_v    <= 1'b0;
+                    end
+                end
+            end
+
+            dvbt_async_fifo #(
+                .W         (32),
+                .AW        (8),
+                .BLOCK_RAM (1)
+            ) u_t2_tx_in_fifo (
+                .wclk    (iq_clk),
+                .wrst_n  (iq_t2_active),
+                .w_en    (upack_rd_valid),
+                .w_data  ({core_q_in, core_i_in}),
+                .w_full  (t2_in_full),
+                .rclk    (s_axi_aclk),
+                .rrst_n  (axi_t2_active),
+                .r_en    (t2_in_r_en),
+                .r_data  (t2_in_rdata),
+                .r_empty (t2_in_empty)
+            );
+
+            // Full Hardware DVB-T2 TX Pipeline (BBFramer + BCH + LDPC + TI + FI + P2/SP + P1)
+            wire [31:0] t2_tx_out_word;
+            wire        t2_tx_out_valid;
+            wire        t2_out_full;
+            wire        t2_out_empty;
+            wire [31:0] t2_out_rdata;
+
+            dvbt2_tx_top #(
+                .EMIT_P1_DATA   (0)
+            ) u_dvbt2_tx_top (
+                .clk            (s_axi_aclk),
+                .rst_n          (s_axi_aresetn),
+                .enable         (axi_t2_active),
+                .cfg_rate       (reg_t2_tx_cfg[2:0]),
+                .cfg_mod        (reg_t2_tx_cfg[4:3]),
+                .cfg_gi_code    (reg_t2_tx_cfg[7:5]),
+                .cfg_pp         (reg_t2_tx_cfg[10:8]),
+                .cfg_l_data     (reg_t2_tx_cfg[18:11]),
+                .cfg_n_fec      (reg_t2_tx_cfg[26:19]),
+                .l1_wr_en       (t2_l1_wr_en_q),
+                .l1_wr_addr     (t2_l1_wr_addr_q),
+                .l1_wr_data     (t2_l1_wr_data_q),
+                .in_word        (t2_in_word),
+                .in_valid       (t2_in_v),
+                .in_ready       (t2_tx_in_ready),
+                .out_word       (t2_tx_out_word),
+                .out_valid      (t2_tx_out_valid),
+                .out_ready      (!t2_out_full),
+                .frames_emitted (w_t2_tx_frames)
+            );
+
+            // s_axi_aclk -> iq_clk 0x5432 OFDM carrier FIFO (512 x 32-bit, 0.5 BRAM36)
+            wire t2_out_r_en = iq_t2_active && core_upack_rd_en && !t2_out_empty;
+            reg  t2_out_rvalid;
+            always @(posedge iq_clk) begin
+                if (!iq_t2_active) t2_out_rvalid <= 1'b0;
+                else               t2_out_rvalid <= t2_out_r_en;
+            end
+
+            dvbt_async_fifo #(
+                .W         (32),
+                .AW        (9),
+                .BLOCK_RAM (1)
+            ) u_t2_tx_out_fifo (
+                .wclk    (s_axi_aclk),
+                .wrst_n  (axi_t2_active),
+                .w_en    (t2_tx_out_valid),
+                .w_data  (t2_tx_out_word),
+                .w_full  (t2_out_full),
+                .rclk    (iq_clk),
+                .rrst_n  (iq_t2_active),
+                .r_en    (t2_out_r_en),
+                .r_data  (t2_out_rdata),
+                .r_empty (t2_out_empty)
+            );
+
+            assign upack_rd_en         = iq_t2_active ? t2_upack_rd_en      : core_upack_rd_en;
+            assign core_upack_rd_valid = iq_t2_active ? t2_out_rvalid       : upack_rd_valid;
+            assign core_feed_i         = iq_t2_active ? t2_out_rdata[15:0]  : core_i_in;
+            assign core_feed_q         = iq_t2_active ? t2_out_rdata[31:16] : core_q_in;
+        end else begin : gen_no_t2_hwfec_tx
+            /* verilator lint_off UNUSEDSIGNAL */
+            wire unused_t2_tx = iq_t2_hw_fec_en ^ t2_l1_wr_en_q ^ (^t2_l1_wr_addr_q) ^ (^t2_l1_wr_data_q);
+            /* verilator lint_on UNUSEDSIGNAL */
+            assign w_t2_tx_frames      = 32'd0;
+            assign upack_rd_en         = core_upack_rd_en;
+            assign core_upack_rd_valid = upack_rd_valid;
+            assign core_feed_i         = core_i_in;
+            assign core_feed_q         = core_q_in;
+        end
+    endgenerate
+
     dvbt_tx_core #(
         .FFT_OUT_BITREV(FFT_OUT_BITREV),
-        .ENABLE_HW_FEC (ENABLE_HW_FEC)
+        .ENABLE_HW_FEC (ENABLE_HW_FEC),
+        .P1_ROM_INIT   (ENABLE_T2_HWFEC)
     ) u_dvbt_tx_core (
         .clk               (iq_clk),
         .rst_n             (iq_rst_n && !iq_soft_rst),
@@ -407,10 +589,10 @@ module dvbt_tx_axi #(
         .hw_fec_en         (iq_hw_fec_en),
         .t2_mode           (iq_t2_mode),
         .tx_gain           (iq_gain),
-        .upack_rd_en       (upack_rd_en),
-        .upack_rd_valid    (upack_rd_valid),
-        .upack_i_in        (core_i_in),
-        .upack_q_in        (core_q_in),
+        .upack_rd_en       (core_upack_rd_en),
+        .upack_rd_valid    (core_upack_rd_valid),
+        .upack_i_in        (core_feed_i),
+        .upack_q_in        (core_feed_q),
         .dac_rd_req        (dac_rd_req),
         .dac_valid_out     (dac_valid_out),
         .dac_i_out         (core_i_out),
@@ -441,7 +623,7 @@ module dvbt_tx_axi #(
             cdc_ctrl_req_iq1      <= 1'b0;
             cdc_ctrl_req_iq2      <= 1'b0;
             cdc_ctrl_ack_iq       <= 1'b0;
-            iq_ctrl               <= 15'h0030; // t2=0, hw_fec=0, chan2=0, mod=QPSK, win=00, fec=001, interp3=1, enable=0
+            iq_ctrl               <= 16'h0030; // t2_hw=0, t2=0, hw_fec=0, chan2=0, mod=QPSK, win=00, fec=001, interp3=1, enable=0
             iq_gain               <= 16'd4096;
             iq_fft_cfg            <= 16'h0AB4;
             m_axis_fft_cfg_tvalid <= 1'b1;

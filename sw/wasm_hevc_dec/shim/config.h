@@ -1,0 +1,15 @@
+#ifndef LIBDE265_WASM_CONFIG_H
+#define LIBDE265_WASM_CONFIG_H
+
+#define HAVE_STDINT_H 1
+#define HAVE_INTTYPES_H 1
+#define HAVE_STDLIB_H 1
+#define HAVE_STRING_H 1
+#define HAVE_ALLOCA_H 1
+#define HAVE_MALLOC_H 1
+#define HAVE_POSIX_MEMALIGN 1
+#define HAVE_STDBOOL_H 1
+#define HAVE_CSTDINT 1
+#define DISABLE_LOGGING 1
+
+#endif

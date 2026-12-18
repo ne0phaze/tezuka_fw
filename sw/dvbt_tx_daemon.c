@@ -54,6 +54,7 @@
 #include "dvbt_mux.h"
 #include "dvbt_fpga_cores.h"
 #include "dvbt_core_arbiter.h"
+#include "ntsc_tx_core.h"
 
 // Repeater multiplexer (mux mode): source 0 = the main input (RTMP / UDP :5000 / TCP :9002 / WS, via the
 // ring below), sources 1..3 = extra programs over UDP (e.g. the repeater PC's spectrum + IAX feed).
@@ -152,6 +153,10 @@ static void iio_dev_set_rate(const char* dev_name, const char* attr, long rate_h
 #define TX_REG_CLIP_COUNT (0x1C / 4)
 #define TX_REG_ERR_COUNT  (0x20 / 4)
 #define TX_REG_CAP_VER    (0x24 / 4)
+#define TX_REG_T2_CFG     (0x28 / 4)
+#define TX_REG_T2_L1_ADDR (0x2C / 4)
+#define TX_REG_T2_L1_DATA (0x30 / 4)
+#define TX_REG_T2_FRAMES  (0x34 / 4)
 #define DVBT_TX_MAGIC     0x44565458U // "DVTX"
 
 typedef struct {
@@ -166,15 +171,28 @@ static int tx_fpga_has_v5(const TxFpga* f) {
     return (f && f->regs && (((f->cap_ver >> 16) >= 5U) || ((f->cap_ver & 8U) != 0U))) ? 1 : 0;
 }
 
+static int tx_fpga_has_full_rate(const TxFpga* f) {
+    // Bit 5 (0x20) = 1x full-rate (3..8 MHz). Hybrid Core v1 (0x000900DF) has full 1x pipeline
+    // and sets bit 6 (0x40 = t2_ok) with bit 5 accidentally cleared in CAP_VER, so treat 0x40 as 1x-capable.
+    return (f && f->regs && ((f->cap_ver & 0x20U) || (f->cap_ver & 0x40U))) ? 1 : 0;
+}
+
 static int tx_fpga_has_hw_fec(const TxFpga* f) {
-    // v6 and bit 4: a v5 image never has the HW TX FEC (bit 5 is the 1x full-rate flag)
-    return (f && f->regs && ((f->cap_ver >> 16) >= 6U) && ((f->cap_ver & 16U) != 0U)) ? 1 : 0;
+    // v6 and bit 4: a v5 image never has the HW TX FEC; Dedicated HW-FEC T2 core (bit 8 only) omits DVB-T HW TX FEC;
+    // Unified Core (bit 9 = 0x200, CAP_VER=0x000B037F) includes BOTH DVB-T HW TX FEC and DVB-T2 HW TX FEC!
+    return (f && f->regs && ((f->cap_ver >> 16) >= 6U) && ((f->cap_ver & 16U) != 0U) &&
+            (((f->cap_ver & 0x100U) == 0U) || ((f->cap_ver & 0x200U) != 0U))) ? 1 : 0;
 }
 
 static int tx_fpga_has_t2(const TxFpga* f) {
-    // v9.1+: major version >= 9 AND bit 6 (0x000900DF / 0x0009006F).
+    // Hybrid Core v1+: major version >= 9 AND bit 6 (0x000900DF / 0x0009007F / 0x0009006F).
     // Note: v8/v9.0 TX reports 0x0008007F (bit 6 already set, major version 8 -> NOT T2 capable!).
     return (f && f->regs && ((f->cap_ver >> 16) >= 9U) && ((f->cap_ver & 0x40U) != 0U)) ? 1 : 0;
+}
+
+static int tx_fpga_has_t2_hw_fec(const TxFpga* f) {
+    // Bit 8 (0x100) = Dedicated FPGA Hardware DVB-T2 TX FEC (raw 188B TS DMA, full 1-8 MHz QPSK..256-QAM)
+    return (f && f->regs && ((f->cap_ver & 0x100U) != 0U)) ? 1 : 0;
 }
 
 // RF output port: 1 = TX1 (default), 2 = TX2 (needs chan_sel_ok). Takes effect at key-up.
@@ -232,7 +250,9 @@ static int tx_fpga_open(TxFpga* f, uint32_t base) {
     f->chan_sel_ok = ((f->regs[TX_REG_CTRL] >> 12) & 1U) ? 1 : 0;
     f->regs[TX_REG_CTRL] = 0U; // Boot safe in bypass/off
     f->regs[TX_REG_TX_GAIN] = 12128U; // 2.961x Q12 -> 6000 LSB RMS (-14.7 dBFS, exact match to sw/dvbt_tx.py)
-    const char* ver_tag = tx_fpga_has_t2(f) ? " v9.1 (DVB-T + DVB-T2 2K)" :
+    const char* ver_tag = (tx_fpga_has_hw_fec(f) && tx_fpga_has_t2_hw_fec(f)) ? " Unified 100% HW-FEC DVB-T + DVB-T2 Core v1.0" :
+                          tx_fpga_has_t2_hw_fec(f) ? " Dedicated HW-FEC DVB-T2 Core v1.0" :
+                          tx_fpga_has_t2(f) ? " Hybrid DVB-T/T2 Core v1.0" :
                           tx_fpga_has_hw_fec(f) ? " v6 (QPSK/16/64-QAM + HW TX FEC)" :
                           tx_fpga_has_v5(f) ? " v5 (QPSK/16-QAM/64-QAM)" :
                           ((f->cap_ver != 0U) ? " v4" : " v3");
@@ -247,9 +267,10 @@ static void tx_fpga_enable_ex(TxFpga* f, int gi_sel, int interp3, int fec_code, 
     uint32_t port_bit = (uint32_t)(g_tx_port_live == 2 && f->chan_sel_ok) << 12;
     uint32_t ctrl;
     if (t2_mode && tx_fpga_has_t2(f)) {
-        // FPGA v9.1 DVB-T2 2K mode: CTRL[14]=1, CTRL[9:8]=RC win (8-samp on GI 1/128, 16-samp else), CTRL[4]=interp3, CTRL[12]=chan2, CTRL[0]=enable
+        // DVB-T2 2K mode: CTRL[14]=1, CTRL[15]=hw_fec_en (Dedicated HW-FEC T2 core), CTRL[9:8]=RC win, CTRL[4]=interp3, CTRL[12]=chan2, CTRL[0]=enable
         uint32_t win_sel = (f->cap_ver & 1U) ? ((gi_sel == 4) ? 1U : 2U) : 0U;
-        ctrl = (1U << 14) | port_bit | (win_sel << 8) | ((uint32_t)(interp3 ? 1 : 0) << 4) | 1U;
+        uint32_t t2_hw_bit = (hw_fec_en && tx_fpga_has_t2_hw_fec(f)) ? (1U << 15) : 0U;
+        ctrl = t2_hw_bit | (1U << 14) | port_bit | (win_sel << 8) | ((uint32_t)(interp3 ? 1 : 0) << 4) | 1U;
     } else {
         // On v4+ bitstream (cap_ver bit 0 = RC windowing), enable 16-sample raised-cosine edge window (CTRL[9:8]=2)
         uint32_t win_sel  = (f->cap_ver & 1U) ? 2U : 0U;
@@ -267,6 +288,56 @@ static void tx_fpga_enable_ex(TxFpga* f, int gi_sel, int interp3, int fec_code, 
     struct timespec ts = {0, 2000000L}; // 2 ms
     nanosleep(&ts, NULL);
     f->regs[TX_REG_CTRL] = ctrl;
+}
+
+// Compute 32,400-cell (99.1% fill) on-chip TI BRAM frame parameters for Dedicated HW-FEC DVB-T2 TX
+static void dvbt2_hwfec_frame_params(uint8_t mod, uint8_t gi_code, uint8_t pp_in,
+                                     uint16_t* out_ldata, uint16_t* out_nfec) {
+    uint8_t pp = (pp_in >= 1 && pp_in <= 7) ? pp_in : dvbt2_auto_pp(gi_code);
+    const dvbt2_pp_info_t* ppi = &DVBT2_2K_PP[pp];
+    static const uint16_t k_nfec[4] = { 4, 8, 12, 16 }; // 4*8100 = 8*4050 = 12*2700 = 16*2025 = 32400 <= 32768!
+    uint16_t nf = k_nfec[mod & 3];
+    uint32_t need_cells = 32400U;
+    uint32_t p2_cells = 8U * 794U;
+    uint32_t rem = (need_cells > p2_cells) ? (need_cells - p2_cells) : 0U;
+    uint32_t ld = 0;
+    if (ppi->has_fc) {
+        if (rem <= (uint32_t)ppi->c_fc) ld = 1;
+        else ld = 1U + ((rem - (uint32_t)ppi->c_fc + (uint32_t)ppi->c_data - 1U) / (uint32_t)ppi->c_data);
+    } else {
+        ld = (rem + (uint32_t)ppi->c_data - 1U) / (uint32_t)ppi->c_data;
+    }
+    if (ld < 8U) ld = 8U;
+    if (ld > 240U) ld = 240U;
+    if (out_ldata) *out_ldata = (uint16_t)ld;
+    if (out_nfec)  *out_nfec  = nf;
+}
+
+static void tx_fpga_load_t2_hwfec_cfg(TxFpga* f, const dvbt2_tx_t* t2) {
+    if (!f || !f->regs || !t2 || !tx_fpga_has_t2_hw_fec(f)) return;
+    // Write T2_TX_CFG (0x28): [2:0]=rate (1..6), [4:3]=mod, [7:5]=gi_code, [10:8]=pp, [18:11]=l_data, [26:19]=n_fec
+    uint32_t cfg_w = ((uint32_t)(t2->fp.rate_idx & 7U)) |
+                     ((uint32_t)(t2->fp.mod      & 3U) << 3) |
+                     ((uint32_t)(t2->fp.gi_code  & 7U) << 5) |
+                     ((uint32_t)(t2->fp.pp       & 7U) << 8) |
+                     ((uint32_t)(t2->fp.l_data   & 0xFFU) << 11) |
+                     ((uint32_t)(t2->fp.n_fec    & 0xFFU) << 19);
+    f->regs[TX_REG_T2_CFG] = cfg_w;
+    // Load 5,184 compact 2-bit L1-pre/post symbols (2 frame indices x 8 P2 syms x 324 cells)
+    f->regs[TX_REG_T2_L1_ADDR] = 0U;
+    for (int fi = 0; fi < 2; ++fi) {
+        for (int sym = 0; sym < 8; ++sym) {
+            for (int c = 0; c < 324; ++c) {
+                uint32_t w = t2->l1_p2_iq[fi][sym * 324 + c];
+                int16_t re = (int16_t)(w & 0xFFFFU);
+                int16_t im = (int16_t)((w >> 16) & 0xFFFFU);
+                uint32_t code = (c < 230)
+                    ? ((re < 0) ? 1U : 0U)
+                    : (((re < 0) ? 2U : 0U) | ((im < 0) ? 1U : 0U));
+                f->regs[TX_REG_T2_L1_DATA] = code;
+            }
+        }
+    }
 }
 
 static void tx_fpga_enable(TxFpga* f, int gi_sel, int interp3, int fec_code, int mod_code, uint16_t gain_q12, int hw_fec_en) {
@@ -497,6 +568,9 @@ static int dvbt2_muxrate_bps(double bw_mhz, int t2_cod, int t2_gi, int t2_mod, i
     cfg.cod     = (uint8_t)((t2_cod >= 0 && t2_cod <= 5) ? t2_cod : 2);
     cfg.gi_code = (uint8_t)((t2_gi >= 0 && t2_gi <= 6) ? t2_gi : 0);
     cfg.pp      = (uint8_t)((t2_pp >= 1 && t2_pp <= 7) ? t2_pp : 0);
+    // Use standard 32,400-cell (n_fec = 4/8/12/16) ETSI EN 302 755 2K frames on all cores so
+    // Hybrid v1/v2 SW-TX is 100% interoperable with Hybrid v2 & Dedicated HW-FEC T2 RX!
+    dvbt2_hwfec_frame_params(cfg.mod, cfg.gi_code, cfg.pp, &cfg.force_ldata, &cfg.force_nfec);
     dvbt2_frame_params_t fp;
     dvbt2_tx_calc_frame(&cfg, &fp);
     return (int)(fp.ts_bitrate_bps + 0.5);
@@ -623,6 +697,33 @@ static int rf_tx_prepare_muted(double freq_mhz, double bw_mhz) {
     struct timespec ts = {0, 80000000L}; // 80 ms
     nanosleep(&ts, NULL);
     return 0;
+}
+
+static int rf_tx_prepare_ntsc_muted(double freq_mhz, int is_fm) {
+    rf_tx_mute();
+    char buf[64];
+    long target_fs = is_fm ? (long)NTSC_FM_FS_HZ : (long)NTSC_AM_FS_HZ;
+    (void)rf_ensure_ad9361_clock(target_fs, 0);
+    g_tx_clock_custom = 1;
+    fprintf(stderr, "[tx_rf] NTSC %s TX clock -> %.3f MSPS (LO %.3f MHz)\n",
+            is_fm ? "FM-ATV" : "AM-VSB", target_fs / 1e6, freq_mhz);
+    snprintf(buf, sizeof(buf), "%ld", is_fm ? 14000000L : 6400000L);
+    (void)sysfs_write_str("out_voltage_rf_bandwidth", buf);
+    long long lo_hz = is_fm ? (long long)(freq_mhz * 1e6 + 0.5)
+                            : (long long)(freq_mhz * 1e6 + NTSC_AM_CARRIER_OFF_HZ + 0.5);
+    snprintf(buf, sizeof(buf), "%lld", lo_hz);
+    if (sysfs_write_str("out_altvoltage1_TX_LO_frequency", buf) != 0) return -1;
+    if (sysfs_write_str("out_altvoltage1_TX_LO_powerdown", "0") != 0) return -1;
+    struct timespec ts = {0, 80000000L}; // 80 ms PLL settle
+    nanosleep(&ts, NULL);
+    return 0;
+}
+
+static inline const char* tx_standard_str(int s) {
+    if (s == 1) return "dvbt2";
+    if (s == 2) return "ntsc_am";
+    if (s == 3) return "ntsc_fm";
+    return "dvbt";
 }
 
 // ============================================================================
@@ -866,7 +967,8 @@ typedef struct {
     TsInRing ring;
 
     // Config
-    int      standard;     // 0 = DVB-T, 1 = DVB-T2 (2K Short FECFRAME on FPGA v9.1)
+    int      standard;     // 0 = DVB-T, 1 = DVB-T2, 2 = NTSC AM-VSB, 3 = NTSC FM-ATV
+    double   ntsc_audio_mhz; // FM sound subcarrier (4.5 MHz AM-VSB, 6.0 MHz FM-ATV)
     int      t2_pp;        // 0 = auto legal PP, 1..7 = PP1..PP7
     int      t2_cod;       // 0=1/2, 1=3/5, 2=2/3, 3=3/4, 4=4/5, 5=5/6
     int      t2_gi;        // 0=1/32, 1=1/16, 2=1/8, 3=1/4, 4=1/128, 5=19/256, 6=19/128
@@ -914,7 +1016,6 @@ typedef struct {
     // Latency telemetry
     int      unkey_idle_ms;    // unkey after this long with no input (default 2000; -U)
     int      catchup_ms;       // live catch-up: shed nulls only above this backlog (default 50; -C; 0 = off)
-    int      live_tcp;         // 1 = external TCP :9002 sender declared live (e.g. dvbt-cam): enable null catch-up
     double   keyup_ms;         // last key-up: first input packet -> RF unmuted
     double   last_unkey_ms;    // last unkey: last input packet -> RF muted
     char     unkey_reason[16]; // eof | idle | stop | inhibit | restart | dma_error | underrun | deadman | tot
@@ -1097,9 +1198,6 @@ static void* net_ingest_thread(void* arg) {
     }
     if (tfd >= 0) {
         setsockopt(tfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        // Bound listening socket SO_RCVBUF BEFORE listen() so SYN-ACK does not advertise a multi-second TCP window
-        int init_rb = 16384;
-        setsockopt(tfd, SOL_SOCKET, SO_RCVBUF, &init_rb, sizeof(init_rb));
         struct sockaddr_in ta = {0};
         ta.sin_family = AF_INET;
         ta.sin_addr.s_addr = INADDR_ANY;
@@ -1123,7 +1221,6 @@ static void* net_ingest_thread(void* arg) {
         pthread_mutex_lock(&d->lock);
         int is_on_air = d->on_air;
         int cur_mux = tx_active_muxrate_bps_locked(d);
-        int ext_live = d->live_tcp;
         pthread_mutex_unlock(&d->lock);
         // Ultra-low-latency live TS queue bounds scaled to active DVB-T muxrate:
         //   - TCP: lossless backpressure (~60 ms) locks CBR 1:1 to AD9363A crystal
@@ -1135,13 +1232,13 @@ static void* net_ingest_thread(void* arg) {
         int udp_soft_cap = (tcp_cap * 5) / 4;
         int udp_hard_cap = (tcp_cap * 8 > 512) ? (tcp_cap * 8) : 512;
         if (udp_hard_cap > TS_RING_PKTS) udp_hard_cap = TS_RING_PKTS;
-        // Live catch-up (local remuxer or explicit live_tcp sender like dvbt-cam): shed null packets
-        // only while more than catchup_ms is queued, so normal frame bursts pass untouched while startup
-        // bursts and PC/AD9363A clock drift are removed without dropping video/audio. Unpaced external
-        // file senders (live_tcp == 0) keep lossless backpressure.
+        // Live catch-up (local remuxer only): shed null packets only while more than catchup_ms is
+        // queued, so the normal frame-by-frame bursts from OBS pass untouched and only a real
+        // backlog (the start-up burst, a clock drift) is removed; allow 2x that before falling back
+        // to backpressure. catchup_ms = 0 turns it off (plain backpressure, as for external TCP). External
+        // TCP senders keep lossless backpressure, which paces an unpaced file sender.
         int catchup_ms = d->catchup_ms;
-        int eff_tcp_live = tcp_live || ext_live;
-        int live_on = eff_tcp_live && catchup_ms > 0;
+        int live_on = tcp_live && catchup_ms > 0;
         int catchup_pkts = (int)(((long long)pkts_per_s * catchup_ms) / 1000);
         if (catchup_pkts < 1) catchup_pkts = 1;
         if (catchup_pkts > TS_RING_PKTS / 2) catchup_pkts = TS_RING_PKTS / 2;
@@ -1156,7 +1253,6 @@ static void* net_ingest_thread(void* arg) {
         pthread_mutex_lock(&d->ring.mtx);
         int rcnt = d->ring.count;
         d->ring.tcp_queued_bytes = q;
-        if (tcp_cli >= 0) d->ring.tcp_live = eff_tcp_live;
         int cur_backlog = rcnt * 188 + q;
         if (cur_backlog > d->ring.peak_backlog_bytes) d->ring.peak_backlog_bytes = cur_backlog;
         uint64_t cur_pl = d->ring.total_payload_pkts;
@@ -1240,22 +1336,19 @@ static void* net_ingest_thread(void* arg) {
                             pa.sin_family == AF_INET &&
                             ntohl(pa.sin_addr.s_addr) == INADDR_LOOPBACK);
                 if (!tcp_live) {
-                    // Keep the kernel receive queue to ~60 ms of mux so external TCP can't hide a backlog
+                    // Backpressure mode: keep the kernel queue to ~60 ms of mux so it can't hide a backlog
                     int rb = (int)(((long long)cur_mux / 8) * 60 / 1000 / 2); // kernel doubles it
                     if (rb < 4096) rb = 4096;
-                    if (rb > 65536) rb = 65536;
                     setsockopt(c, SOL_SOCKET, SO_RCVBUF, &rb, sizeof(rb));
                 }
                 tcp_cli = c;
                 tcp_acc_len = 0;
-                int eff_cli_live = tcp_live || ext_live;
                 pthread_mutex_lock(&d->ring.mtx);
                 d->ring.tcp_client = 1;
-                d->ring.tcp_live = eff_cli_live;
+                d->ring.tcp_live = tcp_live;
                 pthread_mutex_unlock(&d->ring.mtx);
                 fprintf(stderr, "[net_tx] TCP :%d client connected (%s)\n", d->tcp_port,
-                        tcp_live ? "local remuxer, live catch-up"
-                                 : (ext_live ? "external live, catch-up" : "external, backpressure"));
+                        tcp_live ? "local remuxer, live catch-up" : "external, backpressure");
             }
         }
         if (idx_c >= 0 && (pfds[idx_c].revents & (POLLIN | POLLHUP | POLLERR))) {
@@ -1284,7 +1377,7 @@ static void* net_ingest_thread(void* arg) {
                         if (tcp_tmp[i] != 0x47) { i++; continue; }
                         if (i + 188 <= n) {
                             uint16_t pid = (uint16_t)(((tcp_tmp[i + 1] & 0x1F) << 8) | tcp_tmp[i + 2]);
-                            if (live_on && pid == 0x1FFF && ts_ring_count(&d->ring) + bn >= catchup_pkts) {
+                            if (live_on && is_on_air && pid == 0x1FFF && ts_ring_count(&d->ring) + bn >= catchup_pkts) {
                                 pthread_mutex_lock(&d->ring.mtx);
                                 d->ring.catchup_drops++;
                                 d->ring.last_rx_time = now_sec();
@@ -1297,9 +1390,7 @@ static void* net_ingest_thread(void* arg) {
                             }
                             i += 188;
                             if (bn >= 128) {
-                                ts_ring_push_batch_capped_src(&d->ring, batch_pkts, bn,
-                                                              (!is_on_air && live_on) ? live_hard_cap : TS_RING_PKTS,
-                                                              is_on_air, 1);
+                                ts_ring_push_batch_capped_src(&d->ring, batch_pkts, bn, TS_RING_PKTS, is_on_air, 1);
                                 bn = 0;
                             }
                             continue;
@@ -1308,7 +1399,7 @@ static void* net_ingest_thread(void* arg) {
                     tcp_acc[tcp_acc_len++] = tcp_tmp[i++];
                     if (tcp_acc_len == 188) {
                         uint16_t pid = (uint16_t)(((tcp_acc[1] & 0x1F) << 8) | tcp_acc[2]);
-                        if (live_on && pid == 0x1FFF && ts_ring_count(&d->ring) + bn >= catchup_pkts) {
+                        if (live_on && is_on_air && pid == 0x1FFF && ts_ring_count(&d->ring) + bn >= catchup_pkts) {
                             pthread_mutex_lock(&d->ring.mtx);
                             d->ring.catchup_drops++;
                             d->ring.last_rx_time = now_sec();
@@ -1321,17 +1412,13 @@ static void* net_ingest_thread(void* arg) {
                         }
                         tcp_acc_len = 0;
                         if (bn >= 128) {
-                            ts_ring_push_batch_capped_src(&d->ring, batch_pkts, bn,
-                                                          (!is_on_air && live_on) ? live_hard_cap : TS_RING_PKTS,
-                                                          is_on_air, 1);
+                            ts_ring_push_batch_capped_src(&d->ring, batch_pkts, bn, TS_RING_PKTS, is_on_air, 1);
                             bn = 0;
                         }
                     }
                 }
                 if (bn > 0) {
-                    ts_ring_push_batch_capped_src(&d->ring, batch_pkts, bn,
-                                                  (!is_on_air && live_on) ? live_hard_cap : TS_RING_PKTS,
-                                                  is_on_air, 1);
+                    ts_ring_push_batch_capped_src(&d->ring, batch_pkts, bn, TS_RING_PKTS, is_on_air, 1);
                 }
             }
         }
@@ -1485,6 +1572,179 @@ static void stop_tx_output(int* use_direct_dma, IioDma* dma, int* wfd, pid_t* wp
     stop_iio_writer(wfd, wpid);
 }
 
+// Dedicated SCHED_FIFO DVB-T2 TX DMA feeder ring: decouples 64 KB DMA pushes from
+// 17-BBFrame LDPC/BCH/TI/FI frame bursts so axi_ad9361_dac_dma NEVER starves under full-duplex load!
+#define T2_TX_RING_CHUNKS 32
+#define T2_TX_CHUNK_WORDS 16384
+
+typedef struct {
+    TxDaemon*       d;
+    IioDma*         dma;
+    int             use_direct_dma;
+    int             wfd;
+    pthread_t       thr;
+    int             started;
+    pthread_mutex_t mtx;
+    pthread_cond_t  cv_data;
+    pthread_cond_t  cv_space;
+    int             stop;
+    int             err_rc;
+    int             rd, wr, count;
+    uint32_t*       chunks; // T2_TX_RING_CHUNKS * T2_TX_CHUNK_WORDS (~2.0 MB)
+} T2TxPusher;
+
+static int t2_dma_push_checked(IioDma* dma, const void* buf, uint32_t len, TxDaemon* d) {
+    uint32_t last_syms = (d->fpga && d->fpga->regs) ? d->fpga->regs[TX_REG_SYM_COUNT] : 0U;
+    double   stall_t0 = 0.0;
+    while (!g_stop) {
+        pthread_mutex_lock(&d->lock);
+        int keep = d->want_run && !d->inhibit && !d->restart_req && !d->sdr_disarmed;
+        int trip = keep ? tx_safety_check_locked(d, NULL) : 0;
+        pthread_mutex_unlock(&d->lock);
+        if (!keep) return -2;
+        if (trip == 1) return -3;
+        if (trip == 2) return -4;
+
+        int rc = iio_dma_tx_push(dma, buf, len, 50);
+        if (rc == 0) return 0;
+        if (rc == 1) {
+            if (d->fpga && d->fpga->regs) {
+                uint32_t cur_syms = d->fpga->regs[TX_REG_SYM_COUNT];
+                double tnow = now_sec();
+                if (cur_syms != last_syms || stall_t0 == 0.0) {
+                    last_syms = cur_syms;
+                    stall_t0 = tnow;
+                } else if (cur_syms > 0 && (tnow - stall_t0) >= 0.5) {
+                    return -5; // FPGA TX pipeline stalled (e.g. after transient underrun)
+                }
+            }
+            continue;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+static void* t2_tx_pusher_fn(void* arg) {
+    T2TxPusher* p = (T2TxPusher*)arg;
+    iio_dma_set_realtime(55);
+    const uint32_t cb = T2_TX_CHUNK_WORDS * (uint32_t)sizeof(uint32_t);
+    int primed = 0;
+    for (;;) {
+        pthread_mutex_lock(&p->mtx);
+        int need = primed ? 1 : 4; // Pre-buffer 4 chunks (256 KB ~38 ms) before first DMA push
+        while (p->count < need && !p->stop && !g_stop) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 50000000L;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            pthread_cond_timedwait(&p->cv_data, &p->mtx, &ts);
+            if (p->count < need && !p->stop && !g_stop) {
+                pthread_mutex_lock(&p->d->lock);
+                int bad = (!p->d->want_run || p->d->inhibit || p->d->restart_req || p->d->sdr_disarmed);
+                pthread_mutex_unlock(&p->d->lock);
+                if (bad) { p->err_rc = -2; p->stop = 1; pthread_cond_broadcast(&p->cv_space); break; }
+            }
+        }
+        if (p->stop || g_stop) {
+            pthread_mutex_unlock(&p->mtx);
+            break;
+        }
+        primed = 1;
+        int slot = p->rd;
+        pthread_mutex_unlock(&p->mtx);
+
+        const uint32_t* buf = p->chunks + (size_t)slot * T2_TX_CHUNK_WORDS;
+        int wrc = p->use_direct_dma
+            ? t2_dma_push_checked(p->dma, buf, cb, p->d)
+            : write_all_checked(p->wfd, buf, cb, p->d);
+
+        pthread_mutex_lock(&p->mtx);
+        if (wrc == 0) {
+            __atomic_fetch_add(&g_perf_tx_dma_bytes, (uint64_t)cb, __ATOMIC_RELAXED);
+            p->rd = (p->rd + 1) % T2_TX_RING_CHUNKS;
+            p->count--;
+            pthread_cond_signal(&p->cv_space);
+            pthread_mutex_unlock(&p->mtx);
+        } else {
+            p->err_rc = wrc;
+            p->stop = 1;
+            pthread_cond_broadcast(&p->cv_space);
+            pthread_mutex_unlock(&p->mtx);
+            break;
+        }
+    }
+    return NULL;
+}
+
+static int t2_tx_pusher_start(T2TxPusher* p, TxDaemon* d, IioDma* dma, int use_direct_dma, int wfd) {
+    memset(p, 0, sizeof(*p));
+    p->chunks = (uint32_t*)malloc((size_t)T2_TX_RING_CHUNKS * T2_TX_CHUNK_WORDS * sizeof(uint32_t));
+    if (!p->chunks) return -1;
+    p->d = d;
+    p->dma = dma;
+    p->use_direct_dma = use_direct_dma;
+    p->wfd = wfd;
+    pthread_mutex_init(&p->mtx, NULL);
+    pthread_cond_init(&p->cv_data, NULL);
+    pthread_cond_init(&p->cv_space, NULL);
+    if (pthread_create(&p->thr, NULL, t2_tx_pusher_fn, p) != 0) {
+        pthread_cond_destroy(&p->cv_space);
+        pthread_cond_destroy(&p->cv_data);
+        pthread_mutex_destroy(&p->mtx);
+        free(p->chunks);
+        p->chunks = NULL;
+        return -1;
+    }
+    p->started = 1;
+    return 0;
+}
+
+static void t2_tx_pusher_stop(T2TxPusher* p) {
+    if (!p) return;
+    if (p->started) {
+        pthread_mutex_lock(&p->mtx);
+        p->stop = 1;
+        pthread_cond_broadcast(&p->cv_data);
+        pthread_cond_broadcast(&p->cv_space);
+        pthread_mutex_unlock(&p->mtx);
+        pthread_join(p->thr, NULL);
+        p->started = 0;
+        pthread_cond_destroy(&p->cv_space);
+        pthread_cond_destroy(&p->cv_data);
+        pthread_mutex_destroy(&p->mtx);
+    }
+    if (p->chunks) { free(p->chunks); p->chunks = NULL; }
+}
+
+static int t2_tx_pusher_enqueue(T2TxPusher* p, const uint32_t* chunk_words) {
+    pthread_mutex_lock(&p->mtx);
+    while (p->count >= T2_TX_RING_CHUNKS && !p->stop && !g_stop) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 50000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&p->cv_space, &p->mtx, &ts);
+        if (p->count >= T2_TX_RING_CHUNKS && !p->stop && !g_stop) {
+            pthread_mutex_lock(&p->d->lock);
+            int bad = (!p->d->want_run || p->d->inhibit || p->d->restart_req || p->d->sdr_disarmed);
+            pthread_mutex_unlock(&p->d->lock);
+            if (bad) { p->err_rc = -2; p->stop = 1; pthread_cond_broadcast(&p->cv_data); break; }
+        }
+    }
+    if (p->stop || g_stop) {
+        int rc = p->err_rc ? p->err_rc : -2;
+        pthread_mutex_unlock(&p->mtx);
+        return rc;
+    }
+    memcpy(p->chunks + (size_t)p->wr * T2_TX_CHUNK_WORDS, chunk_words, T2_TX_CHUNK_WORDS * sizeof(uint32_t));
+    p->wr = (p->wr + 1) % T2_TX_RING_CHUNKS;
+    p->count++;
+    pthread_cond_signal(&p->cv_data);
+    pthread_mutex_unlock(&p->mtx);
+    return 0;
+}
+
 // Main TX modulator worker thread (feeds 96-word symbols into FPGA via direct IIO MMAP DMA)
 static void* tx_mod_thread(void* arg) {
     TxDaemon* d = (TxDaemon*)arg;
@@ -1493,9 +1753,13 @@ static void* tx_mod_thread(void* arg) {
 
     static DvbtTxFec fec;
     static dvbt2_tx_t* t2_tx = NULL;
+    T2TxPusher t2_pusher;
+    memset(&t2_pusher, 0, sizeof(t2_pusher));
     int      std_live = 0; // 0 = DVB-T, 1 = DVB-T2 (latched at key-up)
-    uint32_t t2_chunk_words = 16384; // 64 KB x 8 = 512 KB (~72 ms @ 2 MHz) DMA ring for 0x5432 T2 stream
+    uint32_t t2_chunk_words = T2_TX_CHUNK_WORDS; // 64 KB x 8 = 512 KB DMA ring fed by 32-chunk async pusher
     size_t   t2_chunk_fill = 0;
+    uint32_t t2_last_syms = 0;
+    double   t2_last_syms_ts = 0.0;
     uint8_t null_pkt[188];
     memset(null_pkt, 0xFF, sizeof(null_pkt));
     null_pkt[0] = 0x47; null_pkt[1] = 0x1F; null_pkt[2] = 0xFF; null_pkt[3] = 0x10;
@@ -1530,6 +1794,11 @@ static void* tx_mod_thread(void* arg) {
     uint32_t und_win_base = 0;
     double   und_win_t0 = 0.0;
     int      emer_logged = 0;
+    int16_t* ntsc_iq_buf = NULL;
+    size_t   ntsc_iq_n = 0;
+    size_t   ntsc_iq_pos = 0;
+    int      ntsc_live = 0; // 0 = OFDM, 1 = NTSC AM-VSB, 2 = NTSC FM-ATV
+    static int16_t ntsc_blk[16384 * 2]; // 65536 B DMA chunk
 
     while (!g_stop) {
         // Out-of-band emergency stop: SIGUSR1 or `touch /tmp/dvbt_tx_inhibit`
@@ -1574,12 +1843,14 @@ static void* tx_mod_thread(void* arg) {
         if (do_retune) d->retune_req = 0;
         int vox  = d->auto_key;
         int is_file = (strcmp(d->source, "file") == 0);
+        int is_ntsc_card = (d->standard >= 2 && strcmp(d->source, "ntsc_card") == 0);
         double freq = d->freq_mhz;
         double bw   = d->bw_mhz;
         int fec_c   = d->fec_code;
         int gi      = d->gi_sel;
         int mod_c   = d->mod_code;
         int std_req = d->standard;
+        double ntsc_aud_req = d->ntsc_audio_mhz;
         int t2_cod  = d->t2_cod;
         int t2_gi   = d->t2_gi;
         int t2_mod  = d->t2_mod;
@@ -1615,7 +1886,7 @@ static void* tx_mod_thread(void* arg) {
                         (safety_trip == 2) ? "tot" :
                         disarmed ? "disarm" : (d->inhibit ? "inhibit" : "stop");
             eof_drain_batches = 0;
-        } else if (is_file || !vox) {
+        } else if (is_file || !vox || is_ntsc_card) {
             should_key = 1;
             eof_drain_batches = 0;
         } else {
@@ -1684,10 +1955,13 @@ static void* tx_mod_thread(void* arg) {
                 d->ring.awaiting_first = 1;   // next input starts the key-up timer
                 pthread_mutex_unlock(&d->ring.mtx);
                 sess_end(d);
+                t2_tx_pusher_stop(&t2_pusher);
                 tx_fpga_disable(d->fpga);
                 stop_tx_output(&use_direct_dma, &tx_dma, &wfd, &wpid);
                 out_open = 0;
                 if (f_ts) { fclose(f_ts); f_ts = NULL; }
+                if (ntsc_iq_buf) { free(ntsc_iq_buf); ntsc_iq_buf = NULL; ntsc_iq_n = 0; ntsc_iq_pos = 0; }
+                ntsc_live = 0;
                 rf_unmuted = 0;
                 if (!should_key && !disarmed) rf_tx_restore_duplex_clock();
                 pthread_mutex_lock(&d->lock);
@@ -1724,10 +1998,63 @@ static void* tx_mod_thread(void* arg) {
 
         // Transition OFF -> ON AIR (no bare carrier: stay muted until FPGA confirms modulation!)
         if (!out_open) {
+            // Analog NTSC AM-VSB / FM-ATV SMPTE Color-Bar + 1 kHz FM Audio TX (works on ALL FPGA cores!)
+            if (std_req >= 2) {
+                int is_fm = (std_req == 3);
+                double fs_hz = is_fm ? NTSC_FM_FS_HZ : NTSC_AM_FS_HZ;
+                double aud_mhz = (ntsc_aud_req >= 0.0 && ntsc_aud_req <= 7.0) ? ntsc_aud_req : (is_fm ? 6.0 : 4.5);
+                rf_tx_prepare_ntsc_muted(freq, is_fm);
+                tx_fpga_disable(d->fpga); // raw IQ bypass (CTRL = 0)
+                g_tx_port_live = tx_rf_port_active(d->fpga);
+                if (ntsc_iq_buf) { free(ntsc_iq_buf); ntsc_iq_buf = NULL; }
+                ntsc_iq_n = 0;
+                ntsc_iq_pos = 0;
+                ntsc_iq_buf = ntsc_build_iq_buffer(is_fm ? NTSC_MODE_FM_ATV : NTSC_MODE_AM_VSB,
+                                                   fs_hz, aud_mhz, 1000.0, &ntsc_iq_n);
+                if (!ntsc_iq_buf || ntsc_iq_n == 0) {
+                    rf_tx_restore_duplex_clock();
+                    pthread_mutex_lock(&d->lock);
+                    d->want_run = 0;
+                    snprintf(d->status_msg, sizeof(d->status_msg), "Error: failed to allocate NTSC TX IQ buffer");
+                    pthread_mutex_unlock(&d->lock);
+                    continue;
+                }
+                iio_dma_set_realtime(50);
+                if (iio_dma_open_ch(&tx_dma, "cf-ad9361-dds-core-lpc", 1, sizeof(ntsc_blk), 12U,
+                                    g_tx_port_live == 2 ? 2 : 0) != 0) {
+                    free(ntsc_iq_buf); ntsc_iq_buf = NULL; ntsc_iq_n = 0;
+                    rf_tx_restore_duplex_clock();
+                    pthread_mutex_lock(&d->lock);
+                    d->want_run = 0;
+                    snprintf(d->status_msg, sizeof(d->status_msg), "Error: cannot open AD9361 TX DMA for NTSC");
+                    pthread_mutex_unlock(&d->lock);
+                    continue;
+                }
+                use_direct_dma = 1;
+                out_open = 1;
+                ntsc_live = is_fm ? 2 : 1;
+                rf_unmuted = 0;
+                retune_mute_batches = 0;
+                std_live = 0;
+                pthread_mutex_lock(&d->lock);
+                d->on_air = 1;
+                d->safety_tripped = 0;
+                d->syms_pushed = 0;
+                if (d->ctrl_hb_required) d->last_ctrl_hb_ts = now_sec();
+                snprintf(d->dma_mode, sizeof(d->dma_mode), "ntsc_raw_iq");
+                d->dma_block_syms = 16384;
+                snprintf(d->status_msg, sizeof(d->status_msg),
+                         "ON AIR NTSC %s %.3f MHz (SMPTE Color Bars + %.1f MHz FM Audio)",
+                         is_fm ? "FM-ATV" : "AM-VSB", freq, aud_mhz);
+                pthread_mutex_unlock(&d->lock);
+                fprintf(stderr, "[tx_ntsc] ON AIR %s %.3f MHz (fs=%.1f MSPS, audio=%.1f MHz, TX%d, buf=%zu IQ)\n",
+                        is_fm ? "FM-ATV" : "AM-VSB", freq, fs_hz / 1e6, aud_mhz, g_tx_port_live, ntsc_iq_n);
+                do_retune = 0;
+            } else {
             // 3..8 MHz run the FPGA core at 1x (one iq_clk per output sample). Bitstreams without
             // CAP_VER bit 5 cannot sustain that rate (IFFT pipeline too shallow): they underrun
             // and auto-mute at once, so refuse with a clear reason instead of keying up.
-            if (d->fpga && d->fpga->regs && !dvbt_bw_uses_interp3(bw) && !(d->fpga->cap_ver & 0x20U)) {
+            if (d->fpga && d->fpga->regs && !dvbt_bw_uses_interp3(bw) && !tx_fpga_has_full_rate(d->fpga)) {
                 rf_tx_restore_duplex_clock();
                 pthread_mutex_lock(&d->lock);
                 d->want_run = 0;
@@ -1790,7 +2117,13 @@ static void* tx_mod_thread(void* arg) {
 
             // 2. Latch the RF port & standard, then enable FPGA TX core
             std_live = (std_req == 1 && tx_fpga_has_t2(d->fpga)) ? 1 : 0;
-            int use_hw_tx_fec = (!std_live && tx_fpga_has_hw_fec(d->fpga)) ? 1 : 0;
+            int use_hw_t2_tx = (std_live && tx_fpga_has_t2_hw_fec(d->fpga)) ? 1 : 0;
+            // Software DVB-T2 FEC (BCH+LDPC+interleaver) must run SCHED_OTHER so high QAM/BW
+            // can NEVER starve /sbin/watchdog or HTTP workers; Hardware-FEC DVB-T & Dedicated
+            // HW-FEC DVB-T2 (<1% ARM CPU) keep SCHED_FIFO 50 for deterministic DMA cadence.
+            if (std_live && !use_hw_t2_tx) iio_dma_set_normal();
+            else                           iio_dma_set_realtime(50);
+            int use_hw_tx_fec = ((!std_live && tx_fpga_has_hw_fec(d->fpga)) || use_hw_t2_tx) ? 1 : 0;
             g_tx_port_live = tx_rf_port_active(d->fpga);
             if (std_live) {
                 if (!t2_tx) t2_tx = (dvbt2_tx_t*)calloc(1, sizeof(dvbt2_tx_t));
@@ -1802,28 +2135,36 @@ static void* tx_mod_thread(void* arg) {
                 t2c.gi_code = (uint8_t)((t2_gi >= 0 && t2_gi <= 6) ? t2_gi : 0);
                 t2c.pp      = (uint8_t)((t2_pp >= 1 && t2_pp <= 7) ? t2_pp : 0);
                 t2c.freq_hz = (uint32_t)(freq * 1e6 + 0.5);
+                // Standard 32,400-cell (n_fec = 4/8/12/16) frame sizing ensures 100% interoperability
+                // between Hybrid v1/v2 SW-TX and Hybrid v2 / Dedicated HW-FEC DVB-T2 RX!
+                dvbt2_hwfec_frame_params(t2c.mod, t2c.gi_code, t2c.pp, &t2c.force_ldata, &t2c.force_nfec);
                 dvbt2_tx_init(t2_tx, &t2c);
                 t2_chunk_fill = 0;
-                tx_fpga_enable_ex(d->fpga, t2_gi, dvbt_bw_uses_interp3(bw), t2_cod, t2_mod, gn, 0, 1);
+                // Keep FPGA TX core in reset (CTRL=0) until cf-ad9361-dds-core-lpc DMA is opened so
+                // any stale upack words drain cleanly before word 0 enters in_fifo.
+                tx_fpga_disable(d->fpga);
+                if (use_hw_t2_tx) {
+                    tx_fpga_load_t2_hwfec_cfg(d->fpga, t2_tx);
+                }
             } else {
                 tx_fpga_enable(d->fpga, gi, dvbt_bw_uses_interp3(bw), fec_c, mod_c, gn, use_hw_tx_fec);
             }
             und_win_base = 0;
             und_win_t0 = 0.0;
-            // 3. Open direct zero-copy FPGA TX DMA (~15 ms per block across all 1..8 MHz BWs & QPSK/16/64-QAM!)
+            // 3. Open direct zero-copy FPGA TX DMA (~15 ms per block across all 1..8 MHz BWs & QPSK/16/64/256-QAM!)
             static const int gi_samps[4] = { 64, 128, 256, 512 };
             double sym_rate = (bw * (8000000.0 / 7.0)) / (2048.0 + (double)gi_samps[gi & 3]);
             int want_syms = (int)(sym_rate * 0.015 + 0.5);
             if (want_syms < 8)  want_syms = 8;
             if (want_syms > 68) want_syms = 68;
             uint32_t blk_bytes;
-            if (std_live) {
+            if (std_live && !use_hw_t2_tx) {
                 batch_target = (int)t2_chunk_words;
                 blk_bytes = t2_chunk_words * (uint32_t)sizeof(uint32_t);
             } else if (use_hw_tx_fec) {
-                // HW TX FEC: DMA raw 188B MPEG-TS blocks scaled to ~15 ms/blk across ALL QPSK/16/64-QAM
-                // and 1..8 MHz modes (multiple of 16 pkts = 64-byte cache-aligned, 3,008 B .. 48,128 B).
-                int net_bps = dvbt_muxrate_bps(bw, fec_c, gi, mod_c);
+                // HW TX FEC (DVB-T or Dedicated HW-FEC DVB-T2): DMA raw 188B MPEG-TS blocks scaled to ~15 ms/blk
+                int net_bps = use_hw_t2_tx ? (int)(t2_tx->fp.ts_bitrate_bps + 0.5)
+                                           : dvbt_muxrate_bps(bw, fec_c, gi, mod_c);
                 int want_pkts = (int)(((double)net_bps / (188.0 * 8.0)) * 0.015 + 0.5);
                 want_pkts = ((want_pkts + 15) / 16) * 16;
                 if (want_pkts < 16)  want_pkts = 16;
@@ -1834,12 +2175,18 @@ static void* tx_mod_thread(void* arg) {
                 batch_target = want_syms;
                 blk_bytes = (uint32_t)(want_syms * cur_sym_words * (int)sizeof(uint32_t));
             }
-            uint32_t dma_blks = std_live ? 8U : 3U;
+            uint32_t dma_blks = (std_live && !use_hw_t2_tx) ? 8U : 4U;
             if (iio_dma_open_ch(&tx_dma, "cf-ad9361-dds-core-lpc", 1, blk_bytes, dma_blks,
                                 g_tx_port_live == 2 ? 2 : 0) == 0) {
                 use_direct_dma = 1;
                 out_open = 1;
-                if (std_live) {
+                if (use_hw_t2_tx) {
+                    fprintf(stderr, "[tx_dma] Dedicated HW-FEC DVB-T2 raw 188B TS DMA active: %u x %d pkts (%u B/blk, %s %s GI %s PP%u L=%u N=%u, %.2f Mbps)\n",
+                            tx_dma.num_blocks, batch_target, tx_dma.block_size, mod_code_to_str(t2_tx->fp.mod),
+                            t2_fec_code_to_str(t2_tx->fp.cod), t2_gi_sel_to_str(t2_tx->fp.gi_code),
+                            (unsigned)t2_tx->fp.pp, (unsigned)t2_tx->fp.l_data, (unsigned)t2_tx->fp.n_fec,
+                            t2_tx->fp.ts_bitrate_bps / 1e6);
+                } else if (std_live) {
                     fprintf(stderr, "[tx_dma] DVB-T2 2K FPGA TX DMA active: %u x %u B (%s %s GI %s PP%u, %.2f Mbps)\n",
                             tx_dma.num_blocks, tx_dma.block_size, mod_code_to_str(t2_tx->fp.mod),
                             t2_fec_code_to_str(t2_tx->fp.cod), t2_gi_sel_to_str(t2_tx->fp.gi_code),
@@ -1854,7 +2201,7 @@ static void* tx_mod_thread(void* arg) {
             } else {
                 fprintf(stderr, "[tx_dma] Direct MMAP open unavailable (errno=%d), falling back to iio_writedev\n", errno);
                 use_direct_dma = 0;
-                batch_target = std_live ? (int)t2_chunk_words : (use_hw_tx_fec ? 32 : 34);
+                batch_target = (std_live && !use_hw_t2_tx) ? (int)t2_chunk_words : (use_hw_tx_fec ? 32 : 34);
                 wfd = spawn_iio_writer(&wpid);
                 if (wfd < 0) {
                     tx_fpga_disable(d->fpga);
@@ -1864,6 +2211,18 @@ static void* tx_mod_thread(void* arg) {
                     continue;
                 }
                 out_open = 1;
+            }
+            if (std_live) {
+                // Enable FPGA TX core AFTER DMA open so soft_rst clears in_fifo & hdr_err_count cleanly
+                tx_fpga_enable_ex(d->fpga, t2_gi, dvbt_bw_uses_interp3(bw), t2_cod, t2_mod, gn, use_hw_t2_tx, 1);
+                t2_tx_pusher_stop(&t2_pusher);
+                if (!use_hw_t2_tx) {
+                    if (t2_tx_pusher_start(&t2_pusher, d, &tx_dma, use_direct_dma, wfd) != 0) {
+                        fprintf(stderr, "[tx_dma] Warning: T2 async pusher unavailable, using inline DMA push\n");
+                    }
+                }
+                t2_last_syms = 0;
+                t2_last_syms_ts = now_sec();
             }
             pthread_mutex_lock(&d->lock);
             if (!d->on_air) {
@@ -1888,6 +2247,7 @@ static void* tx_mod_thread(void* arg) {
             }
             pthread_mutex_unlock(&d->lock);
             do_retune = 0;
+            }
         }
 
         // Seamless live TX LO frequency hop while on air (mutes -89 dB for ~44 ms PLL settle,
@@ -1895,16 +2255,113 @@ static void* tx_mod_thread(void* arg) {
         if (out_open && do_retune) {
             rf_tx_set_atten(-89.0);
             char fbuf[48];
-            snprintf(fbuf, sizeof(fbuf), "%lld", (long long)(freq * 1e6 + 0.5));
+            long long lo_hz = (ntsc_live == 1)
+                ? (long long)(freq * 1e6 + NTSC_AM_CARRIER_OFF_HZ + 0.5)
+                : (long long)(freq * 1e6 + 0.5);
+            snprintf(fbuf, sizeof(fbuf), "%lld", lo_hz);
             (void)sysfs_write_str("out_altvoltage1_TX_LO_frequency", fbuf);
-            retune_mute_batches = 3; // ~45 ms PLL lock settle while muted
+            retune_mute_batches = ntsc_live ? 26 : 3; // ~45 ms PLL lock settle while muted
             pthread_mutex_lock(&d->lock);
-            snprintf(d->status_msg, sizeof(d->status_msg),
-                     "ON AIR %.3f MHz (%.2g MHz, %s %s GI %s, %s)",
-                     freq, bw, mod_code_to_str(mod_c), fec_code_to_str(fec_c), gi_sel_to_str(gi),
-                     is_file ? "SD Test Card" : "Live TS");
+            if (ntsc_live) {
+                snprintf(d->status_msg, sizeof(d->status_msg),
+                         "ON AIR NTSC %s %.3f MHz (SMPTE Color Bars + %.1f MHz FM Audio)",
+                         ntsc_live == 2 ? "FM-ATV" : "AM-VSB", freq,
+                         (ntsc_aud_req > 0.5 && ntsc_aud_req <= 7.0) ? ntsc_aud_req : (ntsc_live == 2 ? 6.0 : 4.5));
+            } else {
+                snprintf(d->status_msg, sizeof(d->status_msg),
+                         "ON AIR %.3f MHz (%.2g MHz, %s %s GI %s, %s)",
+                         freq, bw, mod_code_to_str(mod_c), fec_code_to_str(fec_c), gi_sel_to_str(gi),
+                         is_file ? "SD Test Card" : "Live TS");
+            }
             pthread_mutex_unlock(&d->lock);
             fprintf(stderr, "[tx_rf] Seamless live TX LO retune -> %.3f MHz\n", freq);
+        }
+
+        // Native Analog NTSC AM-VSB / FM-ATV circular IQ DMA streaming loop (<3% ARM CPU)
+        if (out_open && ntsc_live && ntsc_iq_buf && ntsc_iq_n > 0) {
+            pthread_mutex_lock(&d->lock);
+            double cur_iq_db = d->iq_gain_db;
+            pthread_mutex_unlock(&d->lock);
+            // Clamped software IQ gain for NTSC raw-IQ mode:
+            //   0.0 dB = 15000 peak (-6.8 dBFS calibrated PA-safe baseline)
+            //   Clamped [-12.0, +4.3] dB -> max peak ~24600 (-2.5 dBFS, zero AD9363A DAC clip!)
+            if (cur_iq_db < -12.0) cur_iq_db = -12.0;
+            if (cur_iq_db > 4.3)   cur_iq_db = 4.3;
+            int32_t q12_sc = (int32_t)lrint(4096.0 * pow(10.0, cur_iq_db / 20.0));
+            const size_t blk_iq = 16384U;
+            size_t rem = blk_iq;
+            size_t dst_off = 0;
+            while (rem > 0) {
+                size_t avail = ntsc_iq_n - ntsc_iq_pos;
+                size_t chunk = (avail < rem) ? avail : rem;
+                const int16_t* src = &ntsc_iq_buf[ntsc_iq_pos * 2];
+                int16_t* dst = &ntsc_blk[dst_off * 2];
+                if (q12_sc == 4096) {
+                    memcpy(dst, src, chunk * 2 * sizeof(int16_t));
+                } else {
+                    size_t n_s = chunk * 2;
+                    for (size_t k = 0; k < n_s; ++k) {
+                        int32_t v = ((int32_t)src[k] * q12_sc) >> 12;
+                        if (v > 32760) v = 32760;
+                        else if (v < -32760) v = -32760;
+                        dst[k] = (int16_t)v;
+                    }
+                }
+                ntsc_iq_pos += chunk;
+                if (ntsc_iq_pos >= ntsc_iq_n) ntsc_iq_pos = 0;
+                dst_off += chunk;
+                rem -= chunk;
+            }
+            int wrc = tx_dma_push_checked(&tx_dma, ntsc_blk, sizeof(ntsc_blk), d);
+            if (wrc == 0) {
+                __atomic_fetch_add(&g_perf_tx_dma_bytes, (uint64_t)sizeof(ntsc_blk), __ATOMIC_RELAXED);
+                pthread_mutex_lock(&d->lock);
+                d->syms_pushed++;
+                int still_ok = d->want_run && !d->inhibit && !d->sdr_disarmed;
+                double cur_att = d->atten_db;
+                pthread_mutex_unlock(&d->lock);
+                if (!rf_unmuted && still_ok && d->syms_pushed >= 2) {
+                    rf_tx_set_atten(cur_att);
+                    rf_unmuted = 1;
+                    fprintf(stderr, "[tx_ntsc] RF unmuted (TX%d %.1f dB)\n", g_tx_port_live, cur_att);
+                } else if (retune_mute_batches > 0 && still_ok) {
+                    if (--retune_mute_batches == 0) rf_tx_set_atten(cur_att);
+                }
+            } else {
+                rf_tx_mute();
+                int is_dm = (wrc == -3);
+                int is_tot = (wrc == -4);
+                pthread_mutex_lock(&d->lock);
+                if (is_dm || is_tot) {
+                    d->want_run = 0;
+                    d->auto_key = 0;
+                    d->ctrl_hb_required = 0;
+                    d->ctrl_is_remote = 0;
+                    d->safety_tripped = is_dm ? 1 : 2;
+                }
+                snprintf(d->unkey_reason, sizeof(d->unkey_reason), "%s",
+                         is_dm ? "deadman" : is_tot ? "tot" :
+                         wrc != -2 ? "dma_error" : d->sdr_disarmed ? "disarm" :
+                         d->inhibit ? "inhibit" : d->restart_req ? "restart" : "stop");
+                pthread_mutex_unlock(&d->lock);
+                stop_tx_output(&use_direct_dma, &tx_dma, &wfd, &wpid);
+                out_open = 0;
+                free(ntsc_iq_buf); ntsc_iq_buf = NULL; ntsc_iq_n = 0; ntsc_iq_pos = 0;
+                ntsc_live = 0;
+                rf_unmuted = 0;
+                if (!disarmed) rf_tx_restore_duplex_clock();
+                pthread_mutex_lock(&d->lock);
+                d->on_air = 0;
+                snprintf(d->dma_mode, sizeof(d->dma_mode), "idle");
+                d->dma_block_syms = 0;
+                snprintf(d->status_msg, sizeof(d->status_msg),
+                         is_dm ? "Auto-muted: browser/control session lost (deadman timeout)" :
+                         is_tot ? "Auto-muted: max TX time-out timer reached" :
+                         d->sdr_disarmed ? "SDR Disarmed — External SDR / Raw IQ Bypass" :
+                         d->inhibit ? "TX INHIBITED (muted)" : "Idle (TX muted)");
+                pthread_mutex_unlock(&d->lock);
+            }
+            continue;
         }
 
         // Grab current active TX callsign snapshot for SDT stamping; bump SDT version_number on change
@@ -1993,16 +2450,17 @@ static void* tx_mod_thread(void* arg) {
                     pkts_since_sdt++;
                 }
             }
-            int use_hw_tx_fec = (!std_live && tx_fpga_has_hw_fec(d->fpga)) ? 1 : 0;
+            int use_hw_t2_tx  = (std_live && tx_fpga_has_t2_hw_fec(d->fpga)) ? 1 : 0;
+            int use_hw_tx_fec = ((!std_live && tx_fpga_has_hw_fec(d->fpga)) || use_hw_t2_tx) ? 1 : 0;
             int push_ready = 0;
             uint32_t push_bytes = 0;
             int ns = 0;
             size_t t2_nw = 0, t2_off = 0;
-            if (std_live && t2_tx) {
+            if (std_live && !use_hw_t2_tx && t2_tx) {
                 t2_nw = dvbt2_tx_push_ts(t2_tx, pkt);
                 ns = (t2_nw > 0) ? 1 : 0;
             } else if (use_hw_tx_fec) {
-                // HW TX FEC: copy raw 188B TS packet straight into DMA batch (0 ARM FEC CPU!)
+                // HW TX FEC (DVB-T or Dedicated HW-FEC DVB-T2): copy raw 188B TS packet straight into DMA batch (<1% ARM CPU!)
                 uint8_t* ts_batch = (uint8_t*)batch;
                 memcpy(ts_batch + batch_syms * 188, pkt, 188);
                 batch_syms++;
@@ -2015,7 +2473,7 @@ static void* tx_mod_thread(void* arg) {
                 ns = dvbt_tx_fec_feed_ts(&fec, pkt, sym_tmp);
             }
             for (int s = 0; s < ns; ++s) {
-                if (std_live && t2_tx) {
+                if (std_live && !use_hw_t2_tx && t2_tx) {
                     int t2_err = 0;
                     while (t2_off < t2_nw) {
                         size_t space = (size_t)t2_chunk_words - t2_chunk_fill;
@@ -2025,13 +2483,17 @@ static void* tx_mod_thread(void* arg) {
                         t2_off += take;
                         if (t2_chunk_fill >= (size_t)t2_chunk_words) {
                             uint32_t cb = t2_chunk_words * (uint32_t)sizeof(uint32_t);
-                            int wrc = use_direct_dma
-                                ? tx_dma_push_checked(&tx_dma, batch, cb, d)
-                                : write_all_checked(wfd, batch, cb, d);
-                            t2_chunk_fill = 0;
-                            if (wrc == 0) {
-                                __atomic_fetch_add(&g_perf_tx_dma_bytes, (uint64_t)cb, __ATOMIC_RELAXED);
+                            int wrc;
+                            if (t2_pusher.started) {
+                                wrc = t2_tx_pusher_enqueue(&t2_pusher, batch);
                             } else {
+                                wrc = use_direct_dma
+                                    ? tx_dma_push_checked(&tx_dma, batch, cb, d)
+                                    : write_all_checked(wfd, batch, cb, d);
+                                if (wrc == 0) __atomic_fetch_add(&g_perf_tx_dma_bytes, (uint64_t)cb, __ATOMIC_RELAXED);
+                            }
+                            t2_chunk_fill = 0;
+                            if (wrc != 0) {
                                 t2_err = wrc;
                                 break;
                             }
@@ -2040,8 +2502,9 @@ static void* tx_mod_thread(void* arg) {
                     if (!t2_err) {
                         frame_done = 1;
                         if (eof_draining_now) eof_drain_batches++;
+                        uint32_t cur_syms = (d->fpga && d->fpga->regs) ? d->fpga->regs[TX_REG_SYM_COUNT] : 0U;
                         pthread_mutex_lock(&d->lock);
-                        if (d->fpga && d->fpga->regs) d->syms_pushed = (uint64_t)d->fpga->regs[TX_REG_SYM_COUNT];
+                        if (d->fpga && d->fpga->regs) d->syms_pushed = (uint64_t)cur_syms;
                         int still_ok = d->want_run && !d->inhibit && !d->sdr_disarmed;
                         double cur_att = d->atten_db;
                         pthread_mutex_unlock(&d->lock);
@@ -2050,11 +2513,60 @@ static void* tx_mod_thread(void* arg) {
                             if (fpga_mod) {
                                 rf_tx_set_atten(cur_att);
                                 rf_unmuted = 1;
+                                t2_last_syms = cur_syms;
+                                t2_last_syms_ts = now_sec();
                                 fprintf(stderr, "[tx_rf] DVB-T2 RF unmuted at %.1f dB\n", cur_att);
                             }
                         } else if (retune_mute_batches > 0 && still_ok) {
                             if (--retune_mute_batches == 0) rf_tx_set_atten(cur_att);
+                        } else if (rf_unmuted && still_ok && d->fpga && d->fpga->regs) {
+                            double tnow = now_sec();
+                            if (cur_syms != t2_last_syms) {
+                                t2_last_syms = cur_syms;
+                                t2_last_syms_ts = tnow;
+                            } else if ((tnow - t2_last_syms_ts) >= 0.8) {
+                                // Self-heal FPGA TX core if an underrun ever stalls P1/IFFT pipeline
+                                fprintf(stderr, "[tx_rf] DVB-T2 FPGA sym_count stalled at %u — clean core restart\n", cur_syms);
+                                rf_tx_set_atten(-89.0);
+                                t2_tx_pusher_stop(&t2_pusher);
+                                tx_fpga_disable(d->fpga);
+                                if (use_direct_dma) {
+                                    iio_dma_close(&tx_dma);
+                                    uint32_t cb_reopen = t2_chunk_words * (uint32_t)sizeof(uint32_t);
+                                    (void)iio_dma_open_ch(&tx_dma, "cf-ad9361-dds-core-lpc", 1, cb_reopen, 8U,
+                                                          g_tx_port_live == 2 ? 2 : 0);
+                                    tx_fpga_enable_ex(d->fpga, t2_gi, dvbt_bw_uses_interp3(bw), t2_cod, t2_mod, gn, 0, 1);
+                                } else {
+                                    tx_fpga_enable_ex(d->fpga, t2_gi, dvbt_bw_uses_interp3(bw), t2_cod, t2_mod, gn, 0, 1);
+                                }
+                                t2_chunk_fill = 0;
+                                (void)t2_tx_pusher_start(&t2_pusher, d, &tx_dma, use_direct_dma, wfd);
+                                rf_unmuted = 0;
+                                t2_last_syms = 0;
+                                t2_last_syms_ts = tnow;
+                            }
                         }
+                        continue;
+                    }
+                    if (t2_err == -5) {
+                        // Pusher detected FPGA TX sym_count stall: clean mute -> reset -> reopen DMA -> resume
+                        fprintf(stderr, "[tx_rf] DVB-T2 pusher detected FPGA stall — self-healing TX pipeline\n");
+                        rf_tx_set_atten(-89.0);
+                        t2_tx_pusher_stop(&t2_pusher);
+                        tx_fpga_disable(d->fpga);
+                        if (use_direct_dma) {
+                            iio_dma_close(&tx_dma);
+                            uint32_t cb_reopen = t2_chunk_words * (uint32_t)sizeof(uint32_t);
+                            (void)iio_dma_open_ch(&tx_dma, "cf-ad9361-dds-core-lpc", 1, cb_reopen, 8U,
+                                                  g_tx_port_live == 2 ? 2 : 0);
+                        }
+                        tx_fpga_enable_ex(d->fpga, t2_gi, dvbt_bw_uses_interp3(bw), t2_cod, t2_mod, gn, 0, 1);
+                        t2_chunk_fill = 0;
+                        (void)t2_tx_pusher_start(&t2_pusher, d, &tx_dma, use_direct_dma, wfd);
+                        rf_unmuted = 0;
+                        t2_last_syms = 0;
+                        t2_last_syms_ts = now_sec();
+                        frame_done = 1;
                         continue;
                     }
                     int wrc = t2_err;
@@ -2071,11 +2583,14 @@ static void* tx_mod_thread(void* arg) {
                              wrc != -2 ? "dma_error" : d->sdr_disarmed ? "disarm" :
                              d->inhibit ? "inhibit" : d->restart_req ? "restart" : "stop");
                     d->last_unkey_ms = -1.0;
+                    const char* t2_why = d->unkey_reason;
                     pthread_mutex_unlock(&d->lock);
+                    fprintf(stderr, "[tx] unkey DVB-T2 (%s)\n", t2_why);
                     pthread_mutex_lock(&d->ring.mtx);
                     d->ring.awaiting_first = 1;
                     pthread_mutex_unlock(&d->ring.mtx);
                     sess_end(d);
+                    t2_tx_pusher_stop(&t2_pusher);
                     tx_fpga_disable(d->fpga);
                     stop_tx_output(&use_direct_dma, &tx_dma, &wfd, &wpid);
                     out_open = 0;
@@ -2235,9 +2750,11 @@ static void* tx_mod_thread(void* arg) {
     }
 
     rf_tx_mute();
+    t2_tx_pusher_stop(&t2_pusher);
     tx_fpga_disable(d->fpga);
     stop_tx_output(&use_direct_dma, &tx_dma, &wfd, &wpid);
     if (f_ts) fclose(f_ts);
+    if (ntsc_iq_buf) free(ntsc_iq_buf);
     return NULL;
 }
 
@@ -3285,6 +3802,20 @@ static pthread_mutex_t g_fpga_swap_mu = PTHREAD_MUTEX_INITIALIZER;
 static int             g_fpga_has_rx_axi = 1;
 static int             g_fpga_has_tx_axi = 1;
 static int             g_fpga_has_maia   = 1;
+static int             g_fpga_hybrid_v2  = 0;
+
+static int probe_rx_fpga_hybrid_v2(void) {
+    if (!g_fpga_has_rx_axi) return 0;
+    int fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);
+    if (fd < 0) return 0;
+    volatile uint32_t* regs = (volatile uint32_t*)mmap(NULL, 0x1000, PROT_READ, MAP_SHARED, fd, 0x43C30000UL);
+    close(fd);
+    if (regs == MAP_FAILED) return 0;
+    uint32_t magic = regs[0x04 / 4];
+    uint32_t cap   = regs[0x20 / 4];
+    munmap((void*)regs, 0x1000);
+    return (magic == 0x44564254U && (cap & (1U << 9))) ? 1 : 0;
+}
 static uint32_t        g_tx_fpga_base = 0x43C40000U;
 static char            g_active_fpga_core_id[48] = "";
 static char            g_fpga_swap_last_err[192] = "";
@@ -3303,7 +3834,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
         (void)sysfs_read_str("out_altvoltage1_TX_LO_powerdown", hw_pd, sizeof(hw_pd));
     }
 
-    int fpga_ok = 0, tx_act = 0, fifo_lvl = 0, fpga_v4 = 0, fpga_v5 = 0, fpga_full = 0, fpga_hwfec = 0, fpga_t2 = 0;
+    int fpga_ok = 0, tx_act = 0, fifo_lvl = 0, fpga_v4 = 0, fpga_v5 = 0, fpga_full = 0, fpga_hwfec = 0, fpga_t2 = 0, fpga_t2_hwfec = 0;
     uint32_t sym_cnt = 0, und_cnt = 0, clip_cnt = 0;
     uint16_t hdr_errs = 0, seq_errs = 0;
     if (!g_fpga_swapping && d->fpga && d->fpga->regs) {
@@ -3316,9 +3847,10 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
         if (d->fpga->cap_ver != 0U) {
             fpga_v4 = 1;
             fpga_v5 = tx_fpga_has_v5(d->fpga);
-            fpga_full = (d->fpga->cap_ver & 0x20U) ? 1 : 0;   // 3..8 MHz (1x rate) capable
+            fpga_full = tx_fpga_has_full_rate(d->fpga);          // 3..8 MHz (1x rate) capable
             fpga_hwfec = tx_fpga_has_hw_fec(d->fpga);           // v6 HW TX FEC (used for every key-up)
-            fpga_t2 = tx_fpga_has_t2(d->fpga);                  // v9.1 DVB-T2 2K TX (CTRL[14])
+            fpga_t2 = tx_fpga_has_t2(d->fpga);                  // Hybrid Core v1 DVB-T2 2K TX (CTRL[14])
+            fpga_t2_hwfec = tx_fpga_has_t2_hw_fec(d->fpga);     // Dedicated HW-FEC DVB-T2 Core (bit 8)
             clip_cnt = d->fpga->regs[TX_REG_CLIP_COUNT];
             uint32_t ec = d->fpga->regs[TX_REG_ERR_COUNT];
             hdr_errs = (uint16_t)(ec & 0xFFFFU);
@@ -3372,6 +3904,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
     snprintf(out, sz,
              "{\"ok\":true,\"device_name\":\"%s\",\"standalone_fpga\":true,\"running\":%s,\"on_air\":%s,"
              "\"armed\":%s,\"auto_key\":%s,\"inhibit\":%s,\"sdr_disarmed\":%s,\"maia_available\":%s,"
+             "\"hybrid_core\":%s,\"core_version\":\"%s\",\"core_brand\":\"%s\",\"ntsc_tx_ok\":true,"
              "\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"standard\":\"%s\",\"t2_pp\":%d,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"gi_str\":\"%s\","
              "\"modulation\":\"%s\",\"mod_code\":%d,\"muxrate_bps\":%d,\"duplex_clock\":%s,"
              "\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"rf_port\":%d,\"rf_port_select\":%s,\"mux_enabled\":%s,"
@@ -3386,7 +3919,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              "\"latency\":{\"ingest_backlog_ms\":%.1f,\"tcp_queued_bytes\":%d,\"tcp_client\":%s,\"tcp_live\":%s,"
              "\"catchup_drops\":%llu,\"payload_pct\":%d,\"keyup_ms\":%.0f,\"last_unkey_ms\":%.0f,"
              "\"unkey_reason\":\"%s\",\"unkey_idle_ms\":%d,\"catchup_ms\":%d},"
-             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"t2_ok\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s}",
+             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"t2_ok\":%s,\"t2_hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s}",
              dev_name,
              d->want_run ? "true" : "false",
              d->on_air ? "true" : "false",
@@ -3395,14 +3928,17 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              d->inhibit ? "true" : "false",
              d->sdr_disarmed ? "true" : "false",
              g_fpga_has_maia ? "true" : "false",
+             fpga_t2 ? "true" : "false",
+             (g_fpga_hybrid_v2 && fpga_hwfec && fpga_t2_hwfec) ? "3.0" : (g_fpga_hybrid_v2 ? "2.0" : (fpga_t2 ? "1.0" : "9.1")),
+             (g_fpga_hybrid_v2 && fpga_hwfec && fpga_t2_hwfec) ? "Unified 100% HW-FEC DVB-T + DVB-T2 Core v1.0" : (g_fpga_hybrid_v2 ? "Hybrid DVB-T / DVB-T2 Core v2.0" : (fpga_t2_hwfec ? "Dedicated HW-FEC DVB-T2 Core v1.0" : (fpga_t2 ? "Hybrid DVB-T / DVB-T2 Core v1.0" : "Tezuka DVB-T Core v9.1"))),
              d->freq_mhz, d->bw_mhz,
-             d->standard == 1 ? "dvbt2" : "dvbt", d->t2_pp,
-             d->standard == 1 ? t2_fec_code_to_str(d->t2_cod) : fec_code_to_str(d->fec_code),
+             tx_standard_str(d->standard), d->t2_pp,
+             d->standard >= 2 ? "NTSC" : (d->standard == 1 ? t2_fec_code_to_str(d->t2_cod) : fec_code_to_str(d->fec_code)),
              d->standard == 1 ? d->t2_gi : d->gi_sel,
-             d->standard == 1 ? t2_gi_sel_to_str(d->t2_gi) : gi_sel_to_str(d->gi_sel),
-             mod_code_to_str(d->standard == 1 ? d->t2_mod : d->mod_code),
+             d->standard >= 2 ? (d->standard == 3 ? "FM-ATV" : "AM-VSB") : (d->standard == 1 ? t2_gi_sel_to_str(d->t2_gi) : gi_sel_to_str(d->gi_sel)),
+             d->standard >= 2 ? (d->standard == 3 ? "NTSC-FM" : "NTSC-AM") : mod_code_to_str(d->standard == 1 ? d->t2_mod : d->mod_code),
              d->standard == 1 ? d->t2_mod : d->mod_code,
-             cur_mux, dvbt_bw_is_duplex(d->bw_mhz) ? "true" : "false",
+             d->standard >= 2 ? 0 : cur_mux, dvbt_bw_is_duplex(d->bw_mhz) ? "true" : "false",
              d->atten_db, d->iq_gain_db, st_port, st_port_sel ? "true" : "false", g_mux.enabled ? "true" : "false",
              d->allow_remote_gain ? "true" : "false",
              can_adjust_gain ? "true" : "false",
@@ -3432,6 +3968,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              fpga_full ? "true" : "false",
              fpga_hwfec ? "true" : "false",
              fpga_t2 ? "true" : "false",
+             fpga_t2_hwfec ? "true" : "false",
              tx_act ? "true" : "false",
              sym_cnt, und_cnt, fifo_lvl, clip_cnt, (unsigned)hdr_errs, (unsigned)seq_errs, clkref, sessj);
     pthread_mutex_unlock(&d->lock);
@@ -3653,7 +4190,7 @@ static void fpga_cores_init_state(void) {
     // Fallback: if no active_core.txt yet, default to first DVB-T core if present
     for (int i = 0; i < n; ++i) {
         if (cores[i].dvbt_tx_axi) {
-            snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "%s", cores[i].id);
+            snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "%.47s", cores[i].id);
             g_fpga_has_rx_axi = cores[i].dvbt_rx_axi;
             g_fpga_has_tx_axi = cores[i].dvbt_tx_axi;
             g_fpga_has_maia   = cores[i].maia;
@@ -3664,14 +4201,22 @@ static void fpga_cores_init_state(void) {
 
 static void fpga_cores_reconcile_hw(const TxFpga* f) {
     if (!f || !f->regs) return;
-    int hw_t2 = tx_fpga_has_t2(f);
+    int hw_t2       = tx_fpga_has_t2(f);
+    int hw_dvbt_fec = tx_fpga_has_hw_fec(f);
+    int hw_t2_fec   = tx_fpga_has_t2_hw_fec(f);
+    int hw_hyb_v2   = probe_rx_fpga_hybrid_v2();
+    int hw_unified  = (hw_dvbt_fec && hw_t2_fec && hw_hyb_v2) ? 1 : 0;
+    g_fpga_hybrid_v2 = hw_hyb_v2;
     FpgaCoreInfo cores[FPGA_CORES_MAX];
     int n = fpga_cores_scan(cores, FPGA_CORES_MAX);
     int cur_matches = 0;
     for (int i = 0; i < n; ++i) {
         if (strcmp(cores[i].id, g_active_fpga_core_id) == 0) {
-            int core_has_t2 = (strstr(cores[i].tx_modes, "dvbt2") != NULL) ? 1 : 0;
-            if (cores[i].dvbt_tx_axi && core_has_t2 == hw_t2) cur_matches = 1;
+            int core_has_t2     = (strstr(cores[i].tx_modes, "dvbt2") != NULL) ? 1 : 0;
+            int core_is_unified = (strstr(cores[i].id, "unified") != NULL) ? 1 : 0;
+            int core_is_t2_hw   = (strstr(cores[i].id, "dvbt2_hw") != NULL || core_is_unified) ? 1 : 0;
+            int core_is_hyb_v2  = (strstr(cores[i].id, "hybrid_v2") != NULL || strcmp(cores[i].version, "2.0") == 0 || core_is_unified) ? 1 : 0;
+            if (cores[i].dvbt_tx_axi && core_has_t2 == hw_t2 && core_is_t2_hw == hw_t2_fec && core_is_hyb_v2 == hw_hyb_v2 && core_is_unified == hw_unified) cur_matches = 1;
             break;
         }
     }
@@ -3679,11 +4224,14 @@ static void fpga_cores_reconcile_hw(const TxFpga* f) {
     // Live PL silicon disagrees with stale active_core.txt (e.g. reboot after non-default hot-swap):
     // self-correct active core metadata to match the actual FPGA fabric loaded in hardware!
     for (int i = 0; i < n; ++i) {
-        int core_has_t2 = (strstr(cores[i].tx_modes, "dvbt2") != NULL) ? 1 : 0;
-        if (cores[i].dvbt_tx_axi && core_has_t2 == hw_t2) {
-            fprintf(stderr, "[fpga_core] Reconciling active core '%s' -> '%s' to match live PL CAP_VER=0x%08X (t2=%d)\n",
-                    g_active_fpga_core_id, cores[i].id, f->cap_ver, hw_t2);
-            snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "%s", cores[i].id);
+        int core_has_t2     = (strstr(cores[i].tx_modes, "dvbt2") != NULL) ? 1 : 0;
+        int core_is_unified = (strstr(cores[i].id, "unified") != NULL) ? 1 : 0;
+        int core_is_t2_hw   = (strstr(cores[i].id, "dvbt2_hw") != NULL || core_is_unified) ? 1 : 0;
+        int core_is_hyb_v2  = (strstr(cores[i].id, "hybrid_v2") != NULL || strcmp(cores[i].version, "2.0") == 0 || core_is_unified) ? 1 : 0;
+        if (cores[i].dvbt_tx_axi && core_has_t2 == hw_t2 && core_is_t2_hw == hw_t2_fec && core_is_hyb_v2 == hw_hyb_v2 && core_is_unified == hw_unified) {
+            fprintf(stderr, "[fpga_core] Reconciling active core '%s' -> '%s' to match live PL CAP_VER=0x%08X (t2=%d, hw_t2_fec=%d, hyb_v2=%d, unified=%d)\n",
+                    g_active_fpga_core_id, cores[i].id, f->cap_ver, hw_t2, hw_t2_fec, hw_hyb_v2, hw_unified);
+            snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "%.47s", cores[i].id);
             g_fpga_has_rx_axi = cores[i].dvbt_rx_axi;
             g_fpga_has_tx_axi = cores[i].dvbt_tx_axi;
             g_fpga_has_maia   = cores[i].maia;
@@ -3821,12 +4369,12 @@ static void build_sdr_mode_json(TxDaemon* d, char* out, size_t sz) {
 
     long long rx_ctrl = -1, tx_ctrl = -1;
     uint32_t v = 0;
-    if (!pluto && g_fpga_has_rx_axi && fpga_read_ctrl_phys(DVBT_RX_BASE, DVBT_RX_MAGIC, &v) == 0) {
+    if (!pluto && !g_fpga_swapping && g_fpga_has_rx_axi && fpga_read_ctrl_phys(DVBT_RX_BASE, DVBT_RX_MAGIC, &v) == 0) {
         rx_ctrl = (long long)v;
     }
     if (!g_fpga_swapping && d->fpga && d->fpga->regs) {
         tx_ctrl = (long long)d->fpga->regs[TX_REG_CTRL];
-    } else if (g_fpga_has_tx_axi && fpga_read_ctrl_phys(0x43C40000U, DVBT_TX_MAGIC, &v) == 0) {
+    } else if (!g_fpga_swapping && g_fpga_has_tx_axi && fpga_read_ctrl_phys(0x43C40000U, DVBT_TX_MAGIC, &v) == 0) {
         tx_ctrl = (long long)v;
     }
 
@@ -3941,12 +4489,12 @@ static void build_fpga_cores_json(char* out, size_t sz) {
         json_escape_copy(cores[i].description, desc_esc, sizeof(desc_esc));
         int is_act = (strcmp(cores[i].id, active_id) == 0) ? 1 : 0;
         pos += (size_t)snprintf(out + pos, (pos < sz) ? (sz - pos) : 0,
-                                "%s{\"id\":\"%s\",\"name\":\"%s\",\"description\":\"%s\","
+                                "%s{\"id\":\"%s\",\"name\":\"%s\",\"version\":\"%s\",\"hybrid\":%s,\"description\":\"%s\","
                                 "\"rx_modes\":%s,\"tx_modes\":%s,"
                                 "\"maia\":%s,\"dvbt_rx_axi\":%s,\"dvbt_tx_axi\":%s,"
                                 "\"size_bytes\":%llu,\"active\":%s}",
                                 (i > 0) ? "," : "",
-                                cores[i].id, name_esc, desc_esc,
+                                cores[i].id, name_esc, cores[i].version, cores[i].hybrid ? "true" : "false", desc_esc,
                                 cores[i].rx_modes, cores[i].tx_modes,
                                 cores[i].maia ? "true" : "false",
                                 cores[i].dvbt_rx_axi ? "true" : "false",
@@ -4009,6 +4557,7 @@ static int admin_hotswap_fpga_core(TxDaemon* d, const char* target_id, int set_d
     g_fpga_has_rx_axi = target->dvbt_rx_axi;
     g_fpga_has_tx_axi = target->dvbt_tx_axi;
     g_fpga_has_maia   = target->maia;
+    g_fpga_hybrid_v2  = probe_rx_fpga_hybrid_v2();
     snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "%.47s", target->id);
 
     if (target->dvbt_tx_axi && d->fpga && g_tx_fpga_base != 0) {
@@ -4691,9 +5240,10 @@ static int ws_recv_exact(int fd, uint8_t* buf, size_t n) {
 typedef struct {
     int cfd;
     TxDaemon* d;
+    int is_hevc;
 } WsClientArg;
 
-static int spawn_ws_remux(const char* bin, int cur_mux, int vbr, int tport, pid_t* out_pid) {
+static int spawn_ws_remux(const char* bin, int cur_mux, int vbr, int is_hevc, int tport, pid_t* out_pid) {
     *out_pid = -1;
     if (!bin) return -1;
     int pfd[2];
@@ -4708,24 +5258,44 @@ static int spawn_ws_remux(const char* bin, int cur_mux, int vbr, int tport, pid_
         close(pfd[0]); close(pfd[1]);
         int dn = open("/dev/null", O_WRONLY);
         if (dn >= 0) { dup2(dn, STDOUT_FILENO); close(dn); }
-        execl(bin, "ffmpeg_remux",
-              "-hide_banner", "-nostats", "-loglevel", "warning",
-              "-fflags", "+nobuffer+genpts+discardcorrupt", "-flags", "low_delay",
-              "-probesize", "65536", "-analyzeduration", "150000",
-              "-f", "mpegts", "-i", "pipe:0",
-              "-map", "0:v:0", "-map", "0:a:0?",
-              "-c:v", "copy", "-c:a", "copy",
-              "-bsf:v", "h264_metadata=aud=insert:tick_rate=60000/1001",
-              "-flush_packets", "1", "-muxdelay", "0.50", "-muxpreload", "0.50", "-max_interleave_delta", "200000",
-              "-f", "mpegts", "-mpegts_flags", "+resend_headers",
-              "-mpegts_transport_stream_id", "435",
-              "-mpegts_original_network_id", "435",
-              "-mpegts_service_id", "435",
-              "-mpegts_pmt_start_pid", "0x0640",
-              "-mpegts_start_pid", "0x0641",
-              vbr ? "-pcr_period" : "-muxrate", vbr ? "20" : mux_str,         // VBR in mux mode
-              "-pcr_period", "20", "-pat_period", "0.08", "-sdt_period", "0.20",
-              tcp_url, (char*)NULL);
+        if (is_hevc) {
+            execl(bin, "ffmpeg_remux",
+                  "-hide_banner", "-nostats", "-loglevel", "warning",
+                  "-fflags", "+nobuffer+genpts+discardcorrupt", "-flags", "low_delay",
+                  "-probesize", "524288", "-analyzeduration", "1200000",
+                  "-f", "mpegts", "-i", "pipe:0",
+                  "-map", "0:v:0", "-map", "0:a:0?",
+                  "-c:v", "copy", "-c:a", "copy",
+                  "-flush_packets", "1", "-muxdelay", "0.50", "-muxpreload", "0.50", "-max_interleave_delta", "200000",
+                  "-f", "mpegts", "-mpegts_flags", "+resend_headers",
+                  "-mpegts_transport_stream_id", "435",
+                  "-mpegts_original_network_id", "435",
+                  "-mpegts_service_id", "435",
+                  "-mpegts_pmt_start_pid", "0x0640",
+                  "-mpegts_start_pid", "0x0641",
+                  vbr ? "-pcr_period" : "-muxrate", vbr ? "20" : mux_str,
+                  "-pcr_period", "20", "-pat_period", "0.08", "-sdt_period", "0.20",
+                  tcp_url, (char*)NULL);
+        } else {
+            execl(bin, "ffmpeg_remux",
+                  "-hide_banner", "-nostats", "-loglevel", "warning",
+                  "-fflags", "+nobuffer+genpts+discardcorrupt", "-flags", "low_delay",
+                  "-probesize", "524288", "-analyzeduration", "1200000",
+                  "-f", "mpegts", "-i", "pipe:0",
+                  "-map", "0:v:0", "-map", "0:a:0?",
+                  "-c:v", "copy", "-c:a", "copy",
+                  "-bsf:v", "h264_metadata=aud=insert:tick_rate=60000/1001",
+                  "-flush_packets", "1", "-muxdelay", "0.50", "-muxpreload", "0.50", "-max_interleave_delta", "200000",
+                  "-f", "mpegts", "-mpegts_flags", "+resend_headers",
+                  "-mpegts_transport_stream_id", "435",
+                  "-mpegts_original_network_id", "435",
+                  "-mpegts_service_id", "435",
+                  "-mpegts_pmt_start_pid", "0x0640",
+                  "-mpegts_start_pid", "0x0641",
+                  vbr ? "-pcr_period" : "-muxrate", vbr ? "20" : mux_str,         // VBR in mux mode
+                  "-pcr_period", "20", "-pat_period", "0.08", "-sdt_period", "0.20",
+                  tcp_url, (char*)NULL);
+        }
         _exit(127);
     }
     close(pfd[0]);
@@ -4761,6 +5331,7 @@ static void* ws_tx_ingest_thread(void* arg) {
     WsClientArg* wa = (WsClientArg*)arg;
     int cfd = wa->cfd;
     TxDaemon* d = wa->d;
+    int is_hevc = wa->is_hevc;
     free(wa);
     // Clear short HTTP header SO_RCVTIMEO so long-running browser WebSocket streams never falsely time out
     struct timeval tv_none = {0, 0};
@@ -4779,7 +5350,7 @@ static void* ws_tx_ingest_thread(void* arg) {
     pthread_mutex_unlock(&d->lock);
     int cur_vbr = g_mux.enabled;                     // the child's mode: VBR in mux mode, CBR otherwise
     if (bin) {
-        remux_wfd = spawn_ws_remux(bin, cur_mux, cur_vbr, tport, &remux_pid);
+        remux_wfd = spawn_ws_remux(bin, cur_mux, cur_vbr, is_hevc, tport, &remux_pid);
     }
 
     pthread_mutex_lock(&d->lock);
@@ -4787,8 +5358,8 @@ static void* ws_tx_ingest_thread(void* arg) {
     d->ws_remux_active = (remux_wfd >= 0) ? 1 : 0;
     d->ws_last_muxrate = cur_mux;
     pthread_mutex_unlock(&d->lock);
-    fprintf(stderr, "[ws_tx] session #%llu start (remux=%s, muxrate=%d)\n",
-            (unsigned long long)d->ws_sessions, (remux_wfd >= 0) ? bin : "direct", cur_mux);
+    fprintf(stderr, "[ws_tx] session #%llu start (vcodec=%s, remux=%s, muxrate=%d)\n",
+            (unsigned long long)d->ws_sessions, is_hevc ? "h265" : "h264", (remux_wfd >= 0) ? bin : "direct", cur_mux);
 
     uint8_t ts_acc[188];
     int ts_acc_len = 0;
@@ -4863,7 +5434,7 @@ static void* ws_tx_ingest_thread(void* arg) {
                 stop_ws_remux(&remux_wfd, &remux_pid);
                 cur_mux = want_mux;
                 cur_vbr = want_vbr;
-                remux_wfd = spawn_ws_remux(bin, cur_mux, cur_vbr, cur_tport, &remux_pid);
+                remux_wfd = spawn_ws_remux(bin, cur_mux, cur_vbr, is_hevc, cur_tport, &remux_pid);
                 pthread_mutex_lock(&d->lock);
                 d->ws_remux_active = (remux_wfd >= 0) ? 1 : 0;
                 d->ws_last_muxrate = cur_mux;
@@ -4963,6 +5534,7 @@ static int try_handle_ws_upgrade(int cfd, const char* req, TxDaemon* d) {
     if (!wa) return 0;
     wa->cfd = cfd;
     wa->d = d;
+    wa->is_hevc = (strstr(req, "vcodec=h265") != NULL || strstr(req, "vcodec=hevc") != NULL) ? 1 : 0;
     pthread_t tid;
     if (pthread_create(&tid, NULL, ws_tx_ingest_thread, wa) != 0) {
         free(wa);
@@ -5021,6 +5593,9 @@ int main(int argc, char** argv) {
     TxFpga fpga = {.fd = -1, .regs = NULL, .base = 0};
     if (fpga_base != 0 && g_fpga_has_tx_axi) {
         if (tx_fpga_open(&fpga, fpga_base) == 0) fpga_cores_reconcile_hw(&fpga);
+    }
+    if (!g_fpga_has_maia && system("pidof maia-httpd >/dev/null 2>&1") != 0) {
+        fpga_start_web_proxies();
     }
     vcxo_open();
 
@@ -5287,6 +5862,21 @@ int main(int argc, char** argv) {
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/h264_1slice.wasm") == 0 || strcmp(path, "/h264_1slice.wasm") == 0)) {
             const char* wm = first_existing("/root/DVB-T/h264_1slice.wasm", "/root/dvbt-web/h264_1slice.wasm", "/boot/dvbt/web/h264_1slice.wasm");
             serve_static_file(cfd, wm, "application/wasm", 0);
+        } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/hevc_enc_worker.js") == 0 || strcmp(path, "/hevc_enc_worker.js") == 0)) {
+            const char* wf = first_existing("/root/DVB-T/hevc_enc_worker.js", "/root/dvbt-web/hevc_enc_worker.js", "/boot/dvbt/web/hevc_enc_worker.js");
+            serve_static_file(cfd, wf, "application/javascript", 0);
+        } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/hevc_enc.wasm") == 0 || strcmp(path, "/hevc_enc.wasm") == 0)) {
+            const char* wm = first_existing("/root/DVB-T/hevc_enc.wasm", "/root/dvbt-web/hevc_enc.wasm", "/boot/dvbt/web/hevc_enc.wasm");
+            serve_static_file(cfd, wm, "application/wasm", 0);
+        } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/hevc_dec_worker.js") == 0 || strcmp(path, "/hevc_dec_worker.js") == 0)) {
+            const char* wf = first_existing("/root/DVB-T/hevc_dec_worker.js", "/root/dvbt-web/hevc_dec_worker.js", "/boot/dvbt/web/hevc_dec_worker.js");
+            serve_static_file(cfd, wf, "application/javascript", 0);
+        } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/hevc_dec.wasm") == 0 || strcmp(path, "/hevc_dec.wasm") == 0)) {
+            const char* wm = first_existing("/root/DVB-T/hevc_dec.wasm", "/root/dvbt-web/hevc_dec.wasm", "/boot/dvbt/web/hevc_dec.wasm");
+            serve_static_file(cfd, wm, "application/wasm", 0);
+        } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/hevc_rx_player.js") == 0 || strcmp(path, "/hevc_rx_player.js") == 0)) {
+            const char* jf = first_existing("/root/DVB-T/hevc_rx_player.js", "/root/dvbt-web/hevc_rx_player.js", "/boot/dvbt/web/hevc_rx_player.js");
+            serve_static_file(cfd, jf, "application/javascript", 0);
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/mp2_enc.wasm") == 0 || strcmp(path, "/mp2_enc.wasm") == 0)) {
             const char* wm = first_existing("/root/DVB-T/mp2_enc.wasm", "/root/dvbt-web/mp2_enc.wasm", "/boot/dvbt/web/mp2_enc.wasm");
             serve_static_file(cfd, wm, "application/wasm", 0);
@@ -5307,10 +5897,15 @@ int main(int argc, char** argv) {
                 snprintf(u_call, sizeof(u_call), "%.23s", g_tx.callsign);
                 pthread_mutex_unlock(&g_tx.lock);
             }
-            char j[576];
+            int is_hyb = tx_fpga_has_t2(g_tx.fpga);
+            int is_t2_hw = tx_fpga_has_t2_hw_fec(g_tx.fpga);
+            int is_dvbt_hw = tx_fpga_has_hw_fec(g_tx.fpga);
+            int is_unified = (g_fpga_hybrid_v2 && is_dvbt_hw && is_t2_hw) ? 1 : 0;
+            char j[640];
             snprintf(j, sizeof(j),
                      "{\"ok\":true,\"enabled\":%s,\"allow_register\":%s,\"pairing\":%s,\"paired\":%s,"
                      "\"authenticated\":%s,\"via_cf\":%s,\"remote_locked\":%s,\"maia_available\":%s,"
+                     "\"hybrid_core\":%s,\"t2_hw_fec\":%s,\"core_version\":\"%s\",\"core_brand\":\"%s\","
                      "\"username\":\"%s\",\"role\":\"%s\",\"callsign\":\"%s\",\"pending_callsign\":\"%s\",\"pending_count\":%d}",
                      auth_en ? "true" : "false",
                      ac_cur.allow_register ? "true" : "false",
@@ -5320,6 +5915,10 @@ int main(int argc, char** argv) {
                      via_cf ? "true" : "false",
                      st_remote_locked ? "true" : "false",
                      g_fpga_has_maia ? "true" : "false",
+                     is_hyb ? "true" : "false",
+                     is_t2_hw ? "true" : "false",
+                     is_unified ? "3.0" : (g_fpga_hybrid_v2 ? "2.0" : (is_hyb ? "1.0" : "9.1")),
+                     is_unified ? "Unified 100% HW-FEC DVB-T + DVB-T2 Core v1.0" : (g_fpga_hybrid_v2 ? "Hybrid DVB-T / DVB-T2 Core v2.0" : (is_t2_hw ? "Dedicated HW-FEC DVB-T2 Core v1.0" : (is_hyb ? "Hybrid DVB-T / DVB-T2 Core v1.0" : "Tezuka DVB-T Core v9.1"))),
                      ((auth_en || is_paired) && authed) ? auth_user : "",
                      authed ? dvbt_role_to_str(auth_role) : "none",
                      u_call, u_pend_call, pend);
@@ -6643,13 +7242,15 @@ int main(int argc, char** argv) {
                         int req_std = -1;
                         if (json_get_str(body, "standard", std_s, sizeof(std_s)) == 0 && std_s[0]) {
                             if (strcasecmp(std_s, "dvbt2") == 0 || strcasecmp(std_s, "dvb-t2") == 0 || strcmp(std_s, "t2") == 0) req_std = 1;
+                            else if (strcasecmp(std_s, "ntsc_am") == 0 || strcasecmp(std_s, "ntsc-am") == 0 || strcasecmp(std_s, "ntsc") == 0) req_std = 2;
+                            else if (strcasecmp(std_s, "ntsc_fm") == 0 || strcasecmp(std_s, "ntsc-fm") == 0) req_std = 3;
                             else if (strcasecmp(std_s, "dvbt") == 0 || strcasecmp(std_s, "dvb-t") == 0 || strcmp(std_s, "t") == 0) req_std = 0;
                         }
                         int eff_std = (req_std >= 0) ? req_std : g_tx.standard;
                         char mod_s[16] = "";
                         double mod_d = -1.0;
-                        int has_mod_s = (json_get_str(body, "modulation", mod_s, sizeof(mod_s)) == 0 && mod_s[0]);
-                        int has_mod_n = (json_get_double(body, "mod_code", &mod_d) == 0);
+                        int has_mod_s = (eff_std < 2 && json_get_str(body, "modulation", mod_s, sizeof(mod_s)) == 0 && mod_s[0]);
+                        int has_mod_n = (eff_std < 2 && json_get_double(body, "mod_code", &mod_d) == 0);
                         int req_mod = -1;
                         if (has_mod_s) {
                             req_mod = (eff_std == 1) ? parse_t2_mod_code(mod_s, -1) : parse_mod_code(mod_s, -1);
@@ -6660,7 +7261,7 @@ int main(int argc, char** argv) {
                         }
                         if (eff_std == 1 && !tx_fpga_has_t2(g_tx.fpga)) {
                             send_json_ex(cfd, 400, "Bad Request", NULL,
-                                         "{\"ok\":false,\"error\":\"DVB-T2 TX requires FPGA v9.1 Combined Core (hot-swap to tezuka_dvbt2 in Operator -> FPGA Cores).\"}");
+                                         "{\"ok\":false,\"error\":\"DVB-T2 TX requires Hybrid DVB-T / DVB-T2 Core v1.0 (hot-swap to tezuka_dvbt2 in Operator -> FPGA Cores).\"}");
                         } else if ((has_mod_s || has_mod_n) && req_mod < 0) {
                             send_json_ex(cfd, 400, "Bad Request", NULL,
                                          "{\"ok\":false,\"error\":\"Unsupported modulation (use QPSK, 16QAM, 64QAM, or 256QAM for DVB-T2).\"}");
@@ -6668,6 +7269,28 @@ int main(int argc, char** argv) {
                             send_json_ex(cfd, 400, "Bad Request", NULL,
                                          "{\"ok\":false,\"error\":\"16-QAM and 64-QAM require FPGA v5 bitstream (current FPGA v4 supports QPSK).\"}");
                         } else {
+                        // Hybrid Core v1 ARM-FEC feasibility guard (lifted automatically when Dedicated HW-FEC T2 core is active)
+                        double req_bw_chk = g_tx.bw_mhz;
+                        (void)json_get_double(body, "bw_mhz", &req_bw_chk);
+                        if (eff_std == 1 && !tx_fpga_has_t2_hw_fec(g_tx.fpga)) {
+                            if (req_bw_chk > 2.05) {
+                                send_json_ex(cfd, 400, "Bad Request", NULL,
+                                             "{\"ok\":false,\"error\":\"Hybrid Core (ARM DVB-T2 TX FEC) supports 1-2 MHz BW only; use DVB-T for 3-8 MHz or load Dedicated HW-FEC DVB-T2 Core.\"}");
+                                goto tx_start_done;
+                            }
+                            if ((req_bw_chk > 1.25 && req_mod > DVBT2_MOD_QPSK) ||
+                                (req_bw_chk <= 1.25 && req_mod > DVBT2_MOD_16QAM)) {
+                                send_json_ex(cfd, 400, "Bad Request", NULL,
+                                             "{\"ok\":false,\"error\":\"Hybrid Core (ARM DVB-T2 TX FEC) supports QPSK at 1.7-2 MHz and QPSK/16-QAM at 1 MHz; higher QAM requires Dedicated HW-FEC DVB-T2 Core.\"}");
+                                goto tx_start_done;
+                            }
+                        } else if (eff_std == 1 && tx_fpga_has_t2_hw_fec(g_tx.fpga)) {
+                            if (req_bw_chk > 4.5 && req_mod == DVBT2_MOD_256QAM) {
+                                send_json_ex(cfd, 400, "Bad Request", NULL,
+                                             "{\"ok\":false,\"error\":\"Dedicated HW-FEC DVB-T2 TX supports 256-QAM up to 4 MHz BW and QPSK/16/64-QAM up to 6 MHz (18.15 Mbps).\"}");
+                                goto tx_start_done;
+                            }
+                        }
                         pthread_mutex_lock(&g_tx.lock);
                         if (!g_tx.inhibit) {
                             double f = g_tx.freq_mhz, bw = g_tx.bw_mhz, att = g_tx.atten_db, iqg = g_tx.iq_gain_db, gi_d = (double)g_tx.gi_sel;
@@ -6716,8 +7339,14 @@ int main(int argc, char** argv) {
                             int was_on_air = g_tx.on_air;
                             int rf_changed = (fabs(g_tx.atten_db - att) > 0.01 || fabs(g_tx.iq_gain_db - iqg) > 0.01);
                             g_tx.standard    = eff_std;
+                            if (eff_std >= 2) {
+                                double nt_aud = (eff_std == 3) ? 6.0 : 4.5;
+                                (void)json_get_double(body, "ntsc_audio_mhz", &nt_aud);
+                                if (!isfinite(nt_aud) || nt_aud < 0.0 || nt_aud > 7.0) nt_aud = (eff_std == 3) ? 6.0 : 4.5;
+                                g_tx.ntsc_audio_mhz = nt_aud;
+                            }
                             g_tx.freq_mhz    = f;
-                            g_tx.bw_mhz      = normalize_bw_mhz(bw);
+                            g_tx.bw_mhz      = (eff_std >= 2) ? (eff_std == 3 ? 12.0 : 6.0) : normalize_bw_mhz(bw);
                             if (eff_std == 1) {
                                 if (req_mod >= 0) g_tx.t2_mod = req_mod;
                                 if (has_pp && isfinite(pp_d) && pp_d >= 0.0 && pp_d <= 7.0) g_tx.t2_pp = (int)pp_d;
@@ -6751,6 +7380,10 @@ int main(int argc, char** argv) {
                                 } else if (strcmp(src, "udp") == 0 || strcmp(src, "tcp") == 0 || strcmp(src, "file") == 0) {
                                     snprintf(g_tx.source, sizeof(g_tx.source), "%s", src);
                                 }
+                            }
+                            if (eff_std >= 2) {
+                                g_tx.auto_key = 0;
+                                snprintf(g_tx.source, sizeof(g_tx.source), "ntsc_card");
                             }
                             if (eff_std == 1) {
                                 if (fec_s[0]) g_tx.t2_cod = parse_t2_fec_code(fec_s, g_tx.t2_cod);
@@ -6803,9 +7436,6 @@ int main(int argc, char** argv) {
                                 int req_hb = (via_cf || !g_tx.auto_key || new_file) ? 1 : 0;
                                 if (!via_cf) (void)json_get_bool(body, "require_heartbeat", &req_hb);
                                 g_tx.ctrl_hb_required = via_cf ? 1 : (req_hb ? 1 : 0);
-                                int ltcp = 0;
-                                (void)json_get_bool(body, "live_tcp", &ltcp);
-                                g_tx.live_tcp = (!new_file && ltcp) ? 1 : 0;
                             }
                             if (same_pipe) {
                                 // Seamless live TX LO frequency hop without tearing down FPGA/DMA or clearing ring!
@@ -6822,15 +7452,19 @@ int main(int argc, char** argv) {
                             snprintf(g_tx.status_msg, sizeof(g_tx.status_msg), "TX INHIBITED — click Clear INHIBIT first");
                         }
                         char tx_dt[128];
-                        snprintf(tx_dt, sizeof(tx_dt), "TX start %.3f MHz %.2g MHz %s %s GI %s TX%d call=%s",
-                                 g_tx.freq_mhz, g_tx.bw_mhz, mod_code_to_str(g_tx.mod_code),
-                                 fec_code_to_str(g_tx.fec_code), gi_sel_to_str(g_tx.gi_sel),
+                        snprintf(tx_dt, sizeof(tx_dt), "TX start %s %.3f MHz %.2g MHz %s %s GI %s TX%d call=%s",
+                                 g_tx.standard ? "DVB-T2" : "DVB-T",
+                                 g_tx.freq_mhz, g_tx.bw_mhz,
+                                 mod_code_to_str(g_tx.standard ? g_tx.t2_mod : g_tx.mod_code),
+                                 g_tx.standard ? t2_fec_code_to_str(g_tx.t2_cod) : fec_code_to_str(g_tx.fec_code),
+                                 g_tx.standard ? t2_gi_sel_to_str(g_tx.t2_gi) : gi_sel_to_str(g_tx.gi_sel),
                                  tx_rf_port_active(g_tx.fpga),
                                  g_tx.active_tx_callsign[0] ? g_tx.active_tx_callsign : g_tx.callsign);
                         pthread_mutex_unlock(&g_tx.lock);
                         dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "TX_START", tx_dt);
                         char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                         }
+                        tx_start_done: ;
                     }
                 }
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tx/stop") == 0) {
@@ -6842,6 +7476,7 @@ int main(int argc, char** argv) {
                     if (!was_disarmed) {
                         // Mute immediately and return to Auto-Key Standby (only TX INHIBIT / SDR Disarm disarms auto-key!)
                         strcpy(g_tx.source, "udp");
+                        if (g_tx.standard >= 2) g_tx.standard = 0;
                         g_tx.active_tx_callsign[0] = '\0';
                         g_tx.safety_tripped = 0;
                         g_tx.ctrl_hb_required = 0;

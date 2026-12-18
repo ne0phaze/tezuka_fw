@@ -25,7 +25,8 @@ module dvbt_tx_core #(
     // one iq_clk per output sample) needs to keep the 4-bank ring ahead of the readout.
     // Must match CONFIG.output_ordering in vivado/integrate_dvbt_tx.tcl.
     parameter integer FFT_OUT_BITREV = 1,
-    parameter integer ENABLE_HW_FEC  = 1
+    parameter integer ENABLE_HW_FEC  = 1,
+    parameter integer P1_ROM_INIT    = 0   // 1 = initialize p1_mem with built-in ETSI P1 ROM (supports 0x5432_0003)
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -367,11 +368,12 @@ module dvbt_tx_core #(
             freq_rd_data <= freq_mem[{freq_rd_bank, iff_cnt}];
     end
 
-    wire mp_hdr_sync   = (fifo_rd_data[31:16] == 16'hD7BF);
-    wire mp_hdr_norm   = (fifo_rd_data[31:16] == 16'hD7B7);
-    wire mp_t2_p1_hdr  = (fifo_rd_data[31:16] == 16'h5432) && (fifo_rd_data[1:0] == 2'b01);
-    wire mp_t2_frq_hdr = (fifo_rd_data[31:16] == 16'h5432) && (fifo_rd_data[1:0] == 2'b10);
-    wire mp_hdr_valid  = t2_mode ? (mp_t2_p1_hdr || mp_t2_frq_hdr) : (mp_hdr_sync || mp_hdr_norm);
+    wire mp_hdr_sync      = (fifo_rd_data[31:16] == 16'hD7BF);
+    wire mp_hdr_norm      = (fifo_rd_data[31:16] == 16'hD7B7);
+    wire mp_t2_p1_hdr     = (fifo_rd_data[31:16] == 16'h5432) && (fifo_rd_data[1:0] == 2'b01);
+    wire mp_t2_p1_rom_hdr = (fifo_rd_data[31:16] == 16'h5432) && (fifo_rd_data[1:0] == 2'b11);
+    wire mp_t2_frq_hdr    = (fifo_rd_data[31:16] == 16'h5432) && (fifo_rd_data[1:0] == 2'b10);
+    wire mp_hdr_valid     = t2_mode ? (mp_t2_p1_hdr || mp_t2_p1_rom_hdr || mp_t2_frq_hdr) : (mp_hdr_sync || mp_hdr_norm);
 
     // Combinational next-pop request for FWFT in_fifo (DVB-T: 96/190/304w; DVB-T2: 1+1705w OFDM or 1+2048w P1)
     always @(*) begin
@@ -385,8 +387,8 @@ module dvbt_tx_core #(
                         fifo_pop = 1'b1; // DVB-T: pop word[0] (header) -> fifo_rd_data becomes word[1]
                     else if (t2_mode && mp_t2_frq_hdr && (fifo_cnt >= 11'd2) && (freq_avail < 2'd2))
                         fifo_pop = 1'b1; // DVB-T2 OFDM: pop 0x5432_xx02 header -> word[1] is carrier k=0
-                    else if (t2_mode && mp_t2_p1_hdr && (fifo_cnt >= 11'd2) && !p1_buf_busy && !p1_attach_next)
-                        fifo_pop = 1'b1; // DVB-T2 P1: stream directly into dedicated p1_mem with zero IFFT bubble!
+                    else if (t2_mode && (mp_t2_p1_hdr || mp_t2_p1_rom_hdr) && (fifo_cnt >= 11'd2) && !p1_buf_busy && !p1_attach_next)
+                        fifo_pop = 1'b1; // DVB-T2 P1: stream directly into dedicated p1_mem or trigger built-in P1 ROM!
                 end
                 MP_W0_USE: begin
                     fifo_pop = 1'b1; // pop word[1] -> fifo_rd_data becomes word[2]
@@ -491,15 +493,12 @@ module dvbt_tx_core #(
         end
     endfunction
 
-    // Dedicated reset-free Simple Dual-Port BRAM blocks for time_mem (4 banks) and p1_mem (1 bank)
+    // Dedicated reset-free Simple Dual-Port BRAM blocks for time_mem (4 banks) and p1_mem/p1_rom (1 bank)
     // Keeping p1_mem separate eliminates the IFFT pipeline drain bubble around P1 at 6 MHz 1x!
-    (* ram_style = "block" *) reg [31:0] p1_mem [0:2047];
-    initial begin
-        for (init_i = 0; init_i < 2048; init_i = init_i + 1)
-            p1_mem[init_i] = 32'd0;
-    end
-    reg [31:0] p1_rd_data;
-    wire       t2_p1_wr_en = (mp_state == MP_T2_P1) && (fifo_cnt > 11'd0);
+    wire [31:0] p1_rd_data;
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire        t2_p1_wr_en = (mp_state == MP_T2_P1) && (fifo_cnt > 11'd0);
+    /* verilator lint_on UNUSEDSIGNAL */
 
     always @(posedge clk) begin
         if (core_rst_n && s_axis_fft_tvalid)
@@ -508,12 +507,33 @@ module dvbt_tx_core #(
             t_rd_data <= time_mem[{t_rd_bank, t_rd_addr}];
     end
 
-    always @(posedge clk) begin
-        if (core_rst_n && t2_p1_wr_en)
-            p1_mem[t2_p1_cnt] <= fifo_rd_data;
-        if (core_rst_n && interp_in_req)
-            p1_rd_data <= p1_mem[t_rd_pos[10:0]];
-    end
+    generate
+        if (P1_ROM_INIT != 0) begin : gen_p1_rom
+            (* rom_style = "block" *) reg [31:0] p1_rom [0:2047];
+            `include "dvbt2_p1_rom_init.vh"
+            reg [31:0] p1_rd_reg;
+            always @(posedge clk) begin
+                if (core_rst_n && interp_in_req)
+                    p1_rd_reg <= p1_rom[t_rd_pos[10:0]];
+            end
+            assign p1_rd_data = p1_rd_reg;
+        end else begin : gen_p1_ram
+            (* ram_style = "block" *) reg [31:0] p1_mem [0:2047];
+            integer p1_init_i;
+            initial begin
+                for (p1_init_i = 0; p1_init_i < 2048; p1_init_i = p1_init_i + 1)
+                    p1_mem[p1_init_i] = 32'd0;
+            end
+            reg [31:0] p1_rd_reg;
+            always @(posedge clk) begin
+                if (core_rst_n && t2_p1_wr_en)
+                    p1_mem[t2_p1_cnt] <= fifo_rd_data;
+                if (core_rst_n && interp_in_req)
+                    p1_rd_reg <= p1_mem[t_rd_pos[10:0]];
+            end
+            assign p1_rd_data = p1_rd_reg;
+        end
+    endgenerate
 
     // Raised-cosine symbol-edge blend + programmable Q12 digital output gain (4096 = 1.0x)
     reg  gi_p1_is_p1;
@@ -709,6 +729,9 @@ module dvbt_tx_core #(
                         p1_attach_next                 <= 1'b0;
                         mp_k                           <= 11'd0;
                         mp_state                       <= MP_T2_FREQ;
+                    end else if (t2_mode && mp_t2_p1_rom_hdr && (fifo_cnt >= 11'd2) && !p1_buf_busy && !p1_attach_next) begin
+                        p1_buf_busy    <= 1'b1;
+                        p1_attach_next <= 1'b1;
                     end else if (t2_mode && mp_t2_p1_hdr && (fifo_cnt >= 11'd2) && !p1_buf_busy && !p1_attach_next) begin
                         t2_p1_cnt   <= 11'd0;
                         p1_buf_busy <= 1'b1;

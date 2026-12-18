@@ -305,8 +305,10 @@
 </div>
 
 <header>
-  <h1>Tezuka &middot; DVB-T Receiver</h1>
+  <h1 id="rx-page-title">Tezuka &middot; DVB-T Receiver</h1>
   <div class="badges">
+    <span id="b-hybrid" class="badge ok" style="display:none;font-weight:700;border-color:rgba(74,222,128,0.6);" title="Combined DVB-T + DVB-T2 Hybrid FPGA Core">HYBRID DVB-T / T2 v1.0</span>
+    <span id="b-vcodec" class="badge" style="display:none;font-weight:700;"></span>
     <span id="b-netlock" class="badge warn" style="display:none;">NET LOCK (ADMIN ONLY)</span>
     <span id="b-gi" class="badge">GI SYNC: --</span>
     <span id="b-eq" class="badge">EQ LOCK: --</span>
@@ -334,6 +336,7 @@
     </div>
     <div class="video-wrap">
       <video id="video" controls autoplay muted playsinline style="display:none;"></video>
+      <canvas id="rx-hevc-canvas" style="display:none;width:100%;height:100%;object-fit:contain;background:#000;"></canvas>
       <img id="ntsc-img" alt="Analog NTSC Live" style="display:none;width:100%;height:100%;object-fit:contain;background:#000;">
       <audio id="ntsc-aud" autoplay muted style="display:none;"></audio>
       <div id="rx-ph" class="vid-placeholder rx-nosig-bg">
@@ -418,13 +421,14 @@
     <div class="form-row">
       <label for="f-bw"><span>DVB-T Channel Bandwidth</span><span id="lbl-cur-fs">--</span></label>
       <select id="f-bw">
+        <option value="auto" selected>Auto (2 / 6 MHz · Full-Duplex)</option>
         <option value="1">1 MHz</option>
         <option value="1.7">1.7 MHz</option>
         <option value="2">2 MHz</option>
         <option value="3">3 MHz</option>
         <option value="4">4 MHz</option>
         <option value="5">5 MHz</option>
-        <option value="6" selected>6 MHz</option>
+        <option value="6">6 MHz</option>
         <option value="7">7 MHz</option>
         <option value="8">8 MHz</option>
         <option value="custom">Custom (Test 0.5–16 MHz)...</option>
@@ -500,6 +504,7 @@
 </div>
 
 <script src="./mpegts.js"></script>
+<script src="./hevc_rx_player.js?v=1"></script>
 <script>
 const IS_EMBED = (window.self !== window.top) || window.location.search.includes('embed=1');
 if (IS_EMBED) {
@@ -588,6 +593,7 @@ function loadRxPrefs() {
 }
 function getSelectedBwMhz() {
   const sel = document.getElementById('f-bw');
+  if (sel && sel.value === 'auto') return 'auto';
   if (sel && sel.value === 'custom') {
     const v = parseFloat(document.getElementById('f-bw-custom')?.value);
     return (isFinite(v) && v >= 0.5 && v <= 16.0) ? Number(v.toFixed(2)) : 6.0;
@@ -599,6 +605,11 @@ function setSelectedBwMhz(bw) {
   const sel = document.getElementById('f-bw');
   const cust = document.getElementById('f-bw-custom');
   if (!sel) return;
+  if (bw === 'auto' || bw === 0) {
+    sel.value = 'auto';
+    if (cust) cust.style.display = 'none';
+    return;
+  }
   const v = Number(bw);
   if (!isFinite(v) || v < 0.5 || v > 16.0) return;
   const std = [1, 1.7, 2, 3, 4, 5, 6, 7, 8];
@@ -733,10 +744,10 @@ async function syncRxPresetsFromSdr() {
 
 function applyPreset(p, autoApply) {
   document.getElementById('f-freq').value = Number(p.freq_mhz).toFixed(3);
-  setSelectedBwMhz(p.bw_mhz);
-  document.getElementById('f-fec').value = p.fec_rate;
-  document.getElementById('f-gi').value = String(p.gi_sel || 0);
-  if (autoApply) applyConfig();
+  setSelectedBwMhz(p.bw_mhz != null ? p.bw_mhz : 'auto');
+  if (p.fec_rate) document.getElementById('f-fec').value = p.fec_rate;
+  if (p.gi_sel != null) document.getElementById('f-gi').value = String(p.gi_sel);
+  if (autoApply) applyConfig(p.bw_hint || null);
 }
 
 function renderPresets() {
@@ -1097,6 +1108,8 @@ function setRxStandbyUi(mode = 'waiting') {
   const sel = document.getElementById('f-rx-card');
   if (sel && sel.value !== cardStyle) sel.value = cardStyle;
   video.style.display = 'none';
+  const hc = document.getElementById('rx-hevc-canvas');
+  if (hc) hc.style.display = 'none';
   if (ph) ph.style.display = 'flex';
   if (cardStyle !== rxStandbyLastKey) {
     rxStandbyLastKey = cardStyle;
@@ -1141,11 +1154,22 @@ window.addEventListener('storage', (ev) => {
 });
 setRxCardStyle(getRxCardStyle(), false);
 
+let hevcWasmPlayer = null;
+let hevcForceWasm = false;
+let lastHevcFrames = -1;
+
 function destroyPlayerOnly() {
   if (player) {
     try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch (e) {}
     player = null;
   }
+  if (hevcWasmPlayer) {
+    try { hevcWasmPlayer.destroy(); } catch (e) {}
+    hevcWasmPlayer = null;
+  }
+  lastHevcFrames = -1;
+  const hc = document.getElementById('rx-hevc-canvas');
+  if (hc) hc.style.display = 'none';
 }
 
 function scheduleReconnect(reason) {
@@ -1168,24 +1192,63 @@ function startPlayerInternal() {
   destroyPlayerOnly();
   const ph = document.getElementById('rx-ph');
   const pill = document.getElementById('rx-pill');
+  const hc = document.getElementById('rx-hevc-canvas');
   if (ph) ph.style.display = 'none';
   if (pill) pill.style.display = 'none';
-  video.style.display = 'block';
-  if (!window.mpegts || !window.mpegts.isSupported()) {
-    playerInfo.textContent = 'Error: mpegts.js / MSE not supported in this browser';
-    return;
-  }
   const tok = getAuthToken();
   const baseStreamUrl = RX_BASE + '/stream.ts';
   const sameOriginRx = baseStreamUrl.startsWith(window.location.origin + '/');
   const streamUrl = (!sameOriginRx && tok) ? (baseStreamUrl + '?token=' + encodeURIComponent(tok)) : baseStreamUrl;
+  const isHevc = (lastVideoCodec === 'H.265');
+
+  if (isHevc && (!browserSupportsHevcMse || hevcForceWasm) && hc && typeof window.HevcWasmRxPlayer === 'function') {
+    video.style.display = 'none';
+    hc.style.display = 'block';
+    const baseDir = new URL('./', window.location.href).href;
+    const hp = new window.HevcWasmRxPlayer({
+      canvas: hc,
+      url: streamUrl,
+      credentials: sameOriginRx ? 'same-origin' : 'omit',
+      headers: sameOriginRx ? authHeaders() : {},
+      wasmUrl: new URL('hevc_dec.wasm?v=1', baseDir).href,
+      workerUrl: new URL('hevc_dec_worker.js?v=1', baseDir).href,
+      muted: video.muted,
+      onInfo: (info) => {
+        if (hevcWasmPlayer !== hp) return;
+        playerInfo.textContent = `Locked: H.265 (WASM) ${info.width}x${info.height}`;
+      },
+      onStats: (st) => {
+        if (hevcWasmPlayer !== hp) return;
+        const kbps = st.speed ? (st.speed * 8).toFixed(0) : '--';
+        const fpsTag = st.fps ? ` · ${st.fps}fps` : '';
+        playerInfo.textContent = `Live: H.265 WASM ${st.width}x${st.height}${fpsTag} · ${kbps} kbps`;
+      },
+      onError: (msg) => {
+        if (hevcWasmPlayer !== hp) return;
+        scheduleReconnect(`H.265 WASM reset (${msg})`);
+      },
+    });
+    hevcWasmPlayer = hp;
+    lastHevcFrames = -1;
+    stallTicks = 0;
+    hp.start();
+    playerInfo.textContent = 'Connecting H.265 WASM decoder to /stream.ts...';
+    return;
+  }
+
+  video.style.display = 'block';
+  if (hc) hc.style.display = 'none';
+  if (!window.mpegts || !window.mpegts.isSupported()) {
+    playerInfo.textContent = 'Error: mpegts.js / MSE not supported in this browser';
+    return;
+  }
   const p = window.mpegts.createPlayer(
     { type: 'mpegts', isLive: true, url: streamUrl, hasAudio: true, hasVideo: true, withCredentials: sameOriginRx },
     {
       enableWorker: true,
-      enableStashBuffer: false,
+      enableStashBuffer: isHevc,
       stashInitialSize: (VIA_CF ? 128 : 64) * 1024,
-      liveBufferLatencyChasing: true,
+      liveBufferLatencyChasing: !isHevc,
       // Low latency: chase down to ~0.3 s of buffer (vs 0.9 s, 1.5 s via Cloudflare); stutters more on a weak signal
       liveBufferLatencyMaxLatency: lowLatency() ? 0.35 : (VIA_CF ? 1.5 : 0.9),
       liveBufferLatencyMinRemain: lowLatency() ? 0.1 : (VIA_CF ? 0.35 : 0.25),
@@ -1201,7 +1264,7 @@ function startPlayerInternal() {
     if (player !== p) return;
     const res = info.width ? `${info.width}x${info.height}` : '';
     const fps = info.fps ? `${info.fps.toFixed(2)}fps` : '';
-    playerInfo.textContent = `Locked: ${info.videoCodec || 'H.264'} ${res} ${fps}`;
+    playerInfo.textContent = `Locked: ${info.videoCodec || (isHevc ? 'H.265' : 'H.264')} ${res} ${fps}`;
   });
   p.on(window.mpegts.Events.STATISTICS_INFO, (info) => {
     if (player !== p) return;
@@ -1211,6 +1274,9 @@ function startPlayerInternal() {
   });
   p.on(window.mpegts.Events.ERROR, (t, d, info) => {
     if (player !== p) return;
+    if (lastVideoCodec === 'H.265' && typeof window.HevcWasmRxPlayer === 'function') {
+      hevcForceWasm = true;
+    }
     const extra = (info && info.msg) ? ` (${info.msg})` : '';
     scheduleReconnect(`Stream reset (${t}/${d}${extra})`);
   });
@@ -1264,7 +1330,7 @@ function stopNtscStream() {
 function startPlayer() {
   wantPlay = true;
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-  if (activeRxMode !== 'dvbt') {
+  if (activeRxMode === 'ntsc_am' || activeRxMode === 'ntsc_fm') {
     startNtscStream();
   } else if (tsLockedNow) {
     stopNtscStream();
@@ -1306,6 +1372,7 @@ document.getElementById('btn-play').addEventListener('click', startPlayer);
 document.getElementById('btn-stop').addEventListener('click', stopPlayer);
 document.getElementById('btn-mute').addEventListener('click', () => {
   video.muted = !video.muted;
+  if (hevcWasmPlayer) hevcWasmPlayer.setMuted(video.muted);
   const aud = document.getElementById('ntsc-aud');
   if (aud) {
     aud.muted = video.muted;
@@ -1330,17 +1397,20 @@ document.querySelectorAll('.ntsc-preset').forEach(btn => {
   });
 });
 
-async function applyConfig() {
+async function applyConfig(bwHintOverride = null) {
   const msg = document.getElementById('cfg-msg');
   msg.textContent = 'Applying configuration...';
   const rxMode = document.getElementById('f-rx-mode')?.value || 'auto';
+  const selBw = getSelectedBwMhz();
+  const isBwAuto = (selBw === 'auto');
   const payload = {
     rx_mode: rxMode,
     rx_standard: (rxMode === 'auto' || rxMode === 'dvbt' || rxMode === 'dvbt2') ? rxMode : undefined,
     freq_mhz: parseFloat(document.getElementById('f-freq').value),
-    bw_mhz: getSelectedBwMhz(),
-    fec_rate: document.getElementById('f-fec').value,
-    gi_sel: parseInt(document.getElementById('f-gi').value, 10),
+    bw_auto: isBwAuto,
+    bw_mhz: isBwAuto ? (bwHintOverride || 0) : selBw,
+    fec_rate: isBwAuto ? undefined : document.getElementById('f-fec').value,
+    gi_sel: isBwAuto ? undefined : parseInt(document.getElementById('f-gi').value, 10),
     rf_port: parseInt(document.getElementById('f-rx-port')?.value, 10) || 1,
     pilot_smooth: parseInt(document.getElementById('f-pilot-smooth')?.value, 10) || 1,
     gain_mode: document.getElementById('f-gmode').value,
@@ -1425,7 +1495,7 @@ async function pollStatus() {
     const isNtscMode = (s.rx_mode === 'ntsc_am' || s.rx_mode === 'ntsc_fm');
     const isT2Mode = (s.rx_mode === 'dvbt2' || !!(s.fpga && s.fpga.t2_rx));
     activeRxMode = isNtscMode ? s.rx_mode : (isT2Mode ? 'dvbt2' : 'dvbt');
-    const uiModeVal = isNtscMode ? s.rx_mode : (s.rx_standard || activeRxMode);
+    const uiModeVal = (isNtscMode && !(s.ntsc && s.ntsc.auto_active)) ? s.rx_mode : (s.rx_standard || activeRxMode);
     lastVideoCodec = s.video_codec || '';
     lastAudioCodec = s.audio_codec || '';
     const codecLbl = document.getElementById('lbl-cur-codec');
@@ -1439,13 +1509,36 @@ async function pollStatus() {
         codecLbl.textContent = cStr ? `${stdTag} · ${cStr}` : stdTag;
       }
     }
+    const isHybridCore = !!(s.hybrid_core || s.t2_ok);
+    const hybBadge = document.getElementById('b-hybrid');
+    if (hybBadge) {
+      hybBadge.style.display = isHybridCore ? 'inline-block' : 'none';
+      if (isHybridCore) {
+        const isV2Hyb = (String(s.core_version || '') === '2.0');
+        hybBadge.textContent = (!isV2Hyb && (s.t2_hw_fec || (s.fpga && s.fpga.t2_hw_fec))) ? `HW-FEC DVB-T2 v${s.core_version || '1.0'}` : `HYBRID DVB-T / T2 v${s.core_version || '1.0'}`;
+      }
+    }
+    const rxTitleEl = document.getElementById('rx-page-title');
+    if (rxTitleEl) {
+      rxTitleEl.textContent = isHybridCore ? `Tezuka · Hybrid DVB-T / T2 Receiver v${s.core_version || '1.0'}` : 'Tezuka · DVB-T Receiver';
+    }
+    const vcBadge = document.getElementById('b-vcodec');
+    if (vcBadge) {
+      if (s.ts_locked && lastVideoCodec) {
+        vcBadge.style.display = 'inline-block';
+        vcBadge.textContent = lastVideoCodec === 'H.265' ? 'H.265 / HEVC' : lastVideoCodec;
+        vcBadge.className = 'badge ' + (lastVideoCodec === 'H.265' ? 'warn' : 'ok');
+      } else {
+        vcBadge.style.display = 'none';
+      }
+    }
     const modeSel = document.getElementById('f-rx-mode');
     if (modeSel) {
       const optT2 = modeSel.querySelector('option[value="dvbt2"]');
       if (optT2) {
         const t2ok = (s.t2_ok !== false);
         optT2.disabled = !t2ok;
-        optT2.textContent = t2ok ? 'DVB-T2 Only (2K LDPC · H.264 / H.265)' : 'DVB-T2 Only (Requires FPGA v9.1)';
+        optT2.textContent = t2ok ? 'DVB-T2 Only (2K LDPC · H.264 / H.265)' : 'DVB-T2 Only (Requires Hybrid Core v1.0)';
       }
       if (document.activeElement !== modeSel && modeSel.value !== uiModeVal && [...modeSel.options].some(o => o.value === uiModeVal)) {
         modeSel.value = uiModeVal;
@@ -1472,15 +1565,22 @@ async function pollStatus() {
         if (!carrierOn) {
           stallTicks = 0;
           if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-          if (player) destroyPlayerOnly();
+          if (player || hevcWasmPlayer) destroyPlayerOnly();
           setRxStandbyUi('waiting');
           playerInfo.textContent = isT2Mode ? 'DVB-T2 active — waiting for L1 / TS lock...' : 'No signal — waiting for RF lock...';
-        } else if ((!player && !reconnectTimer) || (!wasCarrierOn && !reconnectTimer)) {
-          stallTicks = 0;
-          startPlayerInternal();
-        }
-        if (carrierOn && lastVideoCodec === 'H.265' && !browserSupportsHevcMse) {
-          playerInfo.textContent = 'HEVC / H.265 stream detected — browser lacks native HEVC MSE (use Tezuka Desktop App or VLC)';
+        } else {
+          const wantHevcWasm = (lastVideoCodec === 'H.265' && (!browserSupportsHevcMse || hevcForceWasm) && typeof window.HevcWasmRxPlayer === 'function');
+          const anyRunning = !!(player || hevcWasmPlayer);
+          if ((!anyRunning && !reconnectTimer) || (!wasCarrierOn && !reconnectTimer)) {
+            stallTicks = 0;
+            startPlayerInternal();
+          } else if (wantHevcWasm && !hevcWasmPlayer && !reconnectTimer) {
+            stallTicks = 0;
+            startPlayerInternal();
+          } else if (!wantHevcWasm && hevcWasmPlayer && lastVideoCodec && lastVideoCodec !== 'H.265' && !reconnectTimer) {
+            stallTicks = 0;
+            startPlayerInternal();
+          }
         }
       }
     }
@@ -1599,7 +1699,7 @@ async function pollStatus() {
         const effBw = isFinite(Number(s.bw_mhz)) && Number(s.bw_mhz) >= 0.5
           ? Number(s.bw_mhz)
           : (((s.fpga && s.fpga.decim3) ? (s.fs_hz / 3.0) : s.fs_hz) * 7.0 / 8000000.0);
-        setSelectedBwMhz(effBw);
+        setSelectedBwMhz(s.bw_auto ? 'auto' : effBw);
         if (s.fec_rate) document.getElementById('f-fec').value = s.fec_rate;
         if (!initializedForm) {
           document.getElementById('f-gmode').value = s.gain_mode || 'slow_attack';
@@ -1649,10 +1749,25 @@ const pollTimer = setInterval(pollStatus, 500);
 // Stall / PTS-wraparound watchdog: if TS is locked & playing but video.currentTime
 // stops advancing for 2.5 s (e.g. looped demo wraparound or RF fade), cleanly reconnect MSE.
 const stallTimer = setInterval(() => {
-  if (pageUnloading || document.hidden || !wantPlay || !player || reconnectTimer || video.paused || !tsLockedNow) {
+  if (pageUnloading || document.hidden || !wantPlay || (!player && !hevcWasmPlayer) || reconnectTimer || !tsLockedNow) {
     stallTicks = 0;
     return;
   }
+  if (hevcWasmPlayer) {
+    const hf = hevcWasmPlayer.frames || 0;
+    if (hf === lastHevcFrames) {
+      const limit = (hf > 0) ? 8 : 16;
+      if (++stallTicks >= limit) {
+        stallTicks = 0;
+        scheduleReconnect('H.265 WASM decoder stalled');
+      }
+    } else {
+      lastHevcFrames = hf;
+      stallTicks = 0;
+    }
+    return;
+  }
+  if (video.paused) { stallTicks = 0; return; }
   const ct = video.currentTime;
   if (Math.abs(ct - lastVideoTime) < 0.01) {
     const limit = (ct > 0) ? 5 : 12; // 2.5s mid-stream stall, or 6s stuck at start

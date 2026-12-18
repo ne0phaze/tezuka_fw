@@ -8,7 +8,7 @@
 //     -> 4-bit quantizer + 1024x24 dual-clock FIFO        (iq_clk -> fec_clk)
 //     -> serializer: v/2 soft pairs per group, one per read (fec_clk)
 //     -> dvbt_rx_depunc      (4-bit depuncturing 1/2 .. 7/8)
-//     -> dvbt_rx_viterbi     (K=7 64-state 4-bit soft Viterbi, TB=128, 2xRAMB36)
+//     -> dvbt_rx_viterbi     (K=7 64-state 4-bit soft Viterbi, TB=64, 2xRAMB36)
 //     -> dvbt_rx_sync_forney (0x47/0xB8 sync + Forney I=12,M=17 + 0xB8 SF sync)
 //     -> dvbt_rx_rs204       (RS(204,188) + DVB-T PRBS + 32-bit 47-word TS pack)
 //     -> 128x32 dual-clock FIFO                            (fec_clk -> iq_clk)

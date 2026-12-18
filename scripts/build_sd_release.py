@@ -133,6 +133,15 @@ SSLEOF
       /usr/bin/dvbt_tx_daemon -p 8089 -f 0x43C40000 -H /root/dvbt-web/tx_standalone.html -t /boot/dvbt/test_pattern.ts >/tmp/dvbt_tx.log 2>&1 </dev/null &
     fi
 
+    # On Maia-free cores (e.g. Hybrid DVB-T / T2 Core v1.0), maia-httpd is not running on :80/:443.
+    # Proxy :80 (HTTP) and :443 (HTTPS) -> 127.0.0.1:8089 so local LAN access always works.
+    if ! pidof maia-httpd >/dev/null 2>&1; then
+      ( echo $$ > /tmp/dvbt_web80.pid; exec socat TCP-LISTEN:80,reuseaddr,fork,nodelay TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay ) >/dev/null 2>&1 </dev/null &
+      if [ -f /mnt/jffs2/maia-httpd.crt ] && [ -f /mnt/jffs2/maia-httpd.key ]; then
+        ( echo $$ > /tmp/dvbt_web443.pid; OPENSSL_CONF=/tmp/dvbt_openssl.cnf exec socat OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay ) >/dev/null 2>&1 </dev/null &
+      fi
+    fi
+
     case "$(tr -d "\\000" < /proc/device-tree/model 2>/dev/null)" in *PlutoSky*) RX_MAGIC=$(devmem 0x43C30004 2>/dev/null) ;; *Pluto*) RX_MAGIC=none ;; *) RX_MAGIC=$(devmem 0x43C30004 2>/dev/null) ;; esac
     if [ "$RX_MAGIC" = "0x44564254" ] && [ -x /usr/bin/dvbt_rx_daemon ]; then
       exec nice -n -10 /usr/bin/dvbt_rx_daemon -D -f 0x43C30000 -g 0 -r 1/2 -w 8088 -W /root/dvbt-web \\
@@ -142,6 +151,7 @@ SSLEOF
 }
 
 stop() {
+  rm -f /tmp/dvbt_web80.pid /tmp/dvbt_web443.pid
   killall -q dvbt_tx_daemon ffmpeg_remux iio_writedev dvbt_rx_daemon iio_readdev dvbt_ssdpd socat 2>/dev/null || true
   SYS=/sys/bus/iio/devices/iio:device0
   if [ -d "$SYS" ]; then
@@ -353,6 +363,11 @@ def build_overlay(root_dir: str, bin_dir: str) -> list:
         ("root/dvbt-web/h264_1slice_worker.js", 0o100644, rd(os.path.join(root_dir, "web", "h264_1slice_worker.js"))),
         ("root/dvbt-web/h264_1slice.js",        0o100644, rd(os.path.join(root_dir, "web", "h264_1slice.js"))),
         ("root/dvbt-web/h264_1slice.wasm",      0o100644, rd(os.path.join(root_dir, "web", "h264_1slice.wasm"))),
+        ("root/dvbt-web/hevc_enc_worker.js",    0o100644, rd(os.path.join(root_dir, "web", "hevc_enc_worker.js"))),
+        ("root/dvbt-web/hevc_enc.wasm",         0o100644, rd(os.path.join(root_dir, "web", "hevc_enc.wasm"))),
+        ("root/dvbt-web/hevc_dec_worker.js",    0o100644, rd(os.path.join(root_dir, "web", "hevc_dec_worker.js"))),
+        ("root/dvbt-web/hevc_dec.wasm",         0o100644, rd(os.path.join(root_dir, "web", "hevc_dec.wasm"))),
+        ("root/dvbt-web/hevc_rx_player.js",     0o100644, rd(os.path.join(root_dir, "web", "hevc_rx_player.js"))),
         ("root/dvbt-web/mp2_enc.wasm",          0o100644, rd(os.path.join(root_dir, "web", "mp2_enc.wasm"))),
         ("root/DVB-T",                  0o040755, b""),
         ("root/DVB-T/index.html",       0o100644, rd(os.path.join(root_dir, "web", "index.html"))),
@@ -363,6 +378,11 @@ def build_overlay(root_dir: str, bin_dir: str) -> list:
         ("root/DVB-T/h264_1slice_worker.js", 0o100644, rd(os.path.join(root_dir, "web", "h264_1slice_worker.js"))),
         ("root/DVB-T/h264_1slice.js",        0o100644, rd(os.path.join(root_dir, "web", "h264_1slice.js"))),
         ("root/DVB-T/h264_1slice.wasm",      0o100644, rd(os.path.join(root_dir, "web", "h264_1slice.wasm"))),
+        ("root/DVB-T/hevc_enc_worker.js",    0o100644, rd(os.path.join(root_dir, "web", "hevc_enc_worker.js"))),
+        ("root/DVB-T/hevc_enc.wasm",         0o100644, rd(os.path.join(root_dir, "web", "hevc_enc.wasm"))),
+        ("root/DVB-T/hevc_dec_worker.js",    0o100644, rd(os.path.join(root_dir, "web", "hevc_dec_worker.js"))),
+        ("root/DVB-T/hevc_dec.wasm",         0o100644, rd(os.path.join(root_dir, "web", "hevc_dec.wasm"))),
+        ("root/DVB-T/hevc_rx_player.js",     0o100644, rd(os.path.join(root_dir, "web", "hevc_rx_player.js"))),
         ("root/DVB-T/mp2_enc.wasm",          0o100644, rd(os.path.join(root_dir, "web", "mp2_enc.wasm"))),
     ]
     return overlay
@@ -412,7 +432,7 @@ def main() -> int:
     rel_dir = os.path.join(root_dir, "firmware")
 
     bitstream_name = "system_top_v9_1_plutoskyr2.bin" if board == "plutoskyr2" else "system_top_v9_1.bin"
-    fpga_util_name = "fpga_util_v9_1_plutoskyr2.json" if board == "plutoskyr2" else "fpga_util_v9_1.json"
+    fpga_util_name = "fpga_util_v9_1_plutoskyr2.json" if board == "plutoskyr2" else "fpga_util.json"
 
     for req in [
         os.path.join(upstream_dir, "sdimg", "uramdisk.image.xz"),
@@ -435,7 +455,7 @@ def main() -> int:
 
 
 def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, stage: str,
-                  bitstream_name: str = "system_top_v9_1.bin", fpga_util_name: str = "fpga_util_v9_1.json",
+                  bitstream_name: str = "system_top_v9_1.bin", fpga_util_name: str = "fpga_util.json",
                   presets_file: str = None) -> int:
     pkg_name = os.path.splitext(os.path.basename(out_zip))[0]
     pkg_root = os.path.join(stage, pkg_name)
@@ -473,11 +493,122 @@ def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, 
     # the Initial Station Setup wizard asking for the club member's callsign and generates a unique random CSPRNG OBS RTMP stream key!
     sd_dvbt = os.path.join(pkg_root, "sdimg", "dvbt")
     os.makedirs(sd_dvbt, exist_ok=True)
-    for tc in ("test_pattern.ts", "test_smpte.ts", "test_motion.ts"):
-        shutil.copy2(os.path.join(rel_dir, "test_cards", tc), os.path.join(sd_dvbt, tc))
+    for tc in ("test_pattern.ts", "test_smpte.ts", "test_motion.ts", "test_hevc.ts"):
+        tc_src = os.path.join(rel_dir, "test_cards", tc)
+        if os.path.exists(tc_src):
+            shutil.copy2(tc_src, os.path.join(sd_dvbt, tc))
     fpga_util = os.path.join(rel_dir, fpga_util_name)
     if os.path.exists(fpga_util):
         shutil.copy2(fpga_util, os.path.join(sd_dvbt, "fpga_util.json"))
+    # Pre-seed Hybrid DVB-T / DVB-T2 Core v1.0 plugin under sdimg/dvbt/cores/ for 1-click hot-swap
+    hyb_bin_name = "system_top_v9_1_dvbt2_plutoskyr2.bin" if "plutoskyr2" in bitstream_name else "system_top_v9_1_dvbt2.bin"
+    hyb_util_name = "fpga_util_v9_1_dvbt2_plutoskyr2.json" if "plutoskyr2" in bitstream_name else "fpga_util_v9_1_dvbt2.json"
+    hyb_bin = os.path.join(rel_dir, hyb_bin_name)
+    if os.path.exists(hyb_bin):
+        sd_cores = os.path.join(sd_dvbt, "cores")
+        os.makedirs(sd_cores, exist_ok=True)
+        shutil.copy2(hyb_bin, os.path.join(sd_cores, "tezuka_dvbt2.bin"))
+        hyb_util = os.path.join(rel_dir, hyb_util_name)
+        if os.path.exists(hyb_util):
+            shutil.copy2(hyb_util, os.path.join(sd_cores, "tezuka_dvbt2_util.json"))
+        with open(os.path.join(sd_cores, "tezuka_dvbt2.json"), "w", encoding="utf-8") as cf:
+            cf.write(
+                '{\n'
+                '  "id": "tezuka_dvbt2",\n'
+                '  "name": "Tezuka Hybrid DVB-T / DVB-T2 Core v1.0",\n'
+                '  "version": "1.0",\n'
+                '  "hybrid": true,\n'
+                '  "description": "Hybrid Combined DVB-T + DVB-T2 (2K Short LDPC, P1 Auto-Detect, H.264 / H.265 HEVC, 7 GIs, Analog NTSC) — Maia-Free",\n'
+                '  "bin": "/boot/dvbt/cores/tezuka_dvbt2.bin",\n'
+                '  "util": "/boot/dvbt/cores/tezuka_dvbt2_util.json",\n'
+                '  "rx_modes": ["dvbt", "dvbt2", "ntsc_am", "ntsc_fm"],\n'
+                '  "tx_modes": ["dvbt", "dvbt2"],\n'
+                '  "maia": false,\n'
+                '  "dvbt_rx_axi": true,\n'
+                '  "dvbt_tx_axi": true\n'
+                '}\n'
+            )
+    hw_t2_bin_name = "system_top_v10_dvbt2_hwfec_plutoskyr2.bin" if "plutoskyr2" in bitstream_name else "system_top_v10_dvbt2_hwfec.bin"
+    hw_t2_util_name = "fpga_util_v10_dvbt2_hwfec_plutoskyr2.json" if "plutoskyr2" in bitstream_name else "fpga_util_v10_dvbt2_hwfec.json"
+    hw_t2_bin = os.path.join(rel_dir, hw_t2_bin_name)
+    if os.path.exists(hw_t2_bin):
+        sd_cores = os.path.join(sd_dvbt, "cores")
+        os.makedirs(sd_cores, exist_ok=True)
+        shutil.copy2(hw_t2_bin, os.path.join(sd_cores, "tezuka_dvbt2_hw.bin"))
+        hw_t2_util = os.path.join(rel_dir, hw_t2_util_name)
+        if os.path.exists(hw_t2_util):
+            shutil.copy2(hw_t2_util, os.path.join(sd_cores, "tezuka_dvbt2_hw_util.json"))
+        with open(os.path.join(sd_cores, "tezuka_dvbt2_hw.json"), "w", encoding="utf-8") as cf:
+            cf.write(
+                '{\n'
+                '  "id": "tezuka_dvbt2_hw",\n'
+                '  "name": "Tezuka Dedicated HW-FEC DVB-T2 Core v1.0",\n'
+                '  "version": "1.0",\n'
+                '  "hybrid": false,\n'
+                '  "description": "100% FPGA Hardware-FEC DVB-T2 2K TX & RX (QPSK/16/64/256-QAM, 1-6 MHz, P=30 QC-LDPC + GF(2^14) BCH, <5% ARM CPU) — Maia-Free",\n'
+                '  "bin": "/boot/dvbt/cores/tezuka_dvbt2_hw.bin",\n'
+                '  "util": "/boot/dvbt/cores/tezuka_dvbt2_hw_util.json",\n'
+                '  "rx_modes": ["dvbt2", "ntsc_am", "ntsc_fm"],\n'
+                '  "tx_modes": ["dvbt2", "dvbt"],\n'
+                '  "maia": false,\n'
+                '  "dvbt_rx_axi": true,\n'
+                '  "dvbt_tx_axi": true\n'
+                '}\n'
+            )
+    hyb2_bin_name = "system_top_v2_hybrid_plutoskyr2.bin" if "plutoskyr2" in bitstream_name else "system_top_v2_hybrid.bin"
+    hyb2_util_name = "fpga_util_v2_hybrid_plutoskyr2.json" if "plutoskyr2" in bitstream_name else "fpga_util_v2_hybrid.json"
+    hyb2_bin = os.path.join(rel_dir, hyb2_bin_name)
+    if os.path.exists(hyb2_bin):
+        sd_cores = os.path.join(sd_dvbt, "cores")
+        os.makedirs(sd_cores, exist_ok=True)
+        shutil.copy2(hyb2_bin, os.path.join(sd_cores, "tezuka_hybrid_v2.bin"))
+        hyb2_util = os.path.join(rel_dir, hyb2_util_name)
+        if os.path.exists(hyb2_util):
+            shutil.copy2(hyb2_util, os.path.join(sd_cores, "tezuka_hybrid_v2_util.json"))
+        with open(os.path.join(sd_cores, "tezuka_hybrid_v2.json"), "w", encoding="utf-8") as cf:
+            cf.write(
+                '{\n'
+                '  "id": "tezuka_hybrid_v2",\n'
+                '  "name": "Tezuka Hybrid DVB-T / DVB-T2 Core v2.0 (HW-FEC RX)",\n'
+                '  "version": "2.0",\n'
+                '  "hybrid": true,\n'
+                '  "description": "All-in-one core: 100% HW-FEC DVB-T + DVB-T2 RX (1-6 MHz, P1 auto-switch) + Analog NTSC RX + 100% HW-FEC DVB-T TX (1-8 MHz) & Hybrid DVB-T2 TX",\n'
+                '  "bin": "/boot/dvbt/cores/tezuka_hybrid_v2.bin",\n'
+                '  "util": "/boot/dvbt/cores/tezuka_hybrid_v2_util.json",\n'
+                '  "rx_modes": ["dvbt", "dvbt2", "ntsc_am", "ntsc_fm"],\n'
+                '  "tx_modes": ["dvbt", "dvbt2"],\n'
+                '  "maia": false,\n'
+                '  "dvbt_rx_axi": true,\n'
+                '  "dvbt_tx_axi": true\n'
+                '}\n'
+            )
+    uni_bin_name = "system_top_v1_unified_plutoskyr2.bin" if "plutoskyr2" in bitstream_name else "system_top_v1_unified.bin"
+    uni_util_name = "fpga_util_v1_unified_plutoskyr2.json" if "plutoskyr2" in bitstream_name else "fpga_util_v1_unified.json"
+    uni_bin = os.path.join(rel_dir, uni_bin_name)
+    if os.path.exists(uni_bin):
+        sd_cores = os.path.join(sd_dvbt, "cores")
+        os.makedirs(sd_cores, exist_ok=True)
+        shutil.copy2(uni_bin, os.path.join(sd_cores, "tezuka_unified.bin"))
+        uni_util = os.path.join(rel_dir, uni_util_name)
+        if os.path.exists(uni_util):
+            shutil.copy2(uni_util, os.path.join(sd_cores, "tezuka_unified_util.json"))
+        with open(os.path.join(sd_cores, "tezuka_unified.json"), "w", encoding="utf-8") as cf:
+            cf.write(
+                '{\n'
+                '  "id": "tezuka_unified",\n'
+                '  "name": "Unified 100% HW-FEC DVB-T + DVB-T2 Core v1.0",\n'
+                '  "version": "1.0",\n'
+                '  "hybrid": true,\n'
+                '  "description": "100% FPGA HW-FEC DVB-T TX/RX + 100% FPGA HW-FEC DVB-T2 TX/RX (QPSK/16/64/256-QAM, P=30 QC-LDPC + BCH, P1 auto-switch) + Analog NTSC TX/RX + 10 MHz GPSDO — Maia-Free",\n'
+                '  "bin": "/boot/dvbt/cores/tezuka_unified.bin",\n'
+                '  "util": "/boot/dvbt/cores/tezuka_unified_util.json",\n'
+                '  "rx_modes": ["dvbt", "dvbt2", "ntsc_am", "ntsc_fm"],\n'
+                '  "tx_modes": ["dvbt", "dvbt2", "ntsc_am", "ntsc_fm"],\n'
+                '  "maia": false,\n'
+                '  "dvbt_rx_axi": true,\n'
+                '  "dvbt_tx_axi": true\n'
+                '}\n'
+            )
     if presets_file:
         import json
         with open(presets_file, "r", encoding="utf-8") as pf:
