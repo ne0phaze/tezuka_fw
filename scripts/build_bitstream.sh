@@ -53,7 +53,6 @@ REQUIRED_VIVADO_VERSION="${REQUIRED_VIVADO_VERSION:-2023.2}"
 if [ -z "${VIVADO_BIN:-}" ] && ! command -v vivado >/dev/null 2>&1; then
     for d in /c/Xilinx/Vivado/$REQUIRED_VIVADO_VERSION/bin \
              /tools/Xilinx/Vivado/$REQUIRED_VIVADO_VERSION/bin \
-             /runner-work/Xilinx/Vivado/$REQUIRED_VIVADO_VERSION/bin \
              /opt/Xilinx/Vivado/$REQUIRED_VIVADO_VERSION/bin; do
         [ -d "$d" ] && { VIVADO_BIN="$d"; break; }
     done
