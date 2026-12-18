@@ -1,9 +1,9 @@
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use crate::cam_ctrl::{
     self, c_str_from_bytes, ioctl, ViscaCfg, V4L2_CAP_DEVICE_CAPS, V4L2_CAP_VIDEO_CAPTURE,
     V4L2_PIX_FMT_MJPEG, VIDIOC_ENUM_FMT, VIDIOC_QUERYCAP,
 };
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 use crate::cam_ctrl::{self, ViscaCfg};
 use crate::json::Json;
 #[cfg(windows)]
@@ -11,16 +11,22 @@ use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::env;
 use std::fs::{self, OpenOptions};
+#[cfg(windows)]
+use std::io::Seek;
+#[cfg(windows)]
+use std::io::SeekFrom;
 use std::io::{Read, Write};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
-#[cfg(unix)]
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -69,7 +75,7 @@ struct Tm {
     tm_zone: *const u8,
 }
 
-fn hide_console(cmd: &mut Command) -> &mut Command {
+pub fn hide_console(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -160,6 +166,130 @@ fn encode_optical_bar() -> String {
     out
 }
 
+fn decode_optical_bar_rgb24(rgb: &[u8], w: usize, h: usize) -> Option<i64> {
+    if rgb.len() < w * h * 3 || w < 64 || h < 48 {
+        return None;
+    }
+    let y_lim = h.min(88);
+    let mut c_sum_y = 0.0f64;
+    let mut c_cnt = 0usize;
+    let mut c_max_x = 0usize;
+    let mut m_sum_y = 0.0f64;
+    let mut m_cnt = 0usize;
+    let mut m_min_x = w;
+
+    for y in 0..y_lim {
+        let row = y * w * 3;
+        for x in 0..w {
+            let i = row + x * 3;
+            let r = rgb[i] as i32;
+            let g = rgb[i + 1] as i32;
+            let b = rgb[i + 2] as i32;
+            if g > 145 && b > 145 && (g - r) > 65 && (b - r) > 65 {
+                c_sum_y += y as f64;
+                c_cnt += 1;
+                if x > c_max_x {
+                    c_max_x = x;
+                }
+            } else if r > 145 && b > 145 && (r - g) > 65 && (b - g) > 65 {
+                m_sum_y += y as f64;
+                m_cnt += 1;
+                if x < m_min_x {
+                    m_min_x = x;
+                }
+            }
+        }
+    }
+    if c_cnt < 3 || m_cnt < 3 {
+        return None;
+    }
+    let cy = c_sum_y / (c_cnt as f64);
+    let my = m_sum_y / (m_cnt as f64);
+    if (cy - my).abs() > 10.0 {
+        return None;
+    }
+    let x_l = c_max_x + 1;
+    let x_r = m_min_x.saturating_sub(1);
+    if x_r <= x_l || (x_r - x_l) < 28 {
+        return None;
+    }
+    let mid_y = ((cy + my) * 0.5).round() as isize;
+    let span = (x_r - x_l) as f64;
+    let mut lumas = [0.0f64; 18];
+    let mut lo = 255.0f64;
+    let mut hi = 0.0f64;
+    for b_idx in 0..18 {
+        let bx = ((x_l as f64) + (((b_idx as f64) + 0.5) / 18.0) * span).round() as isize;
+        let mut sum = 0.0f64;
+        let mut n = 0usize;
+        for dy in -1..=1 {
+            let py = mid_y + dy;
+            if py < 0 || (py as usize) >= h {
+                continue;
+            }
+            for dx in -1..=1 {
+                let px = bx + dx;
+                if px < 0 || (px as usize) >= w {
+                    continue;
+                }
+                let i = ((py as usize) * w + (px as usize)) * 3;
+                let r = rgb[i] as f64;
+                let g = rgb[i + 1] as f64;
+                let b = rgb[i + 2] as f64;
+                sum += 0.299 * r + 0.587 * g + 0.114 * b;
+                n += 1;
+            }
+        }
+        let l = if n > 0 { sum / (n as f64) } else { 0.0 };
+        lumas[b_idx] = l;
+        if l < lo { lo = l; }
+        if l > hi { hi = l; }
+    }
+    if (hi - lo) < 42.0 {
+        return None;
+    }
+    let thr = (hi + lo) * 0.5;
+    let mut bits18: u32 = 0;
+    for &l in &lumas {
+        bits18 = (bits18 << 1) | if l >= thr { 1 } else { 0 };
+    }
+    let t10 = (bits18 >> 4) & 0x3FFF;
+    let chk = bits18 & 0xF;
+    let exp = ((t10 ^ (t10 >> 4) ^ (t10 >> 8) ^ (t10 >> 12)) ^ 0x5) & 0xF;
+    if chk != exp {
+        return None;
+    }
+    let now10 = ((unix_ms() / 10) as u32) & 0x3FFF;
+    let delta_ms = (((now10 + 0x4000 - t10) & 0x3FFF) as i64) * 10;
+    if (50..=60000).contains(&delta_ms) {
+        Some(delta_ms)
+    } else {
+        None
+    }
+}
+
+fn count_green_ping_rgb24(rgb: &[u8], w: usize, h: usize) -> i32 {
+    if rgb.len() < w * h * 3 || w < 64 || h < 48 {
+        return 0;
+    }
+    let x0 = (w * 46) / 100;
+    let y0 = (h * 22) / 100;
+    let mut hits = 0i32;
+    for y in y0..h {
+        let row = y * w * 3;
+        for x in x0..w {
+            let i = row + x * 3;
+            let r = rgb[i] as i32;
+            let g = rgb[i + 1] as i32;
+            let b = rgb[i + 2] as i32;
+            if g > 165 && (g - r) > 65 && (g - b) > 65 {
+                hits += 1;
+            }
+        }
+    }
+    hits
+}
+
 fn ensure_barcode_font(path: &str) {
     let bytes = crate::barcode_font::BARCODE_TTF;
     if let Ok(existing) = fs::read(path) {
@@ -237,6 +367,57 @@ fn scrub_private_text(mut s: String, sdr_ip: &str, visca_host: &str, sdr_user: &
     s
 }
 
+pub fn default_pair_device_name() -> String {
+    #[allow(unused_mut)]
+    let mut raw = env::var("COMPUTERNAME")
+        .or_else(|_| env::var("HOSTNAME"))
+        .ok()
+        .or_else(|| fs::read_to_string("/etc/hostname").ok())
+        .unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    if raw.trim().is_empty() {
+        if let Ok(out) = Command::new("scutil").args(["--get", "ComputerName"]).output() {
+            if out.status.success() {
+                raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            }
+        }
+        if raw.trim().is_empty() {
+            if let Ok(out) = Command::new("hostname").arg("-s").output() {
+                if out.status.success() {
+                    raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                }
+            }
+        }
+    }
+    let host: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.' || *c == ' ')
+        .take(28)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if host.is_empty() {
+        "dvbt-cam".to_string()
+    } else {
+        format!("dvbt-cam ({})", host)
+    }
+}
+
+pub fn sanitize_pair_name(raw: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| *c >= ' ' && *c <= '~')
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        default_pair_device_name()
+    } else {
+        clean
+    }
+}
+
 pub fn is_safe_host(h: &str) -> bool {
     if h.is_empty() || h.len() > 128 {
         return false;
@@ -263,13 +444,13 @@ pub fn normalize_bw_mhz(bw: f64) -> f64 {
 
 pub fn normalize_fec_rate(fec: &str) -> String {
     match fec.trim() {
-        "1/2" | "2/3" | "3/4" | "5/6" | "7/8" => fec.trim().to_string(),
+        "1/2" | "3/5" | "2/3" | "3/4" | "4/5" | "5/6" | "7/8" => fec.trim().to_string(),
         _ => "2/3".to_string(),
     }
 }
 
 pub fn normalize_gi_sel(gi: i32) -> i32 {
-    if (0..=3).contains(&gi) { gi } else { 0 }
+    if (0..=6).contains(&gi) { gi } else { 0 }
 }
 
 pub fn normalize_modulation(mod_s: &str) -> String {
@@ -281,8 +462,82 @@ pub fn normalize_modulation(mod_s: &str) -> String {
     match s.as_str() {
         "16QAM" | "1" => "16QAM".to_string(),
         "64QAM" | "2" => "64QAM".to_string(),
+        "256QAM" | "3" => "256QAM".to_string(),
         _ => "QPSK".to_string(),
     }
+}
+
+pub fn normalize_tx_standard(std_s: &str) -> String {
+    let s = std_s.trim();
+    if s.eq_ignore_ascii_case("dvbt2") {
+        "dvbt2".to_string()
+    } else if s.eq_ignore_ascii_case("ntsc_am") || s.eq_ignore_ascii_case("ntsc-am") || s.eq_ignore_ascii_case("ntsc") {
+        "ntsc_am".to_string()
+    } else if s.eq_ignore_ascii_case("ntsc_fm") || s.eq_ignore_ascii_case("ntsc-fm") {
+        "ntsc_fm".to_string()
+    } else {
+        "dvbt".to_string()
+    }
+}
+
+pub fn dvbt2_muxrate_bps(bw_mhz: f64, fec: &str, gi_sel: i32, mod_s: &str, pp: i32) -> i32 {
+    let bw = normalize_bw_mhz(bw_mhz);
+    let fr = normalize_fec_rate(fec);
+    let k_bch: f64 = match fr.as_str() {
+        "1/2" => 7032.0,
+        "3/5" => 9552.0,
+        "2/3" => 10632.0,
+        "3/4" => 11712.0,
+        "4/5" => 12432.0,
+        "5/6" => 13152.0,
+        _ => 10632.0,
+    };
+    let m = normalize_modulation(mod_s);
+    let bps: f64 = match m.as_str() {
+        "256QAM" => 8.0,
+        "64QAM" => 6.0,
+        "16QAM" => 4.0,
+        _ => 2.0,
+    };
+    let gi = normalize_gi_sel(gi_sel) as usize;
+    let gi_samps = [64, 128, 256, 512, 16, 152, 304][gi];
+    let auto_pp = [7, 4, 2, 1, 7, 4, 2][gi];
+    let use_pp = if (1..=7).contains(&pp) { pp as usize } else { auto_pp };
+    let pp_tbl: [(i32, i32, i32, bool); 8] = [
+        (0, 0, 0, false),
+        (4, 1522, 1136, true),
+        (2, 1532, 1420, true),
+        (4, 1596, 1420, true),
+        (2, 1602, 1562, true),
+        (4, 1632, 1562, true),
+        (2, 1668, 1668, false),
+        (4, 1646, 1632, true),
+    ];
+    let (dy, cd, fc, has_fc) = pp_tbl[use_pp];
+    let fs = bw * (8000000.0 / 7.0);
+    let n_cells_fec = (16200.0 / bps) as i32;
+    let sym_sec = (2048.0 + gi_samps as f64) / fs;
+    let target_l = ((0.085 / sym_sec).round() as i32 - 8).clamp(32, 200);
+    let mut best_l = target_l;
+    let mut best_n = 2;
+    let mut best_score = -1.0e9_f64;
+    let mut l = 28;
+    while l <= 216 {
+        let dc = if has_fc { (l - 1) * cd + fc } else { l * cd };
+        let tot = 6352 + dc;
+        let nf = tot / n_cells_fec;
+        if (2..=128).contains(&nf) {
+            let score = (nf * n_cells_fec) as f64 / (tot as f64) - 0.00015 * ((l - target_l).abs() as f64);
+            if score > best_score {
+                best_score = score;
+                best_l = l;
+                best_n = nf;
+            }
+        }
+        l += dy;
+    }
+    let frame_sec = (2048.0 + ((8 + best_l) * (2048 + gi_samps)) as f64) / fs;
+    (((best_n as f64) * (k_bch - 80.0)) / frame_sec).round() as i32
 }
 
 pub fn dvbt_muxrate_bps(bw_mhz: f64, fec: &str, gi_sel: i32, mod_s: &str) -> i32 {
@@ -297,7 +552,7 @@ pub fn dvbt_muxrate_bps(bw_mhz: f64, fec: &str, gi_sel: i32, mod_s: &str) -> i32
         _ => (2.0, 3.0),
     };
     let gi_dens = [32.0, 16.0, 8.0, 4.0];
-    let gden = gi_dens[normalize_gi_sel(gi_sel) as usize];
+    let gden = gi_dens[(normalize_gi_sel(gi_sel) & 3) as usize];
     let m = normalize_modulation(mod_s);
     let bits = match m.as_str() {
         "64QAM" => 6.0,
@@ -431,6 +686,8 @@ pub struct AppConfig {
     pub sdr_token: String,
     pub sdr_user: String,
     pub sdr_pass: String,
+    pub sdr_auth_mode: String,
+    pub sdr_pair_name: String,
     pub video_dev: String,
     pub audio_dev: String,
     pub width: i32,
@@ -442,6 +699,8 @@ pub struct AppConfig {
     pub fec_rate: String,
     pub gi_sel: i32,
     pub modulation: String,
+    pub tx_standard: String,
+    pub t2_pp: i32,
     pub tx_freq_mhz: f64,
     pub tx_rf_port: i32,
     pub rx_rf_port: i32,
@@ -449,6 +708,7 @@ pub struct AppConfig {
     pub vbitrate_kbps: i32,
     pub abitrate_kbps: i32,
     pub audio_codec: String,
+    pub video_codec: String,
     pub audio_denoise: bool,
     pub audio_dynrange: bool,
     pub arm_sdr_tx: bool,
@@ -463,6 +723,7 @@ pub struct AppConfig {
     pub pip_mode: String,
     pub pip_size_pct: i32,
     pub pip_swap: bool,
+    pub fx_active: bool,
     pub tx_presets: Vec<TxPreset>,
     pub visca: ViscaCfg,
 }
@@ -474,6 +735,8 @@ impl Default for AppConfig {
             sdr_token: String::new(),
             sdr_user: String::new(),
             sdr_pass: String::new(),
+            sdr_auth_mode: String::new(),
+            sdr_pair_name: default_pair_device_name(),
             video_dev: String::new(),
             audio_dev: String::new(),
             width: 1920,
@@ -485,13 +748,16 @@ impl Default for AppConfig {
             fec_rate: "2/3".to_string(),
             gi_sel: 0,
             modulation: "QPSK".to_string(),
-            tx_freq_mhz: 0.0,
+            tx_standard: "dvbt".to_string(),
+            t2_pp: 0,
+            tx_freq_mhz: 434.0,
             tx_rf_port: 1,
             rx_rf_port: 1,
             transport: "udp".to_string(),
             vbitrate_kbps: 1350,
             abitrate_kbps: 192,
             audio_codec: "aac".to_string(),
+            video_codec: "h264".to_string(),
             audio_denoise: false,
             audio_dynrange: false,
             arm_sdr_tx: true,
@@ -506,6 +772,7 @@ impl Default for AppConfig {
             pip_mode: "bottom_right".to_string(),
             pip_size_pct: 28,
             pip_swap: false,
+            fx_active: false,
             tx_presets: Vec::new(),
             visca: ViscaCfg::default(),
         }
@@ -515,9 +782,18 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn normalize(&mut self) {
         self.bw_mhz = normalize_bw_mhz(self.bw_mhz);
+        self.tx_standard = normalize_tx_standard(&self.tx_standard);
+        self.t2_pp = if (0..=7).contains(&self.t2_pp) { self.t2_pp } else { 0 };
         self.fec_rate = normalize_fec_rate(&self.fec_rate);
         self.gi_sel = normalize_gi_sel(self.gi_sel);
         self.modulation = normalize_modulation(&self.modulation);
+        if self.tx_standard == "dvbt" {
+            if self.modulation == "256QAM" { self.modulation = "64QAM".to_string(); }
+            if self.fec_rate == "3/5" || self.fec_rate == "4/5" { self.fec_rate = "2/3".to_string(); }
+            if self.gi_sel > 3 { self.gi_sel = 0; }
+        } else if self.fec_rate == "7/8" {
+            self.fec_rate = "5/6".to_string();
+        }
         if self.width < 160 || self.width > 3840 { self.width = 1920; }
         if self.height < 120 || self.height > 2160 { self.height = 1080; }
         self.fps = match self.fps.trim() {
@@ -528,17 +804,25 @@ impl AppConfig {
         if self.encoder.is_empty() { self.encoder = "auto".to_string(); }
         if self.transport != "tcp" { self.transport = "udp".to_string(); }
         if !self.tx_freq_mhz.is_finite() || self.tx_freq_mhz < 70.0 || self.tx_freq_mhz > 6000.0 {
-            self.tx_freq_mhz = 0.0;
+            self.tx_freq_mhz = 434.0;
         }
         if !self.sdr_token.bytes().all(|b| b >= 0x21 && b <= 0x7E) || self.sdr_token.len() > 256 {
             self.sdr_token.clear();
         }
+        self.sdr_auth_mode = match self.sdr_auth_mode.trim() {
+            "paired" => if self.sdr_token.is_empty() { String::new() } else { "paired".to_string() },
+            "session" => "session".to_string(),
+            _ => String::new(),
+        };
+        self.sdr_pair_name = sanitize_pair_name(&self.sdr_pair_name);
         if self.tx_rf_port != 2 { self.tx_rf_port = 1; }
         if self.rx_rf_port != 2 { self.rx_rf_port = 1; }
         if self.vbitrate_kbps < 250 || self.vbitrate_kbps > 24000 { self.vbitrate_kbps = 1350; }
         if self.abitrate_kbps < 32 || self.abitrate_kbps > 320 { self.abitrate_kbps = 192; }
         let ac = self.audio_codec.trim().to_ascii_lowercase();
         self.audio_codec = if ac == "mp2" || ac == "mpeg2" { "mp2".to_string() } else { "aac".to_string() };
+        let vc = self.video_codec.trim().to_ascii_lowercase();
+        self.video_codec = if vc == "h265" || vc == "hevc" { "h265".to_string() } else { "h264".to_string() };
         if self.preview_pct != 0 && (self.preview_pct < 15 || self.preview_pct > 72) { self.preview_pct = 0; }
         if self.input_mode != "slideshow" && self.input_mode != "screen" && self.input_mode != "testcard" {
             self.input_mode = "camera".to_string();
@@ -561,6 +845,8 @@ impl AppConfig {
         if allow_auth && j.has("sdr_token") { self.sdr_token = j.get("sdr_token").as_str(""); }
         if allow_auth && j.has("sdr_user") { self.sdr_user = j.get("sdr_user").as_str(""); }
         if allow_auth && j.has("sdr_pass") { self.sdr_pass = j.get("sdr_pass").as_str(""); }
+        if allow_auth && j.has("sdr_auth_mode") { self.sdr_auth_mode = j.get("sdr_auth_mode").as_str(""); }
+        if j.has("sdr_pair_name") { self.sdr_pair_name = j.get("sdr_pair_name").as_str(""); }
         if j.has("video_dev") { self.video_dev = j.get("video_dev").as_str(""); }
         if j.has("audio_dev") { self.audio_dev = j.get("audio_dev").as_str(""); }
         if j.has("width") { self.width = j.get("width").as_int(self.width as i64) as i32; }
@@ -572,6 +858,9 @@ impl AppConfig {
         if j.has("fec_rate") { self.fec_rate = j.get("fec_rate").as_str(&self.fec_rate); }
         if j.has("gi_sel") { self.gi_sel = j.get("gi_sel").as_int(self.gi_sel as i64) as i32; }
         if j.has("modulation") { self.modulation = j.get("modulation").as_str(&self.modulation); }
+        if j.has("tx_standard") { self.tx_standard = j.get("tx_standard").as_str(&self.tx_standard); }
+        if j.has("standard") { self.tx_standard = j.get("standard").as_str(&self.tx_standard); }
+        if j.has("t2_pp") { self.t2_pp = j.get("t2_pp").as_int(self.t2_pp as i64) as i32; }
         if j.has("tx_freq_mhz") { self.tx_freq_mhz = j.get("tx_freq_mhz").as_num(self.tx_freq_mhz); }
         if j.has("tx_rf_port") { self.tx_rf_port = j.get("tx_rf_port").as_int(self.tx_rf_port as i64) as i32; }
         if j.has("rx_rf_port") { self.rx_rf_port = j.get("rx_rf_port").as_int(self.rx_rf_port as i64) as i32; }
@@ -579,6 +868,7 @@ impl AppConfig {
         if j.has("vbitrate_kbps") { self.vbitrate_kbps = j.get("vbitrate_kbps").as_int(self.vbitrate_kbps as i64) as i32; }
         if j.has("abitrate_kbps") { self.abitrate_kbps = j.get("abitrate_kbps").as_int(self.abitrate_kbps as i64) as i32; }
         if j.has("audio_codec") { self.audio_codec = j.get("audio_codec").as_str(&self.audio_codec); }
+        if j.has("video_codec") { self.video_codec = j.get("video_codec").as_str(&self.video_codec); }
         if j.has("audio_denoise") { self.audio_denoise = j.get("audio_denoise").as_bool(self.audio_denoise); }
         if j.has("audio_dynrange") { self.audio_dynrange = j.get("audio_dynrange").as_bool(self.audio_dynrange); }
         if j.has("arm_sdr_tx") { self.arm_sdr_tx = j.get("arm_sdr_tx").as_bool(self.arm_sdr_tx); }
@@ -593,6 +883,7 @@ impl AppConfig {
         if j.has("pip_mode") { self.pip_mode = j.get("pip_mode").as_str(&self.pip_mode); }
         if j.has("pip_size_pct") { self.pip_size_pct = j.get("pip_size_pct").as_int(self.pip_size_pct as i64) as i32; }
         if j.has("pip_swap") { self.pip_swap = j.get("pip_swap").as_bool(self.pip_swap); }
+        if j.has("fx_active") { self.fx_active = j.get("fx_active").as_bool(self.fx_active); }
         if j.has("tx_presets") { self.tx_presets = sanitize_presets_json(j.get("tx_presets")); }
         if j.has("visca") && j.get("visca").is_obj() {
             let vj = j.get("visca");
@@ -616,6 +907,8 @@ impl AppConfig {
         j.set("has_sdr_token", !self.sdr_token.is_empty());
         j.set("has_saved_auth", !self.sdr_pass.is_empty());
         j.set("sdr_user", self.sdr_user.as_str());
+        j.set("sdr_auth_mode", self.sdr_auth_mode.as_str());
+        j.set("sdr_pair_name", self.sdr_pair_name.as_str());
         j.set("video_dev", self.video_dev.as_str());
         j.set("audio_dev", self.audio_dev.as_str());
         j.set("width", self.width);
@@ -627,6 +920,8 @@ impl AppConfig {
         j.set("fec_rate", self.fec_rate.as_str());
         j.set("gi_sel", self.gi_sel);
         j.set("modulation", self.modulation.as_str());
+        j.set("tx_standard", self.tx_standard.as_str());
+        j.set("t2_pp", self.t2_pp);
         j.set("tx_freq_mhz", self.tx_freq_mhz);
         j.set("tx_rf_port", self.tx_rf_port);
         j.set("rx_rf_port", self.rx_rf_port);
@@ -634,6 +929,7 @@ impl AppConfig {
         j.set("vbitrate_kbps", self.vbitrate_kbps);
         j.set("abitrate_kbps", self.abitrate_kbps);
         j.set("audio_codec", self.audio_codec.as_str());
+        j.set("video_codec", self.video_codec.as_str());
         j.set("audio_denoise", self.audio_denoise);
         j.set("audio_dynrange", self.audio_dynrange);
         j.set("arm_sdr_tx", self.arm_sdr_tx);
@@ -648,6 +944,7 @@ impl AppConfig {
         j.set("pip_mode", self.pip_mode.as_str());
         j.set("pip_size_pct", self.pip_size_pct);
         j.set("pip_swap", self.pip_swap);
+        j.set("fx_active", self.fx_active);
         j.set("tx_presets", presets_to_json(&self.tx_presets));
         let mut vj = Json::object();
         vj.set("enabled", self.visca.enabled);
@@ -670,7 +967,16 @@ fn config_path() -> PathBuf {
         let base = env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
         PathBuf::from(base).join(".config").join("dvbt_cam.json")
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        let base = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        PathBuf::from(base)
+            .join("Library")
+            .join("Application Support")
+            .join("dvbt-cam")
+            .join("dvbt_cam.json")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
             if !xdg.is_empty() {
@@ -765,10 +1071,21 @@ pub fn which_exe(name: &str) -> Option<PathBuf> {
             }
         }
     }
-    let path_env = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_env) {
+    if let Some(path_env) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_env) {
+            for c in &candidates {
+                let cand = dir.join(c);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    // macOS GUI apps launched from Finder do not inherit Homebrew's shell PATH.
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
         for c in &candidates {
-            let cand = dir.join(c);
+            let cand = Path::new(dir).join(c);
             if cand.is_file() {
                 return Some(cand);
             }
@@ -777,7 +1094,7 @@ pub fn which_exe(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn resolve_cmd_exe(name: &str) -> String {
+pub fn resolve_cmd_exe(name: &str) -> String {
     which_exe(name)
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| name.to_string())
@@ -836,7 +1153,7 @@ fn run_cmd_capture(argv: &[&str], timeout_ms: u64) -> (i32, String, String) {
     (rc, out, err)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn parse_alsa_line(line: &str) -> Option<(String, String, String, String)> {
     // card N: SHORT [NAME], device M: SHORT [DNAME]
     let rest = line.strip_prefix("card ")?;
@@ -858,7 +1175,7 @@ fn parse_alsa_line(line: &str) -> Option<(String, String, String, String)> {
     Some((cnum, cname, dnum, dname))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn detect_devices() -> DeviceList {
     let mut dl = DeviceList {
         os_name: "Linux".to_string(),
@@ -1038,6 +1355,136 @@ pub fn detect_devices() -> DeviceList {
     dl
 }
 
+#[cfg(target_os = "macos")]
+pub fn detect_devices() -> DeviceList {
+    let mut dl = DeviceList {
+        os_name: "macOS".to_string(),
+        backend: "macOS AVFoundation".to_string(),
+        videos: Vec::new(),
+        audios: vec![AudioDev {
+            id: "none".to_string(),
+            label: "No Audio (Silent AAC Track)".to_string(),
+        }],
+    };
+    if which_exe("ffmpeg").is_some() {
+        let (_, _, err) = run_cmd_capture(
+            &["ffmpeg", "-hide_banner", "-list_devices", "true", "-f", "avfoundation", "-i", ""],
+            8000,
+        );
+        let mut section = "";
+        let mut cams: Vec<VideoDev> = Vec::new();
+        let mut screens: Vec<VideoDev> = Vec::new();
+        for line in err.lines() {
+            if line.contains("AVFoundation video devices:") {
+                section = "video";
+                continue;
+            }
+            if line.contains("AVFoundation audio devices:") {
+                section = "audio";
+                continue;
+            }
+            if section.is_empty() {
+                continue;
+            }
+            // Format: [AVFoundation indev @ 0x...] [0] FaceTime HD Camera
+            let after_hdr = match line.find(']') {
+                Some(i) => &line[i + 1..],
+                None => continue,
+            };
+            let lb = match after_hdr.find('[') {
+                Some(i) => i,
+                None => continue,
+            };
+            let rest = &after_hdr[lb + 1..];
+            let rb = match rest.find(']') {
+                Some(i) => i,
+                None => continue,
+            };
+            let idx = rest[..rb].trim();
+            if idx.is_empty() || !idx.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let raw_name = rest[rb + 1..].trim();
+            if raw_name.is_empty() {
+                continue;
+            }
+            // Martin Riedl / FFmpeg 7+ appends "  [uid:0x...] [serial:...]" to AVFoundation device names.
+            // Strip bracketed metadata so labels stay clean, getUserMedia matches 1:1, and FFmpeg can
+            // address devices by stable localizedName instead of shifting numeric indices!
+            let clean_name = raw_name
+                .split("  [")
+                .next()
+                .unwrap_or(raw_name)
+                .trim();
+            if clean_name.is_empty() {
+                continue;
+            }
+            if section == "video" {
+                let lo = clean_name.to_ascii_lowercase();
+                let dup = cams.iter().any(|c| c.id == clean_name) || screens.iter().any(|c| c.id == clean_name);
+                let use_name_id = !dup && !clean_name.contains(':') && !lo.contains("capture screen");
+                let dev_id = if use_name_id { clean_name.to_string() } else { idx.to_string() };
+                let entry = VideoDev {
+                    id: dev_id,
+                    label: clean_name.to_string(),
+                    mjpeg: false,
+                    v4l2_formats: vec!["NV12".to_string()],
+                    v4l2_limited: false,
+                    v4l2_bt709: false,
+                    v4l2_cs: 0,
+                    v4l2_ycbcr: 0,
+                    v4l2_quant: 0,
+                };
+                if lo.contains("capture screen") {
+                    screens.push(entry);
+                } else {
+                    cams.push(entry);
+                }
+            } else if section == "audio" {
+                let aid = if !clean_name.contains(':') {
+                    format!("avf:{}", clean_name)
+                } else {
+                    format!("avf:{}", idx)
+                };
+                dl.audios.push(AudioDev {
+                    id: aid,
+                    label: clean_name.to_string(),
+                });
+            }
+        }
+        cams.sort_by_key(|v| {
+            let lo = v.label.to_ascii_lowercase();
+            let is_virt = lo.contains("virtual") || lo.contains("obs ") || lo.contains("ndi ") || lo.contains("iphone") || lo.contains("continuity");
+            let is_obsbot = lo.contains("obsbot");
+            (if is_virt { 1 } else { 0 }, if is_obsbot { 0 } else { 1 })
+        });
+        // Rank real microphones ahead of optical S/PDIF (Built-in Digital Input) & virtual loopback drivers
+        // so fresh macOS installs don't default to an unclocked optical port that fails AVFoundation open.
+        if dl.audios.len() > 2 {
+            dl.audios[1..].sort_by_key(|a| {
+                let lo = a.label.to_ascii_lowercase();
+                let is_bad = lo.contains("digital input")
+                    || lo.contains("zoomaudiodevice")
+                    || lo.contains("teams audio")
+                    || lo.contains("blackhole")
+                    || lo.contains("soundflower")
+                    || lo.contains("loopback")
+                    || lo.contains("virtual");
+                let is_mic = lo.contains("microphone")
+                    || lo.contains("mic")
+                    || lo.contains("obsbot")
+                    || lo.contains("logitech")
+                    || lo.contains("usb")
+                    || lo.contains("webcam");
+                (if is_bad { 2 } else if is_mic { 0 } else { 1 }, a.label.clone())
+            });
+        }
+        dl.videos.extend(cams);
+        dl.videos.extend(screens);
+    }
+    dl
+}
+
 #[cfg(windows)]
 pub fn detect_devices() -> DeviceList {
     let mut dl = DeviceList {
@@ -1170,7 +1617,7 @@ pub fn scan_slideshow_dir(dir: &str) -> Vec<SlideItem> {
         Ok(r) => r,
         Err(_) => return items,
     };
-    const IMG_EXTS: &[&str] = &["jpg", "jpeg", "png", "bmp", "webp", "gif", "tif", "tiff"];
+    const IMG_EXTS: &[&str] = &["jpg", "jpeg", "png", "bmp", "webp", "gif", "tif", "tiff", "heic", "heif"];
     const VID_EXTS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm", "ts", "m4v", "mpg", "mpeg", "wmv", "flv"];
     for ent in rd.flatten() {
         let p = ent.path();
@@ -1199,6 +1646,21 @@ pub fn scan_slideshow_summary(dir: &str) -> Json {
         out.set("videos", 0i64);
         return out;
     }
+    // Check read permission explicitly instead of silently reporting 0 files on macOS TCC PermissionDenied
+    if let Err(e) = fs::read_dir(d) {
+        out.set("ok", false);
+        let msg = if e.kind() == std::io::ErrorKind::PermissionDenied {
+            "Permission denied reading folder (allow folder access in System Settings -> Privacy & Security)"
+                .to_string()
+        } else {
+            format!("Cannot read folder: {}", e)
+        };
+        out.set("error", msg.as_str());
+        out.set("total", 0i64);
+        out.set("images", 0i64);
+        out.set("videos", 0i64);
+        return out;
+    }
     let items = scan_slideshow_dir(d);
     let mut imgs = 0i64;
     let mut vids = 0i64;
@@ -1218,65 +1680,990 @@ pub fn scan_slideshow_summary(dir: &str) -> Json {
     out
 }
 
-pub fn browse_folder(initial: &str) -> Option<String> {
-    let init = initial.trim();
-    #[cfg(unix)]
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn dvbt_macos_browse_folder(
+        initial: *const std::ffi::c_char,
+        title: *const std::ffi::c_char,
+        out_buf: *mut std::ffi::c_char,
+        out_cap: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn dvbt_macos_list_photo_albums(
+        out_json: *mut std::ffi::c_char,
+        out_cap: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn dvbt_macos_export_photo_album(
+        album_id: *const std::ffi::c_char,
+        dest_dir: *const std::ffi::c_char,
+        max_items: std::ffi::c_int,
+        err_buf: *mut std::ffi::c_char,
+        err_cap: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn dvbt_macos_list_screen_sources(
+        out_json: *mut std::ffi::c_char,
+        out_cap: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn dvbt_macos_start_screen_capture(
+        source_id: *const std::ffi::c_char,
+        max_w: std::ffi::c_int,
+        max_h: std::ffi::c_int,
+        cb: extern "C" fn(*const u8, std::ffi::c_int),
+        err_buf: *mut std::ffi::c_char,
+        err_cap: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn dvbt_macos_stop_screen_capture();
+    fn dvbt_macos_person_mask(
+        rgba_in: *const u8,
+        w: std::ffi::c_int,
+        h: std::ffi::c_int,
+        mask_out: *mut u8,
+        out_cap: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn dvbt_macos_vision_diag(buf: *mut std::ffi::c_char, cap: std::ffi::c_int) -> std::ffi::c_int;
+    fn dvbt_macos_start_fx_cam(
+        dev_name: *const std::ffi::c_char,
+        max_w: std::ffi::c_int,
+        max_h: std::ffi::c_int,
+        cb: extern "C" fn(*const u8, std::ffi::c_int),
+        err_buf: *mut std::ffi::c_char,
+        err_cap: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn dvbt_macos_stop_fx_cam();
+    fn dvbt_macos_fxcam_diag(buf: *mut std::ffi::c_char, cap: std::ffi::c_int);
+}
+
+pub fn fx_vision_native() -> bool {
+    cfg!(target_os = "macos")
+}
+
+pub fn fx_person_mask(rgba: &[u8], w: i32, h: i32) -> Option<Vec<u8>> {
+    if w < 32 || h < 32 || w > 512 || h > 512 {
+        return None;
+    }
+    let need_in = (w as usize) * (h as usize) * 4;
+    if rgba.len() < need_in {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
     {
+        let need_out = (w as usize) * (h as usize);
+        let mut out = vec![0u8; need_out];
+        let rc = unsafe {
+            dvbt_macos_person_mask(
+                rgba.as_ptr(),
+                w as std::ffi::c_int,
+                h as std::ffi::c_int,
+                out.as_mut_ptr(),
+                out.len() as std::ffi::c_int,
+            )
+        };
+        if rc == need_out as std::ffi::c_int {
+            return Some(out);
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (rgba, w, h);
+        None
+    }
+}
+
+pub fn fx_vision_diag_update() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        static LAST_VER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+        let mut buf = [0u8; 256];
+        let ver = unsafe {
+            dvbt_macos_vision_diag(buf.as_mut_ptr() as *mut std::ffi::c_char, buf.len() as std::ffi::c_int)
+        };
+        if ver > 0 && LAST_VER.swap(ver, Ordering::Relaxed) != ver {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+pub fn fx_cam_diag_once() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 256];
+        unsafe {
+            dvbt_macos_fxcam_diag(buf.as_mut_ptr() as *mut std::ffi::c_char, buf.len() as std::ffi::c_int);
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+        if !s.is_empty() {
+            return Some(s);
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn fx_assets_root() -> PathBuf {
+    let base = config_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("dvbt_cam_fx")
+}
+
+mod fx_bundle {
+    include!(concat!(env!("OUT_DIR"), "/fx_bundle.rs"));
+}
+
+pub enum FxModelBytes {
+    Static(&'static [u8]),
+    Owned(Vec<u8>),
+}
+
+impl FxModelBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            FxModelBytes::Static(s) => s,
+            FxModelBytes::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct FxModelDlState {
+    downloading: bool,
+    model: String,
+    label: String,
+    stage: String,
+    bytes_done: u64,
+    bytes_total: u64,
+    pct: u32,
+    error: String,
+}
+
+fn fx_dl_state() -> &'static Mutex<FxModelDlState> {
+    static ST: std::sync::OnceLock<Mutex<FxModelDlState>> = std::sync::OnceLock::new();
+    ST.get_or_init(|| Mutex::new(FxModelDlState::default()))
+}
+
+fn fx_external_resources_dir() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    // macOS .app bundle: Contents/MacOS/dvbt-cam-rs -> Contents/Resources/fx_models/
+    if let Some(contents) = exe_dir.parent() {
+        let res = contents.join("Resources").join("fx_models");
+        if res.is_dir() {
+            return Some(res);
+        }
+    }
+    let beside = exe_dir.join("fx_models");
+    if beside.is_dir() {
+        return Some(beside);
+    }
+    None
+}
+
+pub fn fx_models_bundled() -> bool {
+    if fx_bundle::FX_MODELS_EMBEDDED {
+        return true;
+    }
+    if let Some(dir) = fx_external_resources_dir() {
+        return dir.join("selfie_multiclass_256x256.tflite.gz").is_file()
+            && dir.join("vision_wasm_internal.wasm.gz").is_file();
+    }
+    false
+}
+
+fn fx_asset_spec(name: &str) -> Option<(&'static str, &'static str, u64)> {
+    // (mime, fallback_url, expected_bytes)
+    match name {
+        "vision_bundle.cjs" => Some((
+            "application/javascript; charset=utf-8",
+            "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.cjs",
+            134_000,
+        )),
+        "vision_wasm_internal.js" => Some((
+            "application/javascript; charset=utf-8",
+            "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm/vision_wasm_internal.js",
+            210_000,
+        )),
+        "vision_wasm_internal.wasm" => Some((
+            "application/wasm",
+            "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm/vision_wasm_internal.wasm",
+            9_424_000,
+        )),
+        "selfie_multiclass_256x256.tflite" => Some((
+            "application/octet-stream",
+            "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite",
+            16_372_000,
+        )),
+        _ => None,
+    }
+}
+
+fn fx_disk_cache_path(name: &str) -> PathBuf {
+    fx_assets_root().join("models").join(name)
+}
+
+fn fx_asset_available_locally(name: &str) -> bool {
+    if fx_bundle::fx_bundled_asset_gz(name).is_some() {
+        return true;
+    }
+    if let Some(dir) = fx_external_resources_dir() {
+        if dir.join(format!("{}.gz", name)).is_file() {
+            return true;
+        }
+    }
+    let p = fx_disk_cache_path(name);
+    fs::metadata(&p).map(|m| m.is_file() && m.len() >= 10_000).unwrap_or(false)
+}
+
+fn fx_download_direct_asset(name: &str, url: &str) -> Result<(), String> {
+    let dir = fx_assets_root().join("models");
+    let _ = fs::create_dir_all(&dir);
+    let dst = dir.join(name);
+    let tmp = dir.join(format!("{}.tmp", name));
+    let _ = fs::remove_file(&tmp);
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = Command::new(curl_bin);
+    cmd.args(["-fsSL", "--connect-timeout", "15", "--max-time", "120", "-o"]);
+    cmd.arg(&tmp);
+    cmd.arg(url);
+    hide_console(&mut cmd);
+    let ok = cmd.status().map(|s| s.success()).unwrap_or(false)
+        && fs::metadata(&tmp).map(|m| m.is_file() && m.len() >= 10_000).unwrap_or(false);
+    if !ok {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed downloading {}", name));
+    }
+    fs::rename(&tmp, &dst)
+        .or_else(|_| fs::copy(&tmp, &dst).map(|_| ()))
+        .map_err(|e| format!("Failed saving {}: {}", name, e))?;
+    let _ = fs::remove_file(&tmp);
+    Ok(())
+}
+
+fn fx_required_assets_for_model(model: &str) -> (&'static str, &'static [&'static str]) {
+    match model {
+        "multiclass" => (
+            "Accurate AI",
+            &[
+                "vision_bundle.cjs",
+                "vision_wasm_internal.js",
+                "vision_wasm_internal.wasm",
+                "selfie_multiclass_256x256.tflite",
+            ],
+        ),
+        _ => ("AI Model", &[]),
+    }
+}
+
+pub fn fx_model_status_json() -> Json {
+    let st = fx_dl_state().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut out = Json::object();
+    out.set("ok", true);
+    out.set("bundled", fx_models_bundled());
+    out.set("downloading", st.downloading);
+    out.set("model", st.model.as_str());
+    out.set("label", st.label.as_str());
+    out.set("stage", st.stage.as_str());
+    out.set("bytes_done", st.bytes_done as i64);
+    out.set("bytes_total", st.bytes_total as i64);
+    out.set("pct", st.pct as i64);
+    out.set("error", st.error.as_str());
+    let mut cached = Json::object();
+    for m in ["multiclass"] {
+        let (_, reqs) = fx_required_assets_for_model(m);
+        cached.set(m, reqs.iter().all(|a| fx_asset_available_locally(a)));
+    }
+    out.set("cached", cached);
+    out
+}
+
+pub fn fx_prepare_model(model: &str) -> Json {
+    let (label, reqs) = fx_required_assets_for_model(model);
+    let all_ready = reqs.iter().all(|a| fx_asset_available_locally(a));
+    let mut out = Json::object();
+    out.set("ok", true);
+    out.set("bundled", fx_models_bundled());
+    out.set("ready", all_ready);
+    out.set("model", model);
+    out.set("label", label);
+    if all_ready || reqs.is_empty() {
+        return out;
+    }
+
+    let mut st = fx_dl_state().lock().unwrap_or_else(|e| e.into_inner());
+    if st.downloading && st.model == model {
+        out.set("downloading", true);
+        return out;
+    }
+    let total_bytes: u64 = reqs
+        .iter()
+        .filter(|a| !fx_asset_available_locally(a))
+        .filter_map(|a| fx_asset_spec(a).map(|s| s.2))
+        .sum();
+    st.downloading = true;
+    st.model = model.to_string();
+    st.label = label.to_string();
+    st.stage = format!("Downloading {} model...", label);
+    st.bytes_done = 0;
+    st.bytes_total = total_bytes.max(1);
+    st.pct = 2;
+    st.error.clear();
+    drop(st);
+
+    let model_owned = model.to_string();
+    thread::spawn(move || {
+        static DL_MUTEX: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        let _dl_guard = DL_MUTEX.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        let (lbl, list) = fx_required_assets_for_model(&model_owned);
+        let mut done: u64 = 0;
+        let total: u64 = list
+            .iter()
+            .filter(|a| !fx_asset_available_locally(a))
+            .filter_map(|a| fx_asset_spec(a).map(|s| s.2))
+            .sum::<u64>()
+            .max(1);
+        let mut err_msg = String::new();
+        for &asset in list {
+            if fx_asset_available_locally(asset) {
+                continue;
+            }
+            let est = fx_asset_spec(asset).map(|s| s.2).unwrap_or(500_000);
+            {
+                let mut s = fx_dl_state().lock().unwrap_or_else(|e| e.into_inner());
+                s.stage = format!("Downloading {} ({})...", lbl, asset);
+                s.bytes_done = done;
+                s.bytes_total = total;
+                s.pct = (((done * 100) / total) as u32).clamp(2, 95);
+            }
+            let res = if let Some((_, url, _)) = fx_asset_spec(asset) {
+                fx_download_direct_asset(asset, url)
+            } else {
+                Err(format!("Unknown asset {}", asset))
+            };
+            if let Err(e) = res {
+                err_msg = e;
+                break;
+            }
+            done = done.saturating_add(est);
+        }
+        let mut s = fx_dl_state().lock().unwrap_or_else(|e| e.into_inner());
+        s.downloading = false;
+        if err_msg.is_empty() {
+            s.bytes_done = total;
+            s.bytes_total = total;
+            s.pct = 100;
+            s.stage = format!("{} downloaded", lbl);
+            s.error.clear();
+        } else {
+            s.error = err_msg;
+            s.stage = "Download failed".to_string();
+        }
+    });
+
+    out.set("downloading", true);
+    out
+}
+
+pub fn fx_read_model_asset(name: &str) -> Result<(FxModelBytes, &'static str, bool), String> {
+    let (mime, url, _) = fx_asset_spec(name).ok_or_else(|| format!("Unsupported FX model asset: {}", name))?;
+
+    // 1. Embedded inside the binary (Linux & Windows release builds) — zero heap allocation!
+    if let Some(gz) = fx_bundle::fx_bundled_asset_gz(name) {
+        return Ok((FxModelBytes::Static(gz), mime, true));
+    }
+
+    // 2. Bundled inside macOS .app Contents/Resources/fx_models/ (or sidecar fx_models/)
+    if let Some(res_dir) = fx_external_resources_dir() {
+        let gz_p = res_dir.join(format!("{}.gz", name));
+        if gz_p.is_file() {
+            let data = fs::read(&gz_p).map_err(|e| format!("Failed reading bundled {}: {}", name, e))?;
+            return Ok((FxModelBytes::Owned(data), mime, true));
+        }
+    }
+
+    // 3. Fallback on-demand disk cache for unbundled local dev builds
+    static CACHE_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = CACHE_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    let cache_p = fx_disk_cache_path(name);
+    if !fs::metadata(&cache_p).map(|m| m.is_file() && m.len() >= 10_000).unwrap_or(false) {
+        if !url.is_empty() {
+            fx_download_direct_asset(name, url)?;
+        } else {
+            return Err(format!("Asset {} unavailable", name));
+        }
+    }
+    let data = fs::read(&cache_p).map_err(|e| format!("Failed reading cached {}: {}", name, e))?;
+    Ok((FxModelBytes::Owned(data), mime, false))
+}
+
+fn fx_kind_dir(kind: &str) -> Option<&'static str> {
+    match kind {
+        "overlay" | "overlays" => Some("overlays"),
+        "background" | "backgrounds" => Some("backgrounds"),
+        _ => None,
+    }
+}
+
+fn fx_mime_for_ext(ext: &str) -> Option<&'static str> {
+    match ext {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn sanitize_fx_filename(raw: &str) -> Option<(String, &'static str)> {
+    let base = raw.rsplit(|c| c == '/' || c == '\\').next().unwrap_or("").trim();
+    if base.is_empty() || base.starts_with('.') {
+        return None;
+    }
+    let (stem_raw, ext_raw) = base.rsplit_once('.')?;
+    let ext = ext_raw.to_ascii_lowercase();
+    let mime = fx_mime_for_ext(&ext)?;
+    let mut stem: String = stem_raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else if c.is_whitespace() || c == '.' {
+                '_'
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while stem.contains("__") {
+        stem = stem.replace("__", "_");
+    }
+    let stem = stem.trim_matches('_').chars().take(64).collect::<String>();
+    if stem.is_empty() {
+        return None;
+    }
+    Some((format!("{}.{}", stem, ext), mime))
+}
+
+pub fn fx_list_assets() -> Json {
+    let root = fx_assets_root();
+    let mut out = Json::object();
+    out.set("ok", true);
+    out.set("vision_native", fx_vision_native());
+    for (dir_name, key) in [("overlays", "overlays"), ("backgrounds", "backgrounds")] {
+        let mut arr = Json::array();
+        let dir = root.join(dir_name);
+        if let Ok(rd) = fs::read_dir(&dir) {
+            let mut entries: Vec<(String, u64)> = Vec::new();
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if let Some((clean, _)) = sanitize_fx_filename(&name) {
+                    if clean == name {
+                        let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                        entries.push((name, sz));
+                    }
+                }
+            }
+            entries.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+            for (name, sz) in entries {
+                let mut item = Json::object();
+                let url = format!("/api/fx/asset/{}/{}", dir_name, name);
+                item.set("name", name.as_str());
+                item.set("url", url.as_str());
+                item.set("bytes", sz as i64);
+                arr.push(item);
+            }
+        }
+        out.set(key, arr);
+    }
+    out
+}
+
+pub fn fx_save_asset(kind: &str, raw_name: &str, data: &[u8]) -> Json {
+    let mut out = Json::object();
+    let dir_name = match fx_kind_dir(kind) {
+        Some(d) => d,
+        None => {
+            out.set("ok", false);
+            out.set("error", "Invalid asset kind (expected overlay or background)");
+            return out;
+        }
+    };
+    if data.is_empty() || data.len() > 15 * 1024 * 1024 {
+        out.set("ok", false);
+        out.set("error", "Image must be between 1 byte and 15 MB");
+        return out;
+    }
+    let (clean, _) = match sanitize_fx_filename(raw_name) {
+        Some(v) => v,
+        None => {
+            out.set("ok", false);
+            out.set("error", "Unsupported file type (use PNG, JPG, WebP, SVG, or GIF)");
+            return out;
+        }
+    };
+    let dir = fx_assets_root().join(dir_name);
+    if let Err(e) = fs::create_dir_all(&dir) {
+        out.set("ok", false);
+        out.set("error", format!("Failed to create asset folder: {}", e));
+        return out;
+    }
+    let dst = dir.join(&clean);
+    if let Err(e) = fs::write(&dst, data) {
+        out.set("ok", false);
+        out.set("error", format!("Failed to save image: {}", e));
+        return out;
+    }
+    let url = format!("/api/fx/asset/{}/{}", dir_name, clean);
+    out.set("ok", true);
+    out.set("kind", dir_name);
+    out.set("name", clean.as_str());
+    out.set("url", url.as_str());
+    out.set("bytes", data.len() as i64);
+    out
+}
+
+pub fn fx_read_asset(kind: &str, raw_name: &str) -> Option<(Vec<u8>, &'static str)> {
+    let dir_name = fx_kind_dir(kind)?;
+    let (clean, mime) = sanitize_fx_filename(raw_name)?;
+    if clean != raw_name {
+        return None;
+    }
+    let p = fx_assets_root().join(dir_name).join(&clean);
+    let data = fs::read(&p).ok()?;
+    Some((data, mime))
+}
+
+pub fn fx_delete_asset(kind: &str, raw_name: &str) -> Json {
+    let mut out = Json::object();
+    let dir_name = match fx_kind_dir(kind) {
+        Some(d) => d,
+        None => {
+            out.set("ok", false);
+            out.set("error", "Invalid asset kind");
+            return out;
+        }
+    };
+    let (clean, _) = match sanitize_fx_filename(raw_name) {
+        Some(v) if v.0 == raw_name => v,
+        _ => {
+            out.set("ok", false);
+            out.set("error", "Invalid filename");
+            return out;
+        }
+    };
+    let p = fx_assets_root().join(dir_name).join(&clean);
+    let _ = fs::remove_file(&p);
+    out.set("ok", true);
+    out
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_FXCAM_SINK: std::sync::OnceLock<Mutex<Option<Arc<(Mutex<FrameState>, Condvar)>>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+extern "C" fn macos_fx_cam_frame_cb(ptr: *const u8, len: std::ffi::c_int) {
+    if ptr.is_null() || len <= 2 {
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    if slice[0] != 0xFF || slice[1] != 0xD8 {
+        return;
+    }
+    if let Some(lock) = MACOS_FXCAM_SINK.get() {
+        if let Ok(guard) = lock.lock() {
+            if let Some(ref sink) = *guard {
+                let (mu, cv) = &**sink;
+                if let Ok(mut fs) = mu.lock() {
+                    fs.latest_jpeg = Some(Arc::new(slice.to_vec()));
+                    fs.frame_seq = fs.frame_seq.wrapping_add(1).max(1);
+                    cv.notify_all();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_SCREEN_SINK: std::sync::OnceLock<Mutex<Option<Arc<Mutex<Option<Arc<Vec<u8>>>>>>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+extern "C" fn macos_screen_frame_cb(ptr: *const u8, len: std::ffi::c_int) {
+    if ptr.is_null() || len <= 2 {
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    if slice[0] != 0xFF || slice[1] != 0xD8 {
+        return;
+    }
+    if let Some(lock) = MACOS_SCREEN_SINK.get() {
+        if let Ok(guard) = lock.lock() {
+            if let Some(ref sink) = *guard {
+                if let Ok(mut g) = sink.lock() {
+                    *g = Some(Arc::new(slice.to_vec()));
+                }
+            }
+        }
+    }
+}
+
+pub enum BrowseResult {
+    Selected { path: String, backend: &'static str },
+    Cancelled { backend: &'static str },
+    Unavailable { reason: String },
+}
+
+pub fn browse_folder(initial: &str, title: &str) -> BrowseResult {
+    let init = initial.trim();
+    let clean_title: String = title
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\\' && *c != '\'')
+        .take(80)
+        .collect();
+    let prompt = if clean_title.trim().is_empty() {
+        "Select Folder"
+    } else {
+        clean_title.trim()
+    };
+    #[cfg(target_os = "macos")]
+    {
+        if let (Ok(c_init), Ok(c_title)) = (std::ffi::CString::new(init), std::ffi::CString::new(prompt)) {
+            let mut buf = vec![0u8; 4096];
+            let rc = unsafe {
+                dvbt_macos_browse_folder(
+                    c_init.as_ptr(),
+                    c_title.as_ptr(),
+                    buf.as_mut_ptr() as *mut std::ffi::c_char,
+                    buf.len() as std::ffi::c_int,
+                )
+            };
+            if rc == 1 {
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+                if !s.is_empty() {
+                    return BrowseResult::Selected { path: s, backend: "nsopenpanel" };
+                }
+                return BrowseResult::Cancelled { backend: "nsopenpanel" };
+            } else if rc == 0 {
+                // User cancelled native NSOpenPanel
+                return BrowseResult::Cancelled { backend: "nsopenpanel" };
+            }
+        }
+        // Fallback for CLI / --no-browser mode
+        let script = if !init.is_empty() && Path::new(init).is_dir() {
+            format!(
+                "POSIX path of (choose folder with prompt \"{}\" default location (POSIX file \"{}\"))",
+                prompt,
+                init.replace('\\', "\\\\").replace('"', "\\\"")
+            )
+        } else {
+            format!("POSIX path of (choose folder with prompt \"{}\")", prompt)
+        };
+        if let Ok(out) = Command::new("osascript").args(["-e", &script]).output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().trim_end_matches('/').to_string();
+                if !s.is_empty() {
+                    return BrowseResult::Selected { path: s, backend: "osascript" };
+                }
+            }
+            return BrowseResult::Cancelled { backend: "osascript" };
+        }
+        return BrowseResult::Unavailable {
+            reason: "macOS folder picker unavailable".to_string(),
+        };
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut errs: Vec<String> = Vec::new();
+        let is_fatal_stderr = |err: &str| -> bool {
+            let l = err.to_ascii_lowercase();
+            l.contains("cannot open display")
+                || l.contains("could not connect to display")
+                || l.contains("no such file")
+                || l.contains("error while loading shared")
+                || l.contains("unknown option")
+                || l.contains("segmentation fault")
+                || l.contains("core dumped")
+                || l.contains("failed to open display")
+        };
+
+        // 1. zenity (GTK3/GTK4 — standard on Mint/Ubuntu/GNOME)
         if which_exe("zenity").is_some() {
             let mut cmd = Command::new("zenity");
-            cmd.args(["--file-selection", "--directory", "--title=Select Slideshow Media Folder"]);
+            cmd.args(["--file-selection", "--directory", &format!("--title={}", prompt)]);
             if !init.is_empty() && Path::new(init).is_dir() {
                 let mut f = init.to_string();
                 if !f.ends_with('/') { f.push('/'); }
                 cmd.arg(format!("--filename={}", f));
             }
-            if let Ok(out) = cmd.output() {
-                if out.status.success() {
+            match cmd.output() {
+                Ok(out) => {
                     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !s.is_empty() { return Some(s); }
+                    let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let code = out.status.code().unwrap_or(-1);
+                    if out.status.success() && !s.is_empty() {
+                        return BrowseResult::Selected { path: s, backend: "zenity" };
+                    }
+                    if (code == 1 || code == 5) && !is_fatal_stderr(&e) {
+                        return BrowseResult::Cancelled { backend: "zenity" };
+                    }
+                    errs.push(format!("zenity(rc={}): {}", code, e.lines().next().unwrap_or("")));
                 }
+                Err(e) => errs.push(format!("zenity: {}", e)),
             }
-            return None;
         }
+
+        // 2. yad (GTK3 — common on Arch/CachyOS/XFCE/Cinnamon)
+        if which_exe("yad").is_some() {
+            let mut cmd = Command::new("yad");
+            cmd.args(["--file", "--directory", "--center", "--on-top", &format!("--title={}", prompt)]);
+            if !init.is_empty() && Path::new(init).is_dir() {
+                let mut f = init.to_string();
+                if !f.ends_with('/') { f.push('/'); }
+                cmd.arg(format!("--filename={}", f));
+            }
+            match cmd.output() {
+                Ok(out) => {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let code = out.status.code().unwrap_or(-1);
+                    if out.status.success() && !s.is_empty() {
+                        return BrowseResult::Selected { path: s, backend: "yad" };
+                    }
+                    if (code == 1 || code == 252) && !is_fatal_stderr(&e) {
+                        return BrowseResult::Cancelled { backend: "yad" };
+                    }
+                    errs.push(format!("yad(rc={}): {}", code, e.lines().next().unwrap_or("")));
+                }
+                Err(e) => errs.push(format!("yad: {}", e)),
+            }
+        }
+
+        // 3. kdialog (KDE Plasma / Qt)
         if which_exe("kdialog").is_some() {
             let start = if !init.is_empty() && Path::new(init).is_dir() {
                 fs::canonicalize(init).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| ".".to_string())
             } else {
-                ".".to_string()
+                env::var("HOME").unwrap_or_else(|_| ".".to_string())
             };
-            if let Ok(out) = Command::new("kdialog")
-                .args(["--title", "Select Slideshow Media Folder", "--getexistingdirectory", &start])
+            match Command::new("kdialog")
+                .args(["--title", prompt, "--getexistingdirectory", &start])
                 .output()
             {
-                if out.status.success() {
+                Ok(out) => {
                     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !s.is_empty() { return Some(s); }
+                    let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let code = out.status.code().unwrap_or(-1);
+                    if out.status.success() && !s.is_empty() {
+                        return BrowseResult::Selected { path: s, backend: "kdialog" };
+                    }
+                    if code == 1 && !is_fatal_stderr(&e) {
+                        return BrowseResult::Cancelled { backend: "kdialog" };
+                    }
+                    errs.push(format!("kdialog(rc={}): {}", code, e.lines().next().unwrap_or("")));
                 }
+                Err(e) => errs.push(format!("kdialog: {}", e)),
             }
         }
-        None
+
+        // 4. qarma (Qt zenity clone on Arch/CachyOS)
+        if which_exe("qarma").is_some() {
+            let mut cmd = Command::new("qarma");
+            cmd.args(["--file-selection", "--directory", &format!("--title={}", prompt)]);
+            if !init.is_empty() && Path::new(init).is_dir() {
+                cmd.arg(format!("--filename={}", init));
+            }
+            match cmd.output() {
+                Ok(out) => {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let code = out.status.code().unwrap_or(-1);
+                    if out.status.success() && !s.is_empty() {
+                        return BrowseResult::Selected { path: s, backend: "qarma" };
+                    }
+                    if code == 1 && !is_fatal_stderr(&e) {
+                        return BrowseResult::Cancelled { backend: "qarma" };
+                    }
+                    errs.push(format!("qarma(rc={}): {}", code, e.lines().next().unwrap_or("")));
+                }
+                Err(e) => errs.push(format!("qarma: {}", e)),
+            }
+        }
+
+        // 5. Python3 + PyGObject GTK3 (always present on Cinnamon/Mint/GNOME/XFCE even without zenity!)
+        if which_exe("python3").is_some() {
+            let py_gtk = r#"import os, sys
+try:
+    import gi
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import Gtk
+except Exception as e:
+    sys.stderr.write(str(e) + '\n')
+    sys.exit(2)
+title = os.environ.get('DVBT_BROWSE_TITLE') or 'Select Folder'
+init = os.environ.get('DVBT_INIT_DIR') or ''
+dlg = Gtk.FileChooserDialog(title=title, action=Gtk.FileChooserAction.SELECT_FOLDER)
+dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+dlg.set_keep_above(True)
+dlg.set_position(Gtk.WindowPosition.CENTER)
+if init and os.path.isdir(init):
+    dlg.set_current_folder(init)
+dlg.present()
+resp = dlg.run()
+path = dlg.get_filename() if resp == Gtk.ResponseType.OK else ''
+dlg.destroy()
+while Gtk.events_pending():
+    Gtk.main_iteration_do(False)
+if resp == Gtk.ResponseType.OK and path:
+    print(path)
+    sys.exit(0)
+sys.exit(1)
+"#;
+            let mut cmd = Command::new("python3");
+            cmd.args(["-c", py_gtk]).env("DVBT_BROWSE_TITLE", prompt);
+            if !init.is_empty() { cmd.env("DVBT_INIT_DIR", init); }
+            match cmd.output() {
+                Ok(out) => {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let code = out.status.code().unwrap_or(-1);
+                    if code == 0 && !s.is_empty() {
+                        return BrowseResult::Selected { path: s, backend: "python3-gtk3" };
+                    }
+                    if code == 1 {
+                        return BrowseResult::Cancelled { backend: "python3-gtk3" };
+                    }
+                    let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    errs.push(format!("python3-gtk3(rc={}): {}", code, e.lines().next().unwrap_or("")));
+                }
+                Err(e) => errs.push(format!("python3-gtk3: {}", e)),
+            }
+
+            // 6. Python3 + Tkinter final GUI fallback
+            let py_tk = r#"import os, sys
+try:
+    import tkinter as tk
+    from tkinter import filedialog
+except Exception as e:
+    sys.stderr.write(str(e) + '\n')
+    sys.exit(2)
+root = tk.Tk()
+root.withdraw()
+try:
+    root.attributes('-topmost', True)
+except Exception:
+    pass
+title = os.environ.get('DVBT_BROWSE_TITLE') or 'Select Folder'
+init = os.environ.get('DVBT_INIT_DIR') or ''
+kw = {'title': title, 'mustexist': True}
+if init and os.path.isdir(init):
+    kw['initialdir'] = init
+p = filedialog.askdirectory(**kw)
+root.destroy()
+if p:
+    print(p)
+    sys.exit(0)
+sys.exit(1)
+"#;
+            let mut cmd = Command::new("python3");
+            cmd.args(["-c", py_tk]).env("DVBT_BROWSE_TITLE", prompt);
+            if !init.is_empty() { cmd.env("DVBT_INIT_DIR", init); }
+            match cmd.output() {
+                Ok(out) => {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let code = out.status.code().unwrap_or(-1);
+                    if code == 0 && !s.is_empty() {
+                        return BrowseResult::Selected { path: s, backend: "python3-tk" };
+                    }
+                    if code == 1 {
+                        return BrowseResult::Cancelled { backend: "python3-tk" };
+                    }
+                    let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    errs.push(format!("python3-tk(rc={}): {}", code, e.lines().next().unwrap_or("")));
+                }
+                Err(e) => errs.push(format!("python3-tk: {}", e)),
+            }
+        }
+
+        let detail = if errs.is_empty() {
+            "No folder picker found (install zenity, yad, kdialog, or python-gobject)".to_string()
+        } else {
+            format!("Folder picker unavailable ({})", errs.join("; "))
+        };
+        BrowseResult::Unavailable { reason: detail }
     }
     #[cfg(windows)]
     {
+        // Use a hidden TopMost owner Form + SetForegroundWindow so the folder dialog
+        // ALWAYS opens in front of Chrome/Edge instead of hiding behind the app window.
         let script = r#"Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class DvbtFgWin {
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+}
+"@
+$owner = New-Object System.Windows.Forms.Form
+$owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+$owner.Size = New-Object System.Drawing.Size(1, 1)
+$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+$owner.ShowInTaskbar = $false
+$owner.TopMost = $true
+$owner.Opacity = 0.0
+$owner.Show()
+[DvbtFgWin]::BringWindowToTop($owner.Handle) | Out-Null
+[DvbtFgWin]::SetForegroundWindow($owner.Handle) | Out-Null
+$owner.Activate()
 $d = New-Object System.Windows.Forms.FolderBrowserDialog
-$d.Description = 'Select Slideshow Media Folder (Images / Video Clips)'
-$d.ShowNewFolderButton = $false
+$d.Description = if ($env:DVBT_BROWSE_TITLE) { $env:DVBT_BROWSE_TITLE } else { 'Select Folder' }
+$d.UseDescriptionForTitle = $true
+$d.ShowNewFolderButton = $true
 if ($env:DVBT_INIT_DIR -and (Test-Path -LiteralPath $env:DVBT_INIT_DIR)) { $d.SelectedPath = $env:DVBT_INIT_DIR }
-if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"#;
+$res = $d.ShowDialog($owner)
+$owner.Close()
+$owner.Dispose()
+if ($res -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"#;
         let mut cmd = Command::new("powershell");
         hide_console(&mut cmd);
         cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script]);
+        cmd.env("DVBT_BROWSE_TITLE", prompt);
         if !init.is_empty() {
             cmd.env("DVBT_INIT_DIR", init);
         }
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() { return Some(s); }
+        match cmd.output() {
+            Ok(out) => {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return BrowseResult::Selected { path: s, backend: "winforms-topmost" };
+                    }
+                    return BrowseResult::Cancelled { backend: "winforms-topmost" };
+                }
+                let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                BrowseResult::Unavailable {
+                    reason: format!("Windows folder picker failed: {}", e.lines().next().unwrap_or("unknown")),
+                }
             }
+            Err(e) => BrowseResult::Unavailable {
+                reason: format!("Could not launch Windows folder picker: {}", e),
+            },
         }
-        None
     }
 }
 
@@ -1385,6 +2772,7 @@ fn run_slideshow_feeder(
 
     let mut items = scan_slideshow_dir(&spec.dir);
     let mut idx: usize = 0;
+    let mut consec_fail: usize = 0;
 
     while !stop.load(Ordering::Relaxed) {
         if items.is_empty() {
@@ -1398,6 +2786,7 @@ fn run_slideshow_feeder(
             }
             items = scan_slideshow_dir(&spec.dir);
             idx = 0;
+            consec_fail = 0;
             continue;
         }
         if idx >= items.len() {
@@ -1412,8 +2801,10 @@ fn run_slideshow_feeder(
         }
 
         let mut nav_delta: i32 = 0;
+        let mut produced = false;
         if !item.is_video {
             if let Some(frame) = decode_image_yuv420(&item.path, w as i32, h as i32, &stop) {
+                produced = true;
                 for _ in 0..frames_per_slide {
                     let d = nav.swap(0, Ordering::Relaxed);
                     if d != 0 {
@@ -1467,10 +2858,25 @@ fn run_slideshow_feeder(
                             return;
                         }
                         clip_frames += 1;
+                        produced = true;
                     }
                 }
                 let _ = ch.kill();
                 let _ = ch.wait();
+            }
+        }
+
+        if produced {
+            consec_fail = 0;
+        } else {
+            // Prevent a 100% CPU ffmpeg fork-bomb if files are unreadable/unsupported (e.g. HEIC without libheif)
+            consec_fail += 1;
+            let hold_frames = if consec_fail >= total { 30 } else { 5 };
+            for _ in 0..hold_frames {
+                if stop.load(Ordering::Relaxed) { return; }
+                if !pace_and_write(&mut stdin, &black, &mut t0, &mut f_idx) {
+                    return;
+                }
             }
         }
 
@@ -1501,8 +2907,11 @@ enum FeederSpec {
     },
 }
 
-fn decode_testcard_bytes_yuv420(bytes: &[u8], w: i32, h: i32, stop: &AtomicBool) -> Option<Vec<u8>> {
-    let tmp_path = env::temp_dir().join(format!("dvbt_cam_tc_{}.img", std::process::id()));
+static G_TC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn decode_testcard_bytes_yuv420(tmp_dir: &Path, bytes: &[u8], w: i32, h: i32, stop: &AtomicBool) -> Option<Vec<u8>> {
+    let seq = G_TC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = tmp_dir.join(format!("tc_{}.img", seq));
     fs::write(&tmp_path, bytes).ok()?;
     let exe = resolve_cmd_exe("ffmpeg");
     let vf = format!(
@@ -1539,6 +2948,7 @@ fn run_testcard_feeder(
     mut stdin: ChildStdin,
     stop: Arc<AtomicBool>,
     tc_img: Arc<Mutex<(u64, Option<Arc<Vec<u8>>>)>>,
+    tmp_dir: PathBuf,
     w: i32,
     h: i32,
     fps_num: u64,
@@ -1559,7 +2969,7 @@ fn run_testcard_feeder(
             }
         });
         if let Some((seq, bytes)) = maybe_new {
-            if let Some(decoded) = decode_testcard_bytes_yuv420(&bytes, wu as i32, hu as i32, &stop) {
+            if let Some(decoded) = decode_testcard_bytes_yuv420(&tmp_dir, &bytes, wu as i32, hu as i32, &stop) {
                 cur_frame = decoded;
             }
             last_seq = seq;
@@ -1664,13 +3074,18 @@ impl ManagedProc {
         if self.exited.load(Ordering::Relaxed) {
             return;
         }
+        let mut had_stdin = false;
         if let Ok(mut guard) = self.stdin.lock() {
             if let Some(mut s) = guard.take() {
+                had_stdin = true;
                 let _ = s.write_all(b"q\n");
                 let _ = s.flush();
             }
         }
-        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        // In pipe modes (stdin handed to feeder), anullsrc or PiP inputs ignore pipe:0 EOF;
+        // cap graceful wait to 250 ms before escalating to SIGTERM/kill instead of hanging 1.5 s.
+        let eff_wait = if had_stdin { wait_ms } else { wait_ms.min(250) };
+        let deadline = Instant::now() + Duration::from_millis(eff_wait);
         while Instant::now() < deadline {
             if self.exited.load(Ordering::Relaxed) {
                 return;
@@ -1681,7 +3096,7 @@ impl ManagedProc {
                     return;
                 }
             }
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(20));
         }
         if self.exited.load(Ordering::Relaxed) {
             return;
@@ -1700,7 +3115,7 @@ impl ManagedProc {
                         return;
                     }
                 }
-                thread::sleep(Duration::from_millis(25));
+                thread::sleep(Duration::from_millis(20));
             }
             if !self.exited.load(Ordering::Relaxed) {
                 unsafe { kill(self.pid, 9); } // SIGKILL
@@ -1721,12 +3136,23 @@ impl ManagedProc {
     }
 
     fn wait_exit(&self) -> i32 {
-        if let Ok(mut ch) = self.child.lock() {
-            let rc = ch.wait().ok().and_then(|s| s.code()).unwrap_or(1);
-            self.exited.store(true, Ordering::Relaxed);
-            rc
-        } else {
-            1
+        // Poll try_wait() with short locks so stop_graceful() on Windows can never deadlock on self.child
+        loop {
+            match self.child.lock() {
+                Ok(mut ch) => match ch.try_wait() {
+                    Ok(Some(st)) => {
+                        self.exited.store(true, Ordering::Relaxed);
+                        return st.code().unwrap_or(1);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.exited.store(true, Ordering::Relaxed);
+                        return 1;
+                    }
+                },
+                Err(_) => return 1,
+            }
+            thread::sleep(Duration::from_millis(20));
         }
     }
 }
@@ -1738,18 +3164,30 @@ pub struct EngineState {
     pub mode: String,
     pub proc: Option<Arc<ManagedProc>>,
     pub started_at: Instant,
-    pub last_client_seen: Option<Instant>,
     pub stats_line: String,
     pub cmd_str: String,
     pub stderr_log: VecDeque<String>,
     pub last_stats_log: Option<Instant>,
     pub stream_used_nvenc: bool,
     pub stream_fallback_tried: bool,
+    pub stream_audio_retry: u8,
+    pub stream_force_silent_audio: bool,
     pub stream_got_frames: i32,
     pub active_encoder: String,
     pub ping_until: Option<Instant>,
+    pub ping_sent_instant: Option<Instant>,
+    pub ping_detected_for_sent: bool,
     pub last_ping_sent_ms: i64,
     pub ping_history: VecDeque<Json>,
+    pub optical_watch_req: bool,
+    pub optical_active: bool,
+    pub optical_chain_ms: Option<i64>,
+    pub optical_updated_ms: i64,
+    pub optical_frames: u64,
+    pub optical_ping_seq: u64,
+    pub optical_ping_chain_ms: Option<i64>,
+    pub optical_ping_max_green: i32,
+    pub optical_last_err: String,
     pub auto_login_failed_key: String,
 }
 
@@ -1766,10 +3204,15 @@ struct FrameState {
 
 pub struct CamEngine {
     pub state: Mutex<EngineState>,
+    lifecycle_mtx: Mutex<()>,
+    lifecycle_gen: AtomicU64,
     log_state: Mutex<LogState>,
     frame: (Mutex<FrameState>, Condvar),
-    overlay_wake: (Mutex<()>, Condvar),
+    fx_cam_frame: Arc<(Mutex<FrameState>, Condvar)>,
+    overlay_wake: (Mutex<u64>, Condvar),
     hb_wake: (Mutex<u64>, Condvar),
+    opt_wake: (Mutex<u64>, Condvar),
+    opt_child: Mutex<Option<Child>>,
     pub boot_id: String,
     runtime_tmp_dir: PathBuf,
     clock_file: String,
@@ -1779,11 +3222,15 @@ pub struct CamEngine {
     pub ffmpeg_ok: bool,
     input_tqs_ok: bool,
     pub nvenc_ok: bool,
+    hevc_nvenc_ok: bool,
     vt_ok: bool,
+    hevc_vt_ok: bool,
     gpu_name: String,
     nvenc_probe_err: String,
     nvenc_extra: Vec<String>,
     stop_bg: AtomicBool,
+    #[allow(dead_code)]
+    photos_seq: AtomicU64,
     slideshow_nav: Arc<AtomicI32>,
     slideshow_now: Arc<Mutex<String>>,
     screen_jpeg: Arc<Mutex<Option<Arc<Vec<u8>>>>>,
@@ -1814,7 +3261,7 @@ impl CamEngine {
         let ffmpeg_ok = which_exe("ffmpeg").is_some();
 
         // Run independent startup probes concurrently (~2x faster cold-start)
-        let (devices, input_tqs_ok, (gpu_name, nvenc_ok, nvenc_extra, nvenc_probe_err)) =
+        let (devices, input_tqs_ok, (gpu_name, nvenc_ok, hevc_nvenc_ok, vt_ok, hevc_vt_ok, nvenc_extra, nvenc_probe_err)) =
             thread::scope(|s| {
                 let h_dev = s.spawn(detect_devices);
                 let h_tqs = s.spawn(|| {
@@ -1833,51 +3280,99 @@ impl CamEngine {
                 });
                 let h_gpu = s.spawn(|| {
                     let mut gpu = String::new();
-                    if which_exe("nvidia-smi").is_some() {
-                        let (rc, out, _) = run_cmd_capture(
-                            &["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-                            3000,
-                        );
-                        if rc == 0 {
-                            if let Some(first) = out.lines().next() {
-                                gpu = first.trim().to_string();
-                            }
-                        }
-                    }
+                    #[allow(unused_mut)]
                     let mut ok = false;
+                    #[allow(unused_mut)]
+                    let mut hevc_nv = false;
+                    #[allow(unused_mut)]
+                    let mut vt = false;
+                    #[allow(unused_mut)]
+                    let mut hevc_vt = false;
+                    #[allow(unused_mut)]
                     let mut extra_ok = Vec::new();
                     let mut probe_err = String::new();
-                    if ffmpeg_ok {
-                        let cands: [&[&str]; 4] = [
-                            &["-cbr", "true", "-strict_gop", "1"],
-                            &["-cbr", "true"],
-                            &["-strict_gop", "1"],
-                            &[],
-                        ];
-                        for extra in cands {
-                            let mut cmd: Vec<&str> = vec![
-                                "ffmpeg", "-hide_banner", "-loglevel", "error",
-                                "-f", "lavfi", "-i", "color=c=black:s=1920x1080:r=30:d=0.1",
-                                "-c:v", "h264_nvenc", "-profile:v", "baseline", "-level:v", "4.0",
-                                "-preset", "p1", "-tune", "ull", "-rc", "cbr",
-                            ];
-                            cmd.extend_from_slice(extra);
-                            cmd.extend_from_slice(&[
-                                "-zerolatency", "1", "-delay", "0", "-bf", "0", "-no-scenecut", "1", "-aud", "1",
-                                "-b:v", "1350k", "-minrate", "1350k", "-maxrate", "1350k", "-bufsize", "270k",
-                                "-f", "null", "-",
-                            ]);
-                            let (rc, _, err_out) = run_cmd_capture(&cmd, 6000);
+                    #[cfg(target_os = "macos")]
+                    {
+                        if ffmpeg_ok {
+                            let (rc, _, err_out) = run_cmd_capture(
+                                &[
+                                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                                    "-f", "lavfi", "-i", "color=c=black:s=256x144:r=30:d=0.1",
+                                    "-c:v", "h264_videotoolbox", "-f", "null", "-",
+                                ],
+                                6000,
+                            );
                             if rc == 0 {
-                                ok = true;
-                                extra_ok = extra.iter().map(|x| x.to_string()).collect();
-                                probe_err.clear();
-                                break;
+                                vt = true;
+                                gpu = "Apple VideoToolbox".to_string();
+                                let (rc2, _, _) = run_cmd_capture(
+                                    &[
+                                        "ffmpeg", "-hide_banner", "-loglevel", "error",
+                                        "-f", "lavfi", "-i", "color=c=black:s=256x144:r=30:d=0.1",
+                                        "-c:v", "hevc_videotoolbox", "-f", "null", "-",
+                                    ],
+                                    6000,
+                                );
+                                hevc_vt = rc2 == 0;
+                            } else {
+                                probe_err = err_out.trim().to_string();
                             }
-                            probe_err = err_out.trim().to_string();
                         }
                     }
-                    (gpu, ok, extra_ok, probe_err)
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        if which_exe("nvidia-smi").is_some() {
+                            let (rc, out, _) = run_cmd_capture(
+                                &["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                                3000,
+                            );
+                            if rc == 0 {
+                                if let Some(first) = out.lines().next() {
+                                    gpu = first.trim().to_string();
+                                }
+                            }
+                        }
+                        if ffmpeg_ok {
+                            let cands: [&[&str]; 4] = [
+                                &["-cbr", "true", "-strict_gop", "1"],
+                                &["-cbr", "true"],
+                                &["-strict_gop", "1"],
+                                &[],
+                            ];
+                            for extra in cands {
+                                let mut cmd: Vec<&str> = vec![
+                                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                                    "-f", "lavfi", "-i", "color=c=black:s=1920x1080:r=30:d=0.1",
+                                    "-c:v", "h264_nvenc", "-profile:v", "baseline", "-level:v", "4.0",
+                                    "-preset", "p1", "-tune", "ull", "-rc", "cbr",
+                                ];
+                                cmd.extend_from_slice(extra);
+                                cmd.extend_from_slice(&[
+                                    "-zerolatency", "1", "-delay", "0", "-bf", "0", "-no-scenecut", "1", "-aud", "1",
+                                    "-b:v", "1350k", "-minrate", "1350k", "-maxrate", "1350k", "-bufsize", "270k",
+                                    "-f", "null", "-",
+                                ]);
+                                let (rc, _, err_out) = run_cmd_capture(&cmd, 6000);
+                                if rc == 0 {
+                                    ok = true;
+                                    extra_ok = extra.iter().map(|x| x.to_string()).collect();
+                                    probe_err.clear();
+                                    let (rc2, _, _) = run_cmd_capture(
+                                        &[
+                                            "ffmpeg", "-hide_banner", "-loglevel", "error",
+                                            "-f", "lavfi", "-i", "color=c=black:s=256x144:r=30:d=0.1",
+                                            "-c:v", "hevc_nvenc", "-preset", "p1", "-tune", "ll", "-forced-idr", "1", "-f", "null", "-",
+                                        ],
+                                        6000,
+                                    );
+                                    hevc_nv = rc2 == 0;
+                                    break;
+                                }
+                                probe_err = err_out.trim().to_string();
+                            }
+                        }
+                    }
+                    (gpu, ok, hevc_nv, vt, hevc_vt, extra_ok, probe_err)
                 });
                 (h_dev.join().unwrap(), h_tqs.join().unwrap(), h_gpu.join().unwrap())
             });
@@ -1896,24 +3391,38 @@ impl CamEngine {
             mode: "idle".to_string(),
             proc: None,
             started_at: Instant::now(),
-            last_client_seen: None,
             stats_line: String::new(),
             cmd_str: String::new(),
             stderr_log: VecDeque::new(),
             last_stats_log: None,
             stream_used_nvenc: false,
             stream_fallback_tried: false,
+            stream_audio_retry: 0,
+            stream_force_silent_audio: false,
             stream_got_frames: 0,
             active_encoder: String::new(),
             ping_until: None,
+            ping_sent_instant: None,
+            ping_detected_for_sent: false,
             last_ping_sent_ms: 0,
             ping_history: VecDeque::new(),
+            optical_watch_req: cfg!(target_os = "macos"),
+            optical_active: false,
+            optical_chain_ms: None,
+            optical_updated_ms: 0,
+            optical_frames: 0,
+            optical_ping_seq: 0,
+            optical_ping_chain_ms: None,
+            optical_ping_max_green: 0,
+            optical_last_err: String::new(),
             auto_login_failed_key: String::new(),
         };
         reconcile_devices(&mut st);
 
         let eng = Arc::new(Self {
             state: Mutex::new(st),
+            lifecycle_mtx: Mutex::new(()),
+            lifecycle_gen: AtomicU64::new(0),
             log_state: Mutex::new(LogState {
                 log_to_disk,
                 logs_dir: init_logs_dir,
@@ -1926,8 +3435,17 @@ impl CamEngine {
                 }),
                 Condvar::new(),
             ),
-            overlay_wake: (Mutex::new(()), Condvar::new()),
+            fx_cam_frame: Arc::new((
+                Mutex::new(FrameState {
+                    latest_jpeg: None,
+                    frame_seq: 0,
+                }),
+                Condvar::new(),
+            )),
+            overlay_wake: (Mutex::new(0), Condvar::new()),
             hb_wake: (Mutex::new(0), Condvar::new()),
+            opt_wake: (Mutex::new(0), Condvar::new()),
+            opt_child: Mutex::new(None),
             boot_id,
             runtime_tmp_dir,
             clock_file,
@@ -1937,11 +3455,14 @@ impl CamEngine {
             ffmpeg_ok,
             input_tqs_ok,
             nvenc_ok,
-            vt_ok: false,
+            hevc_nvenc_ok,
+            vt_ok,
+            hevc_vt_ok,
             gpu_name,
             nvenc_probe_err,
             nvenc_extra,
             stop_bg: AtomicBool::new(false),
+            photos_seq: AtomicU64::new(0),
             slideshow_nav: Arc::new(AtomicI32::new(0)),
             slideshow_now: Arc::new(Mutex::new(String::new())),
             screen_jpeg: Arc::new(Mutex::new(None)),
@@ -1956,6 +3477,8 @@ impl CamEngine {
         thread::spawn(move || bg.overlay_clock_loop());
         let bg_hb = Arc::clone(&eng);
         thread::spawn(move || bg_hb.tx_heartbeat_loop());
+        let bg_opt = Arc::clone(&eng);
+        thread::spawn(move || bg_opt.rx_optical_watch_loop());
 
         {
             let s = eng.state.lock().unwrap();
@@ -1983,8 +3506,13 @@ impl CamEngine {
         eng
     }
 
+    pub fn lifecycle_gen(&self) -> u64 {
+        self.lifecycle_gen.load(Ordering::Acquire)
+    }
+
     pub fn notify_overlay(&self) {
-        let _g = self.overlay_wake.0.lock().unwrap();
+        let mut g = self.overlay_wake.0.lock().unwrap();
+        *g = g.wrapping_add(1);
         self.overlay_wake.1.notify_all();
     }
 
@@ -1994,10 +3522,39 @@ impl CamEngine {
         self.hb_wake.1.notify_all();
     }
 
+    pub fn notify_optical(&self) {
+        let mut g = self.opt_wake.0.lock().unwrap();
+        *g = g.wrapping_add(1);
+        self.opt_wake.1.notify_all();
+    }
+
+    fn kill_optical_child(&self) {
+        if let Ok(mut oc) = self.opt_child.lock() {
+            if let Some(ref mut ch) = *oc {
+                let _ = ch.kill();
+            }
+        }
+    }
+
+    pub fn set_optical_watch(&self, enable: bool) {
+        {
+            let mut s = self.state.lock().unwrap();
+            s.optical_watch_req = enable || cfg!(target_os = "macos");
+        }
+        if !enable && !cfg!(target_os = "macos") {
+            self.kill_optical_child();
+        }
+        self.notify_optical();
+    }
+
     pub fn shutdown_bg(&self) {
         self.stop_bg.store(true, Ordering::Relaxed);
+        self.stop_native_screen();
+        self.stop_native_fx_cam();
+        self.kill_optical_child();
         self.notify_overlay();
         self.notify_heartbeat();
+        self.notify_optical();
         self.stop();
         let _ = fs::remove_dir_all(&self.runtime_tmp_dir);
     }
@@ -2041,6 +3598,7 @@ impl CamEngine {
     fn overlay_clock_loop(&self) {
         let mut prev_ping = false;
         while !self.stop_bg.load(Ordering::Relaxed) {
+            let gen_before = *self.overlay_wake.0.lock().unwrap();
             let (need, ping_on) = {
                 let s = self.state.lock().unwrap();
                 let need = s.mode == "streaming" && s.cfg.latency_overlay;
@@ -2055,28 +3613,233 @@ impl CamEngine {
                     prev_ping = ping_on;
                 }
                 let g = self.overlay_wake.0.lock().unwrap();
-                drop(self.overlay_wake.1.wait_timeout(g, Duration::from_millis(30)));
+                if *g == gen_before && !self.stop_bg.load(Ordering::Relaxed) {
+                    drop(self.overlay_wake.1.wait_timeout(g, Duration::from_millis(30)));
+                }
             } else {
                 if prev_ping {
                     atomic_write(&self.ping_file, "", 0);
                     prev_ping = false;
                 }
-                // True event-driven sleep: 0 wakeups/sec when idle or overlay disabled
-                let g = self.overlay_wake.0.lock().unwrap();
-                drop(self.overlay_wake.1.wait(g));
+                // True event-driven sleep: 0 wakeups/sec when idle or overlay disabled (generation-guarded against lost wakeups)
+                let mut g = self.overlay_wake.0.lock().unwrap();
+                while *g == gen_before && !self.stop_bg.load(Ordering::Relaxed) {
+                    g = self.overlay_wake.1.wait(g).unwrap();
+                }
             }
         }
     }
 
-    pub fn trigger_ping(&self) -> i64 {
+    fn rx_optical_watch_loop(&self) {
+        const W: usize = 320;
+        const H: usize = 136;
+        const FRAME_BYTES: usize = W * H * 3;
+        while !self.stop_bg.load(Ordering::Relaxed) {
+            let gen_before = *self.opt_wake.0.lock().unwrap();
+            let target = {
+                let s = self.state.lock().unwrap();
+                if self.ffmpeg_ok
+                    && s.mode == "streaming"
+                    && s.cfg.latency_overlay
+                    && s.optical_watch_req
+                    && !s.cfg.sdr_ip.is_empty()
+                    && is_safe_host(&s.cfg.sdr_ip)
+                {
+                    Some((s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone()))
+                } else {
+                    None
+                }
+            };
+            let (sdr_ip, sdr_tok) = match target {
+                Some(t) => t,
+                None => {
+                    {
+                        let mut s = self.state.lock().unwrap();
+                        s.optical_active = false;
+                    }
+                    let mut g = self.opt_wake.0.lock().unwrap();
+                    while *g == gen_before && !self.stop_bg.load(Ordering::Relaxed) {
+                        g = self.opt_wake.1.wait(g).unwrap();
+                    }
+                    continue;
+                }
+            };
+
+            let url = format!("http://{}:8088/stream.ts", sdr_ip);
+            let exe = resolve_cmd_exe("ffmpeg");
+            let mut cmd = Command::new(&exe);
+            hide_console(&mut cmd);
+            cmd.args([
+                "-hide_banner", "-loglevel", "error",
+                "-fflags", "+nobuffer+discardcorrupt",
+                "-flags", "low_delay",
+                "-probesize", "350000", "-analyzeduration", "900000",
+                "-rw_timeout", "5000000",
+            ]);
+            if !sdr_tok.is_empty() {
+                cmd.args(["-headers", &format!("Authorization: Bearer {}\r\n", sdr_tok)]);
+            }
+            cmd.args([
+                "-i", &url,
+                "-vf", "crop=iw*0.36:ih*0.30:iw*0.64:ih*0.04,scale=320:136:flags=fast_bilinear,format=rgb24",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+            let mut ch = match cmd.spawn() {
+                Ok(c) => c,
+                Err(_) => {
+                    if let Ok(mut s) = self.state.lock() {
+                        s.optical_active = false;
+                        s.optical_last_err = "spawn_failed".to_string();
+                    }
+                    let g = self.opt_wake.0.lock().unwrap();
+                    if *g == gen_before && !self.stop_bg.load(Ordering::Relaxed) {
+                        drop(self.opt_wake.1.wait_timeout(g, Duration::from_millis(1200)));
+                    }
+                    continue;
+                }
+            };
+            let mut out_pipe = match ch.stdout.take() {
+                Some(p) => p,
+                None => {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                    continue;
+                }
+            };
+            {
+                let mut oc = self.opt_child.lock().unwrap();
+                *oc = Some(ch);
+            }
+            {
+                let mut s = self.state.lock().unwrap();
+                s.optical_active = true;
+                s.optical_last_err.clear();
+            }
+
+            let mut frame = vec![0u8; FRAME_BYTES];
+            let mut med_win: VecDeque<i64> = VecDeque::with_capacity(5);
+            let mut last_bar_scan = Instant::now() - Duration::from_secs(1);
+
+            loop {
+                if self.stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let still_want = {
+                    let s = self.state.lock().unwrap();
+                    s.mode == "streaming" && s.cfg.latency_overlay && s.optical_watch_req && s.cfg.sdr_ip == sdr_ip
+                };
+                if !still_want {
+                    break;
+                }
+                let mut got = 0usize;
+                let mut eof = false;
+                while got < FRAME_BYTES {
+                    match out_pipe.read(&mut frame[got..]) {
+                        Ok(0) | Err(_) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => got += n,
+                    }
+                }
+                if eof || got < FRAME_BYTES {
+                    break;
+                }
+
+                let now_inst = Instant::now();
+                let do_bar = now_inst.duration_since(last_bar_scan) >= Duration::from_millis(240);
+                let bar_ms = if do_bar {
+                    last_bar_scan = now_inst;
+                    decode_optical_bar_rgb24(&frame, W, H)
+                } else {
+                    None
+                };
+
+                let (want_ping, ping_elapsed_ms) = {
+                    let s = self.state.lock().unwrap();
+                    if let Some(sent_at) = s.ping_sent_instant {
+                        let el = sent_at.elapsed().as_millis() as i64;
+                        (!s.ping_detected_for_sent && el <= 15000, el)
+                    } else {
+                        (false, 0)
+                    }
+                };
+                let green_hits = if want_ping {
+                    count_green_ping_rgb24(&frame, W, H)
+                } else {
+                    0
+                };
+
+                let mut ping_log: Option<(i64, i32)> = None;
+                {
+                    let mut s = self.state.lock().unwrap();
+                    s.optical_frames = s.optical_frames.wrapping_add(1);
+                    if let Some(dms) = bar_ms {
+                        med_win.push_back(dms);
+                        while med_win.len() > 5 {
+                            med_win.pop_front();
+                        }
+                        let mut sorted: Vec<i64> = med_win.iter().copied().collect();
+                        sorted.sort_unstable();
+                        s.optical_chain_ms = Some(sorted[sorted.len() / 2]);
+                        s.optical_updated_ms = unix_ms();
+                    }
+                    if want_ping {
+                        if green_hits > s.optical_ping_max_green {
+                            s.optical_ping_max_green = green_hits;
+                        }
+                        if green_hits >= 120 && ping_elapsed_ms >= 200 {
+                            s.ping_detected_for_sent = true;
+                            s.optical_ping_chain_ms = Some(ping_elapsed_ms);
+                            s.optical_ping_seq = s.optical_ping_seq.wrapping_add(1);
+                            ping_log = Some((ping_elapsed_ms, green_hits));
+                        }
+                    }
+                }
+                if let Some((ems, hits)) = ping_log {
+                    self.log_event("PING", &format!("server_rx detected green PING chain={}ms hits={}", ems, hits));
+                }
+            }
+
+            {
+                let mut oc = self.opt_child.lock().unwrap();
+                if let Some(mut c) = oc.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+            {
+                let mut s = self.state.lock().unwrap();
+                s.optical_active = false;
+            }
+            // Brief backoff before reconnecting when RX isn't locked yet
+            let g = self.opt_wake.0.lock().unwrap();
+            if *g == gen_before && !self.stop_bg.load(Ordering::Relaxed) {
+                drop(self.opt_wake.1.wait_timeout(g, Duration::from_millis(900)));
+            }
+        }
+    }
+
+    pub fn trigger_ping_opts(&self, enable_server_watch: bool) -> i64 {
         let ms = unix_ms();
         {
             let mut s = self.state.lock().unwrap();
             s.last_ping_sent_ms = ms;
             s.ping_until = Some(Instant::now() + Duration::from_millis(550));
+            s.ping_sent_instant = Some(Instant::now());
+            s.ping_detected_for_sent = false;
+            s.optical_ping_max_green = 0;
+            if enable_server_watch {
+                s.optical_watch_req = true;
+            }
         }
         atomic_write(&self.ping_file, "PING", 4);
         self.notify_overlay();
+        self.notify_optical();
         ms
     }
 
@@ -2114,6 +3877,23 @@ impl CamEngine {
         }
     }
 
+    pub fn log_fx_event(&self, msg: &str, save_dir: &str) {
+        let clean: String = msg.chars().take(400).collect();
+        let line = format!("[{}] [FX] {}", now_ymd_hms_ms(), clean);
+        self.log_event("FX", &clean);
+        let dir_trim = save_dir.trim();
+        if !dir_trim.is_empty() && is_safe_dir_path(dir_trim) {
+            let p = Path::new(dir_trim);
+            if p.is_dir() {
+                let lp = p.join("dvbt_cam_fx_live.log");
+                let trunc = fs::metadata(&lp).map(|m| m.len() > 512 * 1024).unwrap_or(false);
+                if let Ok(mut f) = OpenOptions::new().create(true).write(true).append(!trunc).truncate(trunc).open(&lp) {
+                    let _ = writeln!(f, "{}", line);
+                }
+            }
+        }
+    }
+
     pub fn clear_live_log(&self) {
         self.log_state.lock().unwrap().live_log.clear();
     }
@@ -2121,6 +3901,275 @@ impl CamEngine {
     pub fn nav_slideshow(&self, dir: i32) {
         if dir != 0 {
             self.slideshow_nav.store(if dir > 0 { 1 } else { -1 }, Ordering::Relaxed);
+        }
+    }
+
+    pub fn list_photo_albums(&self) -> Json {
+        #[cfg(target_os = "macos")]
+        {
+            let mut buf = vec![0u8; 262_144];
+            unsafe {
+                dvbt_macos_list_photo_albums(
+                    buf.as_mut_ptr() as *mut std::ffi::c_char,
+                    buf.len() as std::ffi::c_int,
+                );
+            }
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let txt = String::from_utf8_lossy(&buf[..end]);
+            if let Some(j) = Json::parse(&txt) {
+                return j;
+            }
+            let mut e = Json::object();
+            e.set("ok", false);
+            e.set("supported", true);
+            e.set("error", "Failed to read Apple Photos library.");
+            e
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut e = Json::object();
+            e.set("ok", false);
+            e.set("supported", false);
+            e.set("error", "Apple Photos library integration is only available on macOS.");
+            e
+        }
+    }
+
+    pub fn select_photo_album(&self, album_id: &str) -> Json {
+        #[cfg(target_os = "macos")]
+        {
+            let aid = album_id.trim();
+            if aid.is_empty() {
+                let mut e = Json::object();
+                e.set("ok", false);
+                e.set("error", "Select a Photos album first.");
+                return e;
+            }
+            let seq = self.photos_seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            let dest = self.runtime_tmp_dir.join(format!("photos_album_{}", seq));
+            let dest_s = dest.to_string_lossy().to_string();
+            let c_aid = match std::ffi::CString::new(aid) {
+                Ok(c) => c,
+                Err(_) => {
+                    let mut e = Json::object();
+                    e.set("ok", false);
+                    e.set("error", "Invalid album identifier.");
+                    return e;
+                }
+            };
+            let c_dest = match std::ffi::CString::new(dest_s.as_str()) {
+                Ok(c) => c,
+                Err(_) => {
+                    let mut e = Json::object();
+                    e.set("ok", false);
+                    e.set("error", "Invalid cache directory path.");
+                    return e;
+                }
+            };
+            let mut err_buf = vec![0u8; 512];
+            let count = unsafe {
+                dvbt_macos_export_photo_album(
+                    c_aid.as_ptr(),
+                    c_dest.as_ptr(),
+                    120,
+                    err_buf.as_mut_ptr() as *mut std::ffi::c_char,
+                    err_buf.len() as std::ffi::c_int,
+                )
+            };
+            if count < 0 {
+                let end = err_buf.iter().position(|&b| b == 0).unwrap_or(err_buf.len());
+                let msg = String::from_utf8_lossy(&err_buf[..end]).trim().to_string();
+                let mut e = Json::object();
+                e.set("ok", false);
+                e.set("error", if msg.is_empty() { "Failed to load Photos album." } else { msg.as_str() });
+                return e;
+            }
+            scan_slideshow_summary(&dest_s)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = album_id;
+            let mut e = Json::object();
+            e.set("ok", false);
+            e.set("error", "Apple Photos library integration is only available on macOS.");
+            e
+        }
+    }
+
+    pub fn list_screen_sources(&self) -> Json {
+        #[cfg(target_os = "macos")]
+        {
+            let mut buf = vec![0u8; 262_144];
+            unsafe {
+                dvbt_macos_list_screen_sources(
+                    buf.as_mut_ptr() as *mut std::ffi::c_char,
+                    buf.len() as std::ffi::c_int,
+                );
+            }
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let txt = String::from_utf8_lossy(&buf[..end]);
+            if let Some(j) = Json::parse(&txt) {
+                return j;
+            }
+            let mut e = Json::object();
+            e.set("ok", false);
+            e.set("supported", true);
+            e.set("error", "Failed to enumerate macOS displays and windows.");
+            e
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut e = Json::object();
+            e.set("ok", false);
+            e.set("supported", false);
+            e.set("error", "Native screen picker is only needed on macOS.");
+            e
+        }
+    }
+
+    pub fn start_native_screen(&self, source_id: &str) -> Json {
+        #[cfg(target_os = "macos")]
+        {
+            let sid = source_id.trim();
+            if sid.is_empty() {
+                let mut e = Json::object();
+                e.set("ok", false);
+                e.set("error", "Select a display or window first.");
+                return e;
+            }
+            let (max_w, max_h) = {
+                let s = self.state.lock().unwrap();
+                (s.cfg.width.clamp(320, 1920), s.cfg.height.clamp(180, 1080))
+            };
+            let sink_lock = MACOS_SCREEN_SINK.get_or_init(|| Mutex::new(None));
+            if let Ok(mut g) = sink_lock.lock() {
+                *g = Some(Arc::clone(&self.screen_jpeg));
+            }
+            let c_sid = match std::ffi::CString::new(sid) {
+                Ok(c) => c,
+                Err(_) => {
+                    let mut e = Json::object();
+                    e.set("ok", false);
+                    e.set("error", "Invalid screen source identifier.");
+                    return e;
+                }
+            };
+            let mut err_buf = vec![0u8; 512];
+            let ok = unsafe {
+                dvbt_macos_start_screen_capture(
+                    c_sid.as_ptr(),
+                    max_w as std::ffi::c_int,
+                    max_h as std::ffi::c_int,
+                    macos_screen_frame_cb,
+                    err_buf.as_mut_ptr() as *mut std::ffi::c_char,
+                    err_buf.len() as std::ffi::c_int,
+                )
+            };
+            if ok == 1 {
+                let mut r = Json::object();
+                r.set("ok", true);
+                r.set("source_id", sid);
+                r
+            } else {
+                let end = err_buf.iter().position(|&b| b == 0).unwrap_or(err_buf.len());
+                let msg = String::from_utf8_lossy(&err_buf[..end]).trim().to_string();
+                let mut e = Json::object();
+                e.set("ok", false);
+                e.set("error", if msg.is_empty() { "Failed to start ScreenCaptureKit capture." } else { msg.as_str() });
+                e
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = source_id;
+            let mut e = Json::object();
+            e.set("ok", false);
+            e.set("error", "Native ScreenCaptureKit is only available on macOS.");
+            e
+        }
+    }
+
+    pub fn stop_native_screen(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe {
+                dvbt_macos_stop_screen_capture();
+            }
+            if let Some(lock) = MACOS_SCREEN_SINK.get() {
+                if let Ok(mut g) = lock.lock() {
+                    *g = None;
+                }
+            }
+        }
+    }
+
+    pub fn start_native_fx_cam(&self, dev_name: &str) -> Json {
+        #[cfg(target_os = "macos")]
+        {
+            let dev = if dev_name.trim().is_empty() {
+                self.state.lock().unwrap().cfg.video_dev.clone()
+            } else {
+                dev_name.trim().to_string()
+            };
+            let sink_lock = MACOS_FXCAM_SINK.get_or_init(|| Mutex::new(None));
+            if let Ok(mut g) = sink_lock.lock() {
+                *g = Some(Arc::clone(&self.fx_cam_frame));
+            }
+            if let Ok(mut fs) = self.fx_cam_frame.0.lock() {
+                fs.latest_jpeg = None;
+            }
+            let c_dev = std::ffi::CString::new(dev.as_str()).unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
+            let mut err_buf = vec![0u8; 512];
+            let ok = unsafe {
+                dvbt_macos_start_fx_cam(
+                    c_dev.as_ptr(),
+                    1280,
+                    720,
+                    macos_fx_cam_frame_cb,
+                    err_buf.as_mut_ptr() as *mut std::ffi::c_char,
+                    err_buf.len() as std::ffi::c_int,
+                )
+            };
+            if ok == 1 {
+                self.log_event("FXCAM", &format!("started native AVFoundation YUV->CPU capture dev={}", dev));
+                let mut r = Json::object();
+                r.set("ok", true);
+                r.set("video_dev", dev);
+                r
+            } else {
+                let end = err_buf.iter().position(|&b| b == 0).unwrap_or(err_buf.len());
+                let msg = String::from_utf8_lossy(&err_buf[..end]).trim().to_string();
+                self.log_event("FXCAM", &format!("start failed dev={} err={}", dev, msg));
+                let mut e = Json::object();
+                e.set("ok", false);
+                e.set("error", if msg.is_empty() { "Failed to start native macOS FX camera." } else { msg.as_str() });
+                e
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = dev_name;
+            let mut e = Json::object();
+            e.set("ok", false);
+            e.set("error", "Native FX camera capture is only used on macOS.");
+            e
+        }
+    }
+
+    pub fn stop_native_fx_cam(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe {
+                dvbt_macos_stop_fx_cam();
+            }
+            if let Some(lock) = MACOS_FXCAM_SINK.get() {
+                if let Ok(mut g) = lock.lock() {
+                    *g = None;
+                }
+            }
+        }
+        if let Ok(mut fs) = self.fx_cam_frame.0.lock() {
+            fs.latest_jpeg = None;
         }
     }
 
@@ -2133,6 +4182,7 @@ impl CamEngine {
     }
 
     pub fn clear_screen_jpeg(&self) {
+        self.stop_native_screen();
         if let Ok(mut g) = self.screen_jpeg.lock() {
             *g = None;
         }
@@ -2152,14 +4202,40 @@ impl CamEngine {
         false
     }
 
+    pub fn start_ntsc_card(&self, std_s: &str) -> bool {
+        let mut s = self.state.lock().unwrap();
+        s.last_error.clear();
+        s.mode = "streaming".to_string();
+        s.stats_line = if std_s == "ntsc_fm" {
+            "NTSC FM-ATV SMPTE Color Bars + 6.0 MHz FM Audio (Onboard SDR TX)".to_string()
+        } else {
+            "NTSC AM-VSB SMPTE Color Bars + 4.5 MHz FM Audio (Onboard SDR TX)".to_string()
+        };
+        true
+    }
+
     pub fn stop(&self) {
+        self.lifecycle_gen.fetch_add(1, Ordering::AcqRel);
         let old = {
             let mut s = self.state.lock().unwrap();
             s.stats_line.clear();
             s.last_error.clear();
             s.mode = "idle".to_string();
+            s.stream_audio_retry = 0;
+            s.stream_force_silent_audio = false;
+            s.optical_active = false;
+            s.optical_chain_ms = None;
+            s.ping_sent_instant = None;
+            s.ping_detected_for_sent = false;
             s.proc.take()
         };
+        if let Ok(mut fs) = self.frame.0.lock() {
+            fs.latest_jpeg = None;
+        }
+        self.kill_optical_child();
+        self.notify_optical();
+        self.notify_overlay();
+        self.notify_heartbeat();
         if let Ok(mut l) = self.slideshow_now.lock() {
             l.clear();
         }
@@ -2178,7 +4254,7 @@ impl CamEngine {
         }
         args.push("-threads".to_string());
         args.push("2".to_string());
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             if v4l2_lim {
                 args.push("-color_range".to_string());
@@ -2197,6 +4273,22 @@ impl CamEngine {
                 cap_fps.to_string(),
                 "-i".to_string(),
                 s.cfg.video_dev.clone(),
+            ]);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (use_mjpeg, v4l2_lim);
+            args.extend([
+                "-f".to_string(),
+                "avfoundation".to_string(),
+                "-pixel_format".to_string(),
+                "nv12".to_string(),
+                "-video_size".to_string(),
+                format!("{}x{}", cap_w, cap_h),
+                "-framerate".to_string(),
+                cap_fps.to_string(),
+                "-i".to_string(),
+                format!("{}:none", s.cfg.video_dev),
             ]);
         }
         #[cfg(windows)]
@@ -2222,13 +4314,21 @@ impl CamEngine {
     }
 
     fn append_audio_input(&self, args: &mut Vec<String>, s: &EngineState) {
+        if s.stream_force_silent_audio {
+            args.extend(
+                ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+                    .iter()
+                    .map(|x| x.to_string()),
+            );
+            return;
+        }
         let add_tqs = |a: &mut Vec<String>, ok: bool, sz: &str| {
             if ok {
                 a.push("-thread_queue_size".to_string());
                 a.push(sz.to_string());
             }
         };
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             if let Some(rest) = s.cfg.audio_dev.strip_prefix("pulse:") {
                 add_tqs(args, self.input_tqs_ok, "256");
@@ -2236,6 +4336,24 @@ impl CamEngine {
             } else if let Some(rest) = s.cfg.audio_dev.strip_prefix("alsa:") {
                 add_tqs(args, self.input_tqs_ok, "256");
                 args.extend(["-f", "alsa", "-ar", "48000", "-ac", "2", "-i", rest].iter().map(|x| x.to_string()));
+            } else {
+                args.extend(
+                    ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+                        .iter()
+                        .map(|x| x.to_string()),
+                );
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(rest) = s.cfg.audio_dev.strip_prefix("avf:") {
+                add_tqs(args, self.input_tqs_ok, "256");
+                args.extend([
+                    "-f".to_string(),
+                    "avfoundation".to_string(),
+                    "-i".to_string(),
+                    format!(":{}", rest),
+                ]);
             } else {
                 args.extend(
                     ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
@@ -2300,7 +4418,7 @@ impl CamEngine {
         let w = (s.cfg.width.clamp(160, 3840)) & !1;
         let h = (s.cfg.height.clamp(120, 2160)) & !1;
         let (out_fps, fps_num, fps_den) = Self::parse_out_fps(&s.cfg.fps);
-        let has_pip = s.cfg.pip_mode != "off" && !s.cfg.video_dev.is_empty();
+        let has_pip = s.cfg.input_mode == "slideshow" && s.cfg.pip_mode != "off" && !s.cfg.video_dev.is_empty();
         let (pip_w, pip_h, _, _) = Self::pip_geometry(&s.cfg);
         let (ss_w, ss_h) = if has_pip && s.cfg.pip_swap { (pip_w, pip_h) } else { (w, h) };
 
@@ -2358,7 +4476,7 @@ impl CamEngine {
         let w = (s.cfg.width.clamp(160, 3840)) & !1;
         let h = (s.cfg.height.clamp(120, 2160)) & !1;
         let (out_fps, fps_num, fps_den) = Self::parse_out_fps(&s.cfg.fps);
-        let has_pip = s.cfg.pip_mode != "off" && !s.cfg.video_dev.is_empty();
+        let has_pip = s.cfg.input_mode == "slideshow" && s.cfg.pip_mode != "off" && !s.cfg.video_dev.is_empty();
         let (pip_w, pip_h, _, _) = Self::pip_geometry(&s.cfg);
         let (ss_w, ss_h) = if has_pip && s.cfg.pip_swap { (pip_w, pip_h) } else { (w, h) };
 
@@ -2447,7 +4565,7 @@ impl CamEngine {
         (args, spec, false, "1:a:0".to_string())
     }
 
-    fn build_capture_inputs(&self, s: &EngineState, with_audio: bool, _preview_only: bool) -> (Vec<String>, String) {
+    fn build_capture_inputs(&self, s: &EngineState, with_audio: bool) -> (Vec<String>, String) {
         let w = s.cfg.width.clamp(160, 3840);
         let h = s.cfg.height.clamp(120, 2160);
         let cap_fps = if s.cfg.fps == "29.97" || s.cfg.fps == "30" {
@@ -2484,7 +4602,9 @@ impl CamEngine {
         // Cap MJPEG decoder to 2 threads (avoids 24-thread frame buffering & 180MB RSS on high-core CPUs)
         args.push("-threads".to_string());
         args.push("2".to_string());
-        #[cfg(unix)]
+        #[allow(unused_mut)]
+        let mut audio_map = "1:a:0".to_string();
+        #[cfg(target_os = "linux")]
         {
             if v4l2_lim {
                 // Tell FFmpeg's mjpeg/v4l2 decoder the camera sends TV-range (16-235) YUV so
@@ -2507,19 +4627,31 @@ impl CamEngine {
                 s.cfg.video_dev.clone(),
             ]);
             if with_audio {
-                if let Some(rest) = s.cfg.audio_dev.strip_prefix("pulse:") {
-                    add_tqs(&mut args, self.input_tqs_ok, "256");
-                    args.extend(["-f", "pulse", "-ar", "48000", "-ac", "2", "-i", rest].iter().map(|x| x.to_string()));
-                } else if let Some(rest) = s.cfg.audio_dev.strip_prefix("alsa:") {
-                    add_tqs(&mut args, self.input_tqs_ok, "256");
-                    args.extend(["-f", "alsa", "-ar", "48000", "-ac", "2", "-i", rest].iter().map(|x| x.to_string()));
-                } else {
-                    args.extend(
-                        ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
-                            .iter()
-                            .map(|x| x.to_string()),
-                    );
-                }
+                self.append_audio_input(&mut args, s);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (use_mjpeg, v4l2_lim);
+            // Open video and audio as TWO separate AVFoundation inputs ("<cam>:none" + ":<audio>").
+            // Combining both in a single "-i <cam>:<audio>" AVCaptureSession frequently causes FFmpeg's
+            // avfoundation get_audio_config() to fail with "audio format is not supported" (EIO) while
+            // VDCAssistant negotiates 1080p NV12 on camera switches!
+            args.extend([
+                "-f".to_string(),
+                "avfoundation".to_string(),
+                "-pixel_format".to_string(),
+                "nv12".to_string(),
+                "-video_size".to_string(),
+                format!("{}x{}", cap_w, cap_h),
+                "-framerate".to_string(),
+                cap_fps,
+                "-i".to_string(),
+                format!("{}:none", s.cfg.video_dev),
+            ]);
+            if with_audio {
+                self.append_audio_input(&mut args, s);
+                audio_map = "1:a:0".to_string();
             }
         }
         #[cfg(windows)]
@@ -2542,31 +4674,18 @@ impl CamEngine {
                 format!("video={}", s.cfg.video_dev),
             ]);
             if with_audio {
-                if let Some(rest) = s.cfg.audio_dev.strip_prefix("dshow:") {
-                    add_tqs(&mut args, self.input_tqs_ok, "256");
-                    args.extend([
-                        "-f".to_string(),
-                        "dshow".to_string(),
-                        "-audio_buffer_size".to_string(),
-                        "20".to_string(),
-                        "-i".to_string(),
-                        format!("audio={}", rest),
-                    ]);
-                } else {
-                    args.extend(
-                        ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
-                            .iter()
-                            .map(|x| x.to_string()),
-                    );
-                }
+                self.append_audio_input(&mut args, s);
             }
         }
-        (args, "1:a:0".to_string())
+        (args, audio_map)
     }
 
     pub fn start_preview(self: &Arc<Self>, override_cfg: Option<&Json>) -> bool {
-        let (old, vdev, is_ss, is_scr, is_tc, has_pip) = {
+        let _lc = self.lifecycle_mtx.lock().unwrap();
+        let my_gen = self.lifecycle_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let (cfg_to_save, ss_dir_check, is_ss, is_scr, is_tc, has_pip, vdev) = {
             let mut s = self.state.lock().unwrap();
+            let mut cfg_save = None;
             if let Some(ov) = override_cfg {
                 if ov.get("auto").as_bool(false)
                     && (s.mode == "streaming" || s.mode == "preview")
@@ -2576,37 +4695,50 @@ impl CamEngine {
                 }
                 s.cfg.merge_from(ov, false);
                 reconcile_devices(&mut s);
-                save_config(&s.cfg);
+                cfg_save = Some(s.cfg.clone());
             }
             let is_ss = s.cfg.input_mode == "slideshow";
-            let is_scr = s.cfg.input_mode == "screen";
+            let is_scr = s.cfg.input_mode == "screen" || (s.cfg.input_mode == "camera" && s.cfg.fx_active);
             let is_tc = s.cfg.input_mode == "testcard";
-            let has_pip = (is_ss || is_scr) && s.cfg.pip_mode != "off" && !s.cfg.video_dev.is_empty();
-            if is_ss {
-                if s.cfg.slideshow_dir.is_empty() || !Path::new(&s.cfg.slideshow_dir).is_dir() {
-                    s.last_error = "Select a valid Slideshow folder first.".to_string();
-                    return false;
-                }
-                if scan_slideshow_dir(&s.cfg.slideshow_dir).is_empty() {
-                    s.last_error = "No supported images or video clips found in slideshow folder.".to_string();
-                    return false;
-                }
-            } else if !is_scr && !is_tc && s.cfg.video_dev.is_empty() {
+            let has_pip = (is_ss || s.cfg.input_mode == "screen") && s.cfg.pip_mode != "off" && !s.cfg.video_dev.is_empty();
+            let ss_dir = if is_ss { Some(s.cfg.slideshow_dir.clone()) } else { None };
+            if !is_ss && !is_scr && !is_tc && s.cfg.video_dev.is_empty() {
                 s.last_error = "No USB webcam selected or detected.".to_string();
+                drop(s);
+                if let Some(c) = cfg_save { save_config(&c); }
                 return false;
             }
+            (cfg_save, ss_dir, is_ss, is_scr, is_tc, has_pip, s.cfg.video_dev.clone())
+        };
+        if let Some(c) = cfg_to_save { save_config(&c); }
+        if let Some(ref d) = ss_dir_check {
+            if d.is_empty() || !Path::new(d).is_dir() {
+                self.state.lock().unwrap().last_error = "Select a valid Slideshow folder first.".to_string();
+                return false;
+            }
+            if scan_slideshow_dir(d).is_empty() {
+                self.state.lock().unwrap().last_error = "No supported images or video clips found in slideshow folder.".to_string();
+                return false;
+            }
+        }
+        let old = {
+            let mut s = self.state.lock().unwrap();
             s.last_error.clear();
             s.active_encoder.clear();
             s.mode = "idle".to_string();
-            (s.proc.take(), s.cfg.video_dev.clone(), is_ss, is_scr, is_tc, has_pip)
+            s.proc.take()
         };
         let is_pipe = is_ss || is_scr || is_tc;
         if let Some(p) = old {
             p.stop_graceful(1200);
-            thread::sleep(Duration::from_millis(80));
+            thread::sleep(Duration::from_millis(if cfg!(target_os = "macos") { 350 } else { 80 }));
         }
         if !is_pipe || has_pip {
+            self.stop_native_fx_cam();
             cam_ctrl::ensure_awake(&vdev);
+        }
+        if self.lifecycle_gen.load(Ordering::Acquire) != my_gen || self.stop_bg.load(Ordering::Relaxed) {
+            return false;
         }
         let (cmd, feed_spec) = {
             let s = self.state.lock().unwrap();
@@ -2669,7 +4801,7 @@ impl CamEngine {
                 let use_mjpeg = vdev_info.map(|v| v.mjpeg).unwrap_or(true);
                 let v4l2_lim = vdev_info.map(|v| v.v4l2_limited).unwrap_or(false);
                 let v4l2_709 = vdev_info.map(|v| v.v4l2_bt709).unwrap_or(false);
-                let (mut c, _) = self.build_capture_inputs(&s, false, true);
+                let (mut c, _) = self.build_capture_inputs(&s, false);
                 if use_mjpeg && !v4l2_lim {
                     // Zero-copy 720p30 hardware MJPEG passthrough: 0% FFmpeg encode/decode CPU, -56% WebKit decode CPU
                     c.extend(
@@ -2699,57 +4831,115 @@ impl CamEngine {
                 (c, None)
             }
         };
-        self.spawn_ffmpeg(cmd, "preview", feed_spec)
+        self.spawn_ffmpeg(cmd, "preview", feed_spec, my_gen)
     }
 
     pub fn start_stream(self: &Arc<Self>, override_cfg: Option<&Json>, force_sw: bool) -> bool {
-        let (old, vdev, is_ss, is_scr, is_tc, has_pip) = {
+        self.start_stream_inner(override_cfg, force_sw, false, None)
+    }
+
+    fn start_stream_inner(
+        self: &Arc<Self>,
+        override_cfg: Option<&Json>,
+        force_sw: bool,
+        keep_retry_state: bool,
+        expected_gen: Option<u64>,
+    ) -> bool {
+        let _lc = self.lifecycle_mtx.lock().unwrap();
+        if self.stop_bg.load(Ordering::Relaxed) {
+            return false;
+        }
+        if let Some(eg) = expected_gen {
+            if self.lifecycle_gen.load(Ordering::Acquire) != eg {
+                return false;
+            }
+        }
+        let my_gen = self.lifecycle_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let (cfg_to_save, ss_dir_check, is_ss, is_scr, is_tc, has_pip, vdev) = {
             let mut s = self.state.lock().unwrap();
+            let mut cfg_save = None;
             if let Some(ov) = override_cfg {
                 s.cfg.merge_from(ov, false);
                 reconcile_devices(&mut s);
-                save_config(&s.cfg);
+                cfg_save = Some(s.cfg.clone());
+            }
+            if !keep_retry_state {
+                s.stream_audio_retry = 0;
+                s.stream_force_silent_audio = false;
             }
             if s.cfg.sdr_ip.is_empty() || !is_safe_host(&s.cfg.sdr_ip) {
                 s.last_error = "Enter a valid LibreSDR IP address first.".to_string();
+                drop(s);
+                if let Some(c) = cfg_save { save_config(&c); }
                 return false;
             }
             let is_ss = s.cfg.input_mode == "slideshow";
-            let is_scr = s.cfg.input_mode == "screen";
+            let is_scr = s.cfg.input_mode == "screen" || (s.cfg.input_mode == "camera" && s.cfg.fx_active);
             let is_tc = s.cfg.input_mode == "testcard";
-            let has_pip = (is_ss || is_scr) && s.cfg.pip_mode != "off" && !s.cfg.video_dev.is_empty();
-            if is_ss {
-                if s.cfg.slideshow_dir.is_empty() || !Path::new(&s.cfg.slideshow_dir).is_dir() {
-                    s.last_error = "Select a valid Slideshow folder first.".to_string();
-                    return false;
-                }
-                if scan_slideshow_dir(&s.cfg.slideshow_dir).is_empty() {
-                    s.last_error = "No supported images or video clips found in slideshow folder.".to_string();
-                    return false;
-                }
-            } else if !is_scr && !is_tc && s.cfg.video_dev.is_empty() {
+            let has_pip = (is_ss || s.cfg.input_mode == "screen") && s.cfg.pip_mode != "off" && !s.cfg.video_dev.is_empty();
+            let ss_dir = if is_ss { Some(s.cfg.slideshow_dir.clone()) } else { None };
+            if !is_ss && !is_scr && !is_tc && s.cfg.video_dev.is_empty() {
                 s.last_error = "No USB webcam selected or detected.".to_string();
+                drop(s);
+                if let Some(c) = cfg_save { save_config(&c); }
                 return false;
             }
-            s.last_error.clear();
+            (cfg_save, ss_dir, is_ss, is_scr, is_tc, has_pip, s.cfg.video_dev.clone())
+        };
+        if let Some(c) = cfg_to_save { save_config(&c); }
+        if let Some(ref d) = ss_dir_check {
+            if d.is_empty() || !Path::new(d).is_dir() {
+                self.state.lock().unwrap().last_error = "Select a valid Slideshow folder first.".to_string();
+                return false;
+            }
+            if scan_slideshow_dir(d).is_empty() {
+                self.state.lock().unwrap().last_error = "No supported images or video clips found in slideshow folder.".to_string();
+                return false;
+            }
+        }
+        let old = {
+            let mut s = self.state.lock().unwrap();
+            if !keep_retry_state {
+                s.last_error.clear();
+            }
             s.active_encoder.clear();
             s.mode = "idle".to_string();
-            (s.proc.take(), s.cfg.video_dev.clone(), is_ss, is_scr, is_tc, has_pip)
+            s.proc.take()
         };
         let is_pipe = is_ss || is_scr || is_tc;
         if let Some(p) = old {
             p.stop_graceful(1200);
-            thread::sleep(Duration::from_millis(80));
+            thread::sleep(Duration::from_millis(if cfg!(target_os = "macos") { 350 } else { 80 }));
         }
         if !is_pipe || has_pip {
+            self.stop_native_fx_cam();
             cam_ctrl::ensure_awake(&vdev);
         }
+        if self.lifecycle_gen.load(Ordering::Acquire) != my_gen || self.stop_bg.load(Ordering::Relaxed) {
+            return false;
+        }
+        ensure_barcode_font(&self.bar_font_file);
 
-        let (cmd, feed_spec) = {
+        let (cmd, feed_spec, warn_msg) = {
             let mut s = self.state.lock().unwrap();
-            let muxrate = dvbt_muxrate_bps(s.cfg.bw_mhz, &s.cfg.fec_rate, s.cfg.gi_sel, &s.cfg.modulation);
-            let vb = s.cfg.vbitrate_kbps.clamp(250, 24000);
-            let ab = s.cfg.abitrate_kbps.clamp(32, 320);
+            let muxrate = if s.cfg.tx_standard == "dvbt2" {
+                dvbt2_muxrate_bps(s.cfg.bw_mhz, &s.cfg.fec_rate, s.cfg.gi_sel, &s.cfg.modulation, s.cfg.t2_pp)
+            } else {
+                dvbt_muxrate_bps(s.cfg.bw_mhz, &s.cfg.fec_rate, s.cfg.gi_sel, &s.cfg.modulation)
+            };
+            // Hard-enforce RF channel bandwidth budget (<= 86% of net MPEG-TS muxrate for V+A,
+            // reserving >= 14% for 188B TS headers, PAT/PMT/SDT/PCR, and CBR VBV headroom).
+            let max_total_kbps = ((muxrate as f64 / 1000.0) * 0.86).floor() as i32;
+            let max_ab = (max_total_kbps * 35 / 100).clamp(32, 320);
+            let ab = s.cfg.abitrate_kbps.clamp(32, max_ab);
+            let max_vb = (((max_total_kbps - ab) / 50) * 50).clamp(150, 24000);
+            let vb = s.cfg.vbitrate_kbps.clamp(150, max_vb);
+            if vb < s.cfg.vbitrate_kbps || ab < s.cfg.abitrate_kbps {
+                eprintln!(
+                    "[tx] Clamped bitrate to RF budget ({:.3} Mbps mux): video {}->{}k, audio {}->{}k",
+                    muxrate as f64 / 1e6, s.cfg.vbitrate_kbps, vb, s.cfg.abitrate_kbps, ab
+                );
+            }
             let h264_lvl = if vb > 14000 { "4.1" } else { "4.0" };
             let is_ntsc30 = s.cfg.fps == "30" || s.cfg.fps == "29.97";
             let fps_val = if is_ntsc30 {
@@ -2759,17 +4949,99 @@ impl CamEngine {
             };
             let gop = (fps_val.round() as i32).max(12);
             let is_low_lat = s.cfg.profile == "low_latency";
-            let use_nvenc = !force_sw && (s.cfg.encoder == "nvenc" || (s.cfg.encoder == "auto" && self.nvenc_ok));
-            s.stream_used_nvenc = use_nvenc;
+            // Never force h264_nvenc when the startup probe failed (e.g. FFmpeg built against a newer NVENC
+            // API than the installed NVIDIA driver provides): FFmpeg would exit instantly and drop TX.
+            let use_hevc = s.cfg.video_codec == "h265";
+            let nvenc_wanted = s.cfg.encoder == "nvenc" || s.cfg.encoder == "auto";
+            let use_nvenc = !force_sw && nvenc_wanted && if use_hevc { self.hevc_nvenc_ok } else { self.nvenc_ok };
+            let vt_wanted = s.cfg.encoder == "videotoolbox" || (s.cfg.encoder == "auto" && !use_nvenc);
+            let use_vt = !force_sw && vt_wanted && if use_hevc { self.hevc_vt_ok } else { self.vt_ok };
+            let mut warn_msg: Option<&'static str> = None;
+            if !force_sw && s.cfg.encoder == "nvenc" && !use_nvenc {
+                warn_msg = Some(if use_hevc {
+                    "HEVC NVENC selected but unavailable (startup probe failed) - using x265 CPU"
+                } else {
+                    "NVENC selected but unavailable (startup probe failed) - using x264 CPU"
+                });
+            }
+            s.stream_used_nvenc = use_nvenc || use_vt;
             if !force_sw {
                 s.stream_fallback_tried = false;
             }
             s.stream_got_frames = 0;
 
-            let buf_kbps = ((vb as f64) * if is_low_lat { 0.25 } else { 0.40 }).round() as i32;
-            let buf_kbps = buf_kbps.max(250);
+            let buf_kbps = if use_hevc {
+                // HEVC IDR frames need slightly more VBV headroom (especially on Pascal GTX 10xx NVENC
+                // and x265 strict-cbr) so I-frames never starve and introduce reference artifacts.
+                ((vb as f64) * if is_low_lat { 0.45 } else { 0.55 }).round() as i32
+            } else {
+                ((vb as f64) * if is_low_lat { 0.25 } else { 0.40 }).round() as i32
+            };
+            let buf_kbps = buf_kbps.max(if use_hevc { 350 } else { 250 });
 
-            let vcodec_args: Vec<String> = if use_nvenc {
+            let vcodec_args: Vec<String> = if use_hevc {
+                if use_nvenc {
+                    let nv_preset = if is_low_lat { "p1" } else { "p4" };
+                    s.active_encoder = format!(
+                        "HEVC NVENC ({} · {})",
+                        if self.gpu_name.is_empty() { "GPU" } else { &self.gpu_name },
+                        nv_preset
+                    );
+                    // Use -tune ll (NOT ull single-frame VBV) on HEVC NVENC so Pascal/Turing GPUs
+                    // allocate adequate bits to closed-GOP IDR frames without blocking/reference artifacts.
+                    let mut v: Vec<String> = [
+                        "-c:v", "hevc_nvenc", "-profile:v", "main",
+                        "-preset", nv_preset, "-tune", "ll", "-rc", "cbr",
+                    ]
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect();
+                    v.extend(self.nvenc_extra.iter().cloned());
+                    v.extend([
+                        "-zerolatency".to_string(), "1".to_string(),
+                        "-delay".to_string(), "0".to_string(), "-bf".to_string(), "0".to_string(),
+                        "-g".to_string(), gop.to_string(), "-forced-idr".to_string(), "1".to_string(),
+                        "-no-scenecut".to_string(), "1".to_string(),
+                        "-aud".to_string(), "1".to_string(),
+                        "-b:v".to_string(), format!("{}k", vb), "-minrate".to_string(), format!("{}k", vb),
+                        "-maxrate".to_string(), format!("{}k", vb), "-bufsize".to_string(), format!("{}k", buf_kbps),
+                    ]);
+                    v
+                } else if use_vt {
+                    s.active_encoder = "HEVC Apple VideoToolbox (macOS GPU)".to_string();
+                    vec![
+                        "-c:v".to_string(), "hevc_videotoolbox".to_string(),
+                        "-profile:v".to_string(), "main".to_string(),
+                        "-realtime".to_string(), "true".to_string(),
+                        "-allow_sw".to_string(), "true".to_string(),
+                        "-bf".to_string(), "0".to_string(),
+                        "-g".to_string(), gop.to_string(),
+                        "-b:v".to_string(), format!("{}k", vb),
+                        "-maxrate".to_string(), format!("{}k", vb),
+                        "-bufsize".to_string(), format!("{}k", buf_kbps),
+                    ]
+                } else {
+                    // Always use ultrafast + zerolatency + closed-GOP IDR (open-gop=0) + strict-cbr:
+                    // x265 defaults to open-gop=1 (CRA frames + RASL refs) and cutree/lookahead buffering,
+                    // which causes grey/white artifact frames on live MSE seeking and +300-600ms extra latency.
+                    let ncpu = thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(4).max(2);
+                    let threads = if is_low_lat { ncpu.min(3) } else { ncpu.min(4) };
+                    s.active_encoder = format!("HEVC x265 (CPU · ultrafast · {}T)", threads);
+                    let x265p = format!(
+                        "pools={}:frame-threads=1:open-gop=0:repeat-headers=1:aud=1:bframes=0:b-adapt=0:ref=1:rc-lookahead=0:cutree=0:strict-cbr=1:keyint={}:min-keyint={}:scenecut=0:vbv-maxrate={}:vbv-bufsize={}:log-level=error",
+                        threads, gop, gop, vb, buf_kbps
+                    );
+                    vec![
+                        "-c:v".to_string(), "libx265".to_string(),
+                        "-preset".to_string(), "ultrafast".to_string(),
+                        "-tune".to_string(), "zerolatency".to_string(),
+                        "-threads".to_string(), threads.to_string(),
+                        "-b:v".to_string(), format!("{}k", vb), "-minrate".to_string(), format!("{}k", vb),
+                        "-maxrate".to_string(), format!("{}k", vb), "-bufsize".to_string(), format!("{}k", buf_kbps),
+                        "-x265-params".to_string(), x265p,
+                    ]
+                }
+            } else if use_nvenc {
                 let nv_preset = if is_low_lat { "p1" } else { "p4" };
                 s.active_encoder = format!(
                     "NVENC ({} · {})",
@@ -2792,6 +5064,20 @@ impl CamEngine {
                     "-maxrate".to_string(), format!("{}k", vb), "-bufsize".to_string(), format!("{}k", buf_kbps),
                 ]);
                 v
+            } else if use_vt {
+                s.active_encoder = "Apple VideoToolbox (macOS GPU)".to_string();
+                vec![
+                    "-c:v".to_string(), "h264_videotoolbox".to_string(),
+                    "-profile:v".to_string(), "baseline".to_string(),
+                    "-level:v".to_string(), h264_lvl.to_string(),
+                    "-realtime".to_string(), "true".to_string(),
+                    "-allow_sw".to_string(), "true".to_string(),
+                    "-bf".to_string(), "0".to_string(),
+                    "-g".to_string(), gop.to_string(),
+                    "-b:v".to_string(), format!("{}k", vb),
+                    "-maxrate".to_string(), format!("{}k", vb),
+                    "-bufsize".to_string(), format!("{}k", buf_kbps),
+                ]
             } else {
                 let preset = if is_low_lat { "ultrafast" } else { "veryfast" };
                 let ncpu = thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(4).max(2);
@@ -2817,7 +5103,9 @@ impl CamEngine {
             };
 
             let out_fps = if is_ntsc30 { "30000/1001".to_string() } else { s.cfg.fps.clone() };
-            let bsf_v = if is_ntsc30 {
+            let bsf_v = if use_hevc {
+                ""
+            } else if is_ntsc30 {
                 "h264_metadata=tick_rate=60000/1001:fixed_frame_rate_flag=1"
             } else {
                 "h264_metadata=fixed_frame_rate_flag=1"
@@ -2842,13 +5130,12 @@ impl CamEngine {
                 let (args, spec, po, amap) = self.build_slideshow_inputs(&s, true);
                 (args, amap, Some(spec), po)
             } else {
-                let (args, amap) = self.build_capture_inputs(&s, true, false);
+                let (args, amap) = self.build_capture_inputs(&s, true);
                 (args, amap, None, false)
             };
 
             let mut overlay_chain = String::new();
             if s.cfg.latency_overlay {
-                ensure_barcode_font(&self.bar_font_file);
                 let mut font_arg = "font=Monospace:".to_string();
                 for fp in [
                     "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
@@ -2861,6 +5148,8 @@ impl CamEngine {
                     "/usr/share/fonts/truetype/ubuntu/UbuntuMono-B.ttf",
                     "C:/Windows/Fonts/consolab.ttf",
                     "C:/Windows/Fonts/lucon.ttf",
+                    "/System/Library/Fonts/Menlo.ttc",
+                    "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
                 ] {
                     if Path::new(fp).exists() {
                         font_arg = format!("fontfile='{}':", ff_filter_path(fp));
@@ -2900,6 +5189,10 @@ impl CamEngine {
                 );
             }
 
+            // In Camera + Studio FX mode the browser already renders #fx-cvs directly, so skip
+            // re-encoding a redundant 960x540 MJPEG preview pipe on pipe:1 (saves ~15-25% CPU).
+            let skip_prev = s.cfg.input_mode == "camera" && s.cfg.fx_active;
+
             // Split BEFORE TV-range conversion so [vtx] gets accurate BT.709 TV-range H.264
             // while [vprev] preserves full-range (0-255) color at native cadence (no 24fps judder)
             let fc = if is_pipe {
@@ -2915,7 +5208,9 @@ impl CamEngine {
                 } else {
                     format!("fps={},setpts=PTS-STARTPTS", out_fps)
                 };
-                if !pip_on {
+                if !pip_on && skip_prev {
+                    format!("[0:v]{pre},format=yuv420p{ovl}[vtx]", pre = s0_pre, ovl = overlay_chain)
+                } else if !pip_on {
                     format!(
                         "[0:v]{pre},split=2[vtx0][vp0];\
                          [vtx0]format=yuv420p{ovl}[vtx];\
@@ -2956,9 +5251,12 @@ impl CamEngine {
                 "-color_trc".to_string(), "bt709".to_string(),
                 "-colorspace".to_string(), "bt709".to_string(),
                 "-color_range".to_string(), "tv".to_string(),
-                "-bsf:v".to_string(), bsf_v.to_string(),
             ]);
-            if s.cfg.audio_dev != "none" && (s.cfg.audio_denoise || s.cfg.audio_dynrange) {
+            if !bsf_v.is_empty() {
+                c.push("-bsf:v".to_string());
+                c.push(bsf_v.to_string());
+            }
+            if s.cfg.audio_dev != "none" && !s.stream_force_silent_audio && (s.cfg.audio_denoise || s.cfg.audio_dynrange) {
                 let mut af = Vec::new();
                 if s.cfg.audio_denoise {
                     af.push("highpass=f=80,afftdn=nf=-25:tn=1");
@@ -2986,17 +5284,33 @@ impl CamEngine {
                 "-pcr_period".to_string(), "20".to_string(), "-pat_period".to_string(), "0.08".to_string(),
                 "-sdt_period".to_string(), "0.20".to_string(),
                 dest_url,
-                "-map".to_string(), "[vprev]".to_string(), "-threads".to_string(), "2".to_string(),
-                "-c:v".to_string(), "mjpeg".to_string(),
-                "-q:v".to_string(), "4".to_string(), "-flush_packets".to_string(), "1".to_string(),
-                "-f".to_string(), "image2pipe".to_string(), "pipe:1".to_string(),
             ]);
-            (c, feed_spec)
+            if !skip_prev || pip_on {
+                c.extend([
+                    "-map".to_string(), "[vprev]".to_string(), "-threads".to_string(), "2".to_string(),
+                    "-c:v".to_string(), "mjpeg".to_string(),
+                    "-q:v".to_string(), "4".to_string(), "-flush_packets".to_string(), "1".to_string(),
+                    "-f".to_string(), "image2pipe".to_string(), "pipe:1".to_string(),
+                ]);
+            }
+            (c, feed_spec, warn_msg)
         };
-        self.spawn_ffmpeg(cmd, "streaming", feed_spec)
+        if let Some(wmsg) = warn_msg {
+            self.log_event("WARN", wmsg);
+        }
+        self.spawn_ffmpeg(cmd, "streaming", feed_spec, my_gen)
     }
 
-    fn spawn_ffmpeg(self: &Arc<Self>, cmd: Vec<String>, new_mode: &str, feed_spec: Option<FeederSpec>) -> bool {
+    fn spawn_ffmpeg(
+        self: &Arc<Self>,
+        cmd: Vec<String>,
+        new_mode: &str,
+        feed_spec: Option<FeederSpec>,
+        expected_gen: u64,
+    ) -> bool {
+        if self.lifecycle_gen.load(Ordering::Acquire) != expected_gen || self.stop_bg.load(Ordering::Relaxed) {
+            return false;
+        }
         let cmd_str = cmd.join(" ");
         let enc_label = {
             let mut s = self.state.lock().unwrap();
@@ -3040,15 +5354,32 @@ impl CamEngine {
             exited: AtomicBool::new(false),
             feeder_stop: Arc::clone(&feeder_stop),
         });
-        {
+        let (cancelled, replaced_old) = {
             let mut s = self.state.lock().unwrap();
-            s.proc = Some(Arc::clone(&mp));
-            s.mode = new_mode.to_string();
-            s.started_at = Instant::now();
+            if self.lifecycle_gen.load(Ordering::Acquire) != expected_gen || self.stop_bg.load(Ordering::Relaxed) {
+                (true, None)
+            } else {
+                let prev = s.proc.replace(Arc::clone(&mp));
+                s.mode = new_mode.to_string();
+                s.started_at = Instant::now();
+                (false, prev)
+            }
+        };
+        if let Some(prev) = replaced_old {
+            prev.stop_graceful(500);
+        }
+        if cancelled {
+            drop(feeder_stdin);
+            mp.stop_graceful(300);
+            return false;
         }
         self.notify_overlay();
         if new_mode == "streaming" {
             self.notify_heartbeat();
+            self.notify_optical();
+        } else {
+            self.kill_optical_child();
+            self.notify_optical();
         }
 
         if let (Some(spec), Some(fs_in)) = (feed_spec, feeder_stdin) {
@@ -3066,7 +5397,8 @@ impl CamEngine {
                 }
                 FeederSpec::TestCard { w, h, fps_num, fps_den } => {
                     let tc = Arc::clone(&self.testcard_img);
-                    thread::spawn(move || run_testcard_feeder(fs_in, f_stop, tc, w, h, fps_num, fps_den));
+                    let td = self.runtime_tmp_dir.clone();
+                    thread::spawn(move || run_testcard_feeder(fs_in, f_stop, tc, td, w, h, fps_num, fps_den));
                 }
             }
         }
@@ -3120,53 +5452,93 @@ impl CamEngine {
                         let line = String::from_utf8_lossy(&buf[..pos]).trim().to_string();
                         buf.drain(..=pos);
                         if line.is_empty() { continue; }
-                        let mut s = eng.state.lock().unwrap();
-                        let same = s.proc.as_ref().map(|p| Arc::ptr_eq(p, &proc_ref)).unwrap_or(false);
-                        if !same { continue; }
-                        s.stderr_log.push_back(format!("[{}] {}", now_hms(), line));
-                        while s.stderr_log.len() > 120 { s.stderr_log.pop_front(); }
-                        if line.starts_with("frame=") || line.starts_with("size=") {
-                            s.stats_line = line.clone();
-                            let log_stat = s.last_stats_log.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true);
-                            if log_stat {
-                                s.last_stats_log = Some(Instant::now());
-                                eng.log_event("STAT", &line);
-                            }
-                            if let Some(rest) = line.strip_prefix("frame=") {
-                                if let Some(tok) = rest.trim_start().split_whitespace().next() {
-                                    if let Ok(fr) = tok.parse::<i32>() {
-                                        s.stream_got_frames = fr;
-                                        if fr >= 5 { s.last_error.clear(); }
+                        let mut log_to_emit: Option<(&'static str, String)> = None;
+                        {
+                            let mut s = eng.state.lock().unwrap();
+                            let same = s.proc.as_ref().map(|p| Arc::ptr_eq(p, &proc_ref)).unwrap_or(false);
+                            if !same { continue; }
+                            s.stderr_log.push_back(format!("[{}] {}", now_hms(), line));
+                            while s.stderr_log.len() > 120 { s.stderr_log.pop_front(); }
+                            if line.starts_with("frame=") || line.starts_with("size=") {
+                                s.stats_line = line.clone();
+                                let log_stat = s.last_stats_log.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true);
+                                if log_stat {
+                                    s.last_stats_log = Some(Instant::now());
+                                    log_to_emit = Some(("STAT", line.clone()));
+                                }
+                                if let Some(rest) = line.strip_prefix("frame=") {
+                                    if let Some(tok) = rest.trim_start().split_whitespace().next() {
+                                        if let Ok(fr) = tok.parse::<i32>() {
+                                            s.stream_got_frames = fr;
+                                            if fr >= 5 { s.last_error.clear(); }
+                                        }
                                     }
                                 }
+                            } else {
+                                log_to_emit = Some(("FFMPEG", line.clone()));
+                                let lo = line.to_ascii_lowercase();
+                                if err_kws.iter().any(|kw| lo.contains(kw))
+                                    && !line.contains("Error submitting packet to decoder")
+                                {
+                                    last_stderr_err = line;
+                                }
                             }
-                        } else {
-                            eng.log_event("FFMPEG", &line);
-                            let lo = line.to_ascii_lowercase();
-                            if err_kws.iter().any(|kw| lo.contains(kw))
-                                && !line.contains("Error submitting packet to decoder")
-                            {
-                                last_stderr_err = line;
-                            }
+                        }
+                        if let Some((cat, msg)) = log_to_emit {
+                            eng.log_event(cat, &msg);
                         }
                     }
                 }
                 proc_ref.feeder_stop.store(true, Ordering::Relaxed);
                 let rc = proc_ref.wait_exit();
                 let mut do_sw_fallback = false;
+                let mut do_input_retry: Option<(bool, u64)> = None;
+                let mut exit_logs: Vec<(&'static str, String)> = Vec::new();
                 {
                     let mut s = eng.state.lock().unwrap();
                     let same = s.proc.as_ref().map(|p| Arc::ptr_eq(p, &proc_ref)).unwrap_or(false);
                     if same {
                         let up = s.started_at.elapsed().as_secs_f64();
-                        eng.log_event("EXIT", &format!("mode={} rc={} last_err={}", s.mode, rc, last_stderr_err));
-                        if rc != 0 && s.mode == "streaming" && s.cfg.encoder == "auto"
+                        exit_logs.push(("EXIT", format!("mode={} rc={} last_err={}", s.mode, rc, last_stderr_err)));
+                        let err_lo = last_stderr_err.to_ascii_lowercase();
+                        let is_audio_unsup = err_lo.contains("audio format is not supported");
+                        let is_open_race = is_audio_unsup
+                            || err_lo.contains("input/output error")
+                            || err_lo.contains("error opening input")
+                            || err_lo.contains("busy");
+                        if rc != 0 && s.mode == "streaming"
+                            && (s.cfg.encoder == "auto" || s.cfg.encoder == "nvenc" || s.cfg.encoder == "videotoolbox")
                             && s.stream_used_nvenc && !s.stream_fallback_tried && (up < 5.0 || s.stream_got_frames < 5)
                         {
                             s.stream_fallback_tried = true;
                             do_sw_fallback = true;
                             s.last_error.clear();
-                            eng.log_event("FALLBACK", "NVENC failed at startup — retrying with x264 CPU");
+                            exit_logs.push(("FALLBACK", "HW encoder failed at startup — retrying with CPU software encoder".to_string()));
+                        } else if rc != 0 && s.mode == "streaming" && is_open_race && (up < 6.0 || s.stream_got_frames < 5)
+                            && (cfg!(target_os = "macos") || is_audio_unsup)
+                        {
+                            if s.stream_audio_retry == 0 {
+                                s.stream_audio_retry = 1;
+                                s.last_error.clear();
+                                do_input_retry = Some((s.stream_fallback_tried, 450));
+                                exit_logs.push(("RETRY", "AVFoundation/input open failed at startup — retrying after 450ms settle".to_string()));
+                            } else if s.stream_audio_retry == 1 && !s.stream_force_silent_audio && s.cfg.audio_dev != "none" {
+                                s.stream_audio_retry = 2;
+                                s.stream_force_silent_audio = true;
+                                s.last_error = format!(
+                                    "Audio input '{}' failed ({}) — continuing TX with silent audio. Pick another Microphone in Stream Settings.",
+                                    s.cfg.audio_dev.strip_prefix("avf:").unwrap_or(&s.cfg.audio_dev),
+                                    if is_audio_unsup { "unsupported format" } else { "I/O error" }
+                                );
+                                do_input_retry = Some((s.stream_fallback_tried, 300));
+                                exit_logs.push(("FALLBACK", "Audio input failed twice — continuing TX with silent anullsrc track".to_string()));
+                            } else {
+                                s.last_error = if !last_stderr_err.is_empty() {
+                                    last_stderr_err
+                                } else {
+                                    format!("ffmpeg exited (code {})", rc)
+                                };
+                            }
                         } else if rc != 0 {
                             s.last_error = if !last_stderr_err.is_empty() {
                                 last_stderr_err
@@ -3181,21 +5553,43 @@ impl CamEngine {
                         }
                     }
                 }
+                for (cat, msg) in exit_logs {
+                    eng.log_event(cat, &msg);
+                }
                 if do_sw_fallback {
                     let eng2 = Arc::clone(&eng);
-                    thread::spawn(move || { eng2.start_stream(None, true); });
+                    thread::spawn(move || { eng2.start_stream_inner(None, true, true, Some(expected_gen)); });
+                } else if let Some((fsw, delay_ms)) = do_input_retry {
+                    let eng2 = Arc::clone(&eng);
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(delay_ms));
+                        eng2.start_stream_inner(None, fsw, true, Some(expected_gen));
+                    });
+                } else {
+                    eng.kill_optical_child();
+                    eng.notify_optical();
                 }
             });
         }
         true
     }
 
-    pub fn touch_client(&self) {
-        self.state.lock().unwrap().last_client_seen = Some(Instant::now());
-    }
-
     pub fn get_latest_jpeg(&self, wait_after_seq: u64, timeout_ms: u64) -> Option<(Arc<Vec<u8>>, u64)> {
         let (mu, cv) = &self.frame;
+        let mut fs = mu.lock().unwrap();
+        if fs.latest_jpeg.is_none() || (wait_after_seq != 0 && fs.frame_seq == wait_after_seq) {
+            let (guard, _) = cv
+                .wait_timeout_while(fs, Duration::from_millis(timeout_ms), |f| {
+                    f.latest_jpeg.is_none() || (wait_after_seq != 0 && f.frame_seq == wait_after_seq)
+                })
+                .unwrap();
+            fs = guard;
+        }
+        fs.latest_jpeg.as_ref().map(|j| (Arc::clone(j), fs.frame_seq))
+    }
+
+    pub fn get_latest_fx_cam_jpeg(&self, wait_after_seq: u64, timeout_ms: u64) -> Option<(Arc<Vec<u8>>, u64)> {
+        let (mu, cv) = &*self.fx_cam_frame;
         let mut fs = mu.lock().unwrap();
         if fs.latest_jpeg.is_none() || (wait_after_seq != 0 && fs.frame_seq == wait_after_seq) {
             let (guard, _) = cv
@@ -3215,17 +5609,12 @@ impl CamEngine {
         } else {
             0.0
         };
-        let c_active = s
-            .last_client_seen
-            .map(|t| t.elapsed().as_secs_f64() < 6.0)
-            .unwrap_or(false);
         let seq = self.frame.0.lock().unwrap().frame_seq;
 
         let mut j = Json::object();
         j.set("ok", true);
         j.set("native_app", true);
         j.set("boot_id", self.boot_id.as_str());
-        j.set("client_active", c_active);
         j.set("mode", s.mode.as_str());
         j.set("frame_seq", seq);
         j.set("uptime_s", up);
@@ -3236,6 +5625,8 @@ impl CamEngine {
         j.set("ffmpeg_ok", self.ffmpeg_ok);
         j.set("nvenc_ok", self.nvenc_ok);
         j.set("vt_ok", self.vt_ok);
+        j.set("photos_supported", cfg!(target_os = "macos"));
+        j.set("native_screen_supported", cfg!(target_os = "macos"));
         j.set("gpu_name", self.gpu_name.as_str());
         j.set("active_encoder", s.active_encoder.as_str());
         let ss_now = self.slideshow_now.lock().map(|l| l.clone()).unwrap_or_default();
@@ -3247,6 +5638,27 @@ impl CamEngine {
             ph.push(e.clone());
         }
         j.set("ping_history", ph);
+
+        let mut opt = Json::object();
+        opt.set("active", s.optical_active);
+        opt.set("watch_req", s.optical_watch_req);
+        if let Some(cms) = s.optical_chain_ms {
+            let age = (unix_ms() - s.optical_updated_ms).max(0);
+            if age <= 6000 {
+                opt.set("chain_ms", cms);
+                opt.set("age_ms", age);
+            }
+        }
+        opt.set("frames", s.optical_frames as i64);
+        opt.set("ping_seq", s.optical_ping_seq as i64);
+        if let Some(pms) = s.optical_ping_chain_ms {
+            opt.set("ping_chain_ms", pms);
+        }
+        opt.set("ping_max_green", s.optical_ping_max_green as i64);
+        if !s.optical_last_err.is_empty() {
+            opt.set("err", s.optical_last_err.as_str());
+        }
+        j.set("optical", opt);
 
         let mut ll = Json::array();
         {
@@ -3260,7 +5672,7 @@ impl CamEngine {
         j
     }
 
-    pub fn save_debug_log(&self, client_info: &Json, sdr_tx: &Json, sdr_rx: &Json, save_dir: &str) -> Json {
+    pub fn save_debug_log(&self, client_info: &Json, sdr_tx: &Json, sdr_rx: &Json, sdr_perf: &Json, save_dir: &str) -> Json {
         let fname = format!("dvbt_cam_debug_{}.json", now_stamp());
         let mut rep = Json::object();
         let ffmpeg_pid: Option<i32>;
@@ -3268,7 +5680,14 @@ impl CamEngine {
             let s = self.state.lock().unwrap();
             ffmpeg_pid = s.proc.as_ref().map(|p| p.pid);
             rep.set("timestamp", now_ymd_hms_ms());
-            rep.set("native_app", "dvbt-cam Rust (Chromium --app)");
+            rep.set(
+                "native_app",
+                if cfg!(target_os = "macos") {
+                    "dvbt-cam Rust (macOS WKWebView)"
+                } else {
+                    "dvbt-cam Rust (Chromium --app)"
+                },
+            );
             rep.set("os", s.devices.os_name.as_str());
             rep.set("cpu_count", thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
             rep.set("mode", s.mode.as_str());
@@ -3352,6 +5771,7 @@ impl CamEngine {
 
         rep.set("sdr_tx_status", sdr_tx.clone());
         rep.set("sdr_rx_status", sdr_rx.clone());
+        rep.set("sdr_perf", sdr_perf.clone());
 
         // Separate visual color comparison snapshots + probe repeater RX stream VUI color tags
         let mut bm = client_info.clone();
@@ -3787,7 +6207,7 @@ impl CamEngine {
         let bat_fresh = "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0obs_color_calibrate.ps1\" -Fresh -RestartOBS\r\npause\r\n";
         let bat_revert = "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0obs_color_calibrate.ps1\" -Revert\r\npause\r\n";
         let readme = concat!(
-            "Tezuka DVB-T Repeater Color & Contrast Calibration Bundle\r\n",
+            "DVB-T Repeater Color & Contrast Calibration Bundle\r\n",
             "===================================================\r\n\r\n",
             "Extract this ZIP on the Windows repeater PC, then:\r\n",
             "  1. Preview accuracy (no changes):  double-click Run_Calibrate_DryRun.bat\r\n",
@@ -3965,13 +6385,18 @@ fn probe_jpeg_luma(jpg: &[u8], frame_seq: u64) -> Json {
         Ok(c) => c,
         Err(_) => return j,
     };
-    if let Some(mut sin) = child.stdin.take() {
-        let _ = sin.write_all(jpg);
-    }
+    let writer = child.stdin.take().map(|mut sin| {
+        let data = jpg.to_vec();
+        thread::spawn(move || { let _ = sin.write_all(&data); })
+    });
     let out = match child.wait_with_output() {
         Ok(o) if o.status.success() && !o.stdout.is_empty() => o.stdout,
-        _ => return j,
+        _ => {
+            if let Some(w) = writer { let _ = w.join(); }
+            return j;
+        }
     };
+    if let Some(w) = writer { let _ = w.join(); }
     let mut hist = [0u64; 256];
     let mut y_min = 255u8;
     let mut y_max = 0u8;
@@ -4016,9 +6441,34 @@ fn atomic_write(path: &str, text: &str, fixed_bytes: usize) {
             out.truncate(fixed_bytes);
         }
     }
-    let tmp = format!("{}.tmp", path);
-    if fs::write(&tmp, &out).is_ok() {
-        let _ = fs::rename(&tmp, path);
+    #[cfg(windows)]
+    {
+        // Windows NTFS: NEVER rename/replace files that FFmpeg drawtext=reload=1 opens 30x/sec!
+        // MoveFileExW(REPLACE_EXISTING) briefly marks the target STATUS_DELETE_PENDING, which
+        // causes FFmpeg's concurrent open() to fail with EACCES (Permission denied, rc=-13)
+        // and fatally kills the stream. Instead, overwrite in-place with full sharing
+        // (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE = 7) and no truncation for
+        // fixed-size files (clock.txt = 26 B, bar.txt = 18 B).
+        if let Ok(mut f) = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .share_mode(0x7)
+            .open(path)
+        {
+            if f.seek(SeekFrom::Start(0)).is_ok() {
+                let _ = f.write_all(&out);
+                if fixed_bytes == 0 {
+                    let _ = f.set_len(out.len() as u64);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let tmp = format!("{}.tmp", path);
+        if fs::write(&tmp, &out).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
     }
 }
 
@@ -4251,9 +6701,10 @@ fn capture_rx_server_snap(url: &str, tok: &str) -> Option<Json> {
         .stderr(Stdio::null())
         .spawn()
     {
-        if let Some(mut sin) = jc.stdin.take() {
-            let _ = sin.write_all(rgb);
-        }
+        let writer = jc.stdin.take().map(|mut sin| {
+            let data = rgb.to_vec();
+            thread::spawn(move || { let _ = sin.write_all(&data); })
+        });
         if let Some(mut sout) = jc.stdout.take() {
             let mut jpg = Vec::new();
             let _ = sout.read_to_end(&mut jpg);
@@ -4261,6 +6712,7 @@ fn capture_rx_server_snap(url: &str, tok: &str) -> Option<Json> {
                 jpg_b64 = b64_encode(&jpg);
             }
         }
+        if let Some(w) = writer { let _ = w.join(); }
         let _ = jc.wait();
     }
 
@@ -4304,5 +6756,48 @@ mod tests {
         assert_eq!(&out[..2], &[0xFF, 0xD8]);
         assert_eq!(&out[out.len() - 2..], &[0xFF, 0xD9]);
         assert!(out.windows(2).any(|w| w == [0xFF, 0xC4]));
+    }
+
+    #[test]
+    fn optical_barcode_and_ping_decoder_roundtrip() {
+        const W: usize = 320;
+        const H: usize = 136;
+        let mut rgb = vec![16u8; W * H * 3];
+        let set_rect = |buf: &mut [u8], x0: usize, y0: usize, x1: usize, y1: usize, c: [u8; 3]| {
+            for y in y0..y1.min(H) {
+                for x in x0..x1.min(W) {
+                    let i = (y * W + x) * 3;
+                    buf[i] = c[0];
+                    buf[i + 1] = c[1];
+                    buf[i + 2] = c[2];
+                }
+            }
+        };
+        // Simulate a 2340 ms latency optical barcode at exact 1920x1080 -> 320x136 crop position
+        let target_delta_ms: i64 = 2340;
+        let now10 = ((unix_ms() / 10) as u32) & 0x3FFF;
+        let t10 = (now10 + 0x4000 - (target_delta_ms / 10) as u32) & 0x3FFF;
+        let chk = ((t10 ^ (t10 >> 4) ^ (t10 >> 8) ^ (t10 >> 12)) ^ 0x5) & 0xF;
+        let bits18 = (t10 << 4) | chk;
+        // Black strip + Cyan anchor (x=181..188) + 18 cells (7px each -> 188..314) + Magenta anchor (314..320)
+        set_rect(&mut rgb, 181, 36, 320, 48, [0, 0, 0]);
+        set_rect(&mut rgb, 181, 36, 188, 48, [0, 240, 240]);
+        set_rect(&mut rgb, 314, 36, 320, 48, [240, 0, 240]);
+        for b in 0..18 {
+            let bit = (bits18 >> (17 - b)) & 1;
+            let x0 = 188 + b * 7;
+            if bit != 0 {
+                set_rect(&mut rgb, x0, 36, x0 + 7, 48, [245, 245, 245]);
+            }
+        }
+        let decoded = decode_optical_bar_rgb24(&rgb, W, H).expect("should decode optical barcode");
+        assert!((decoded - target_delta_ms).abs() <= 30, "decoded={} expected={}", decoded, target_delta_ms);
+
+        // No green PING yet
+        assert_eq!(count_green_ping_rgb24(&rgb, W, H), 0);
+        // Draw green PING box at right side below barcode
+        set_rect(&mut rgb, 260, 52, 314, 74, [0, 245, 0]);
+        let hits = count_green_ping_rgb24(&rgb, W, H);
+        assert!(hits >= 1000, "expected >=1000 green hits, got {}", hits);
     }
 }

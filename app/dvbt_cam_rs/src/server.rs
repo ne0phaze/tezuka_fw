@@ -1,9 +1,13 @@
 use crate::cam_ctrl;
 use crate::engine::{
-    browse_folder, is_safe_host, normalize_bw_mhz, normalize_fec_rate, normalize_gi_sel,
-    normalize_modulation, presets_to_json, reconcile_devices, sanitize_presets_json, save_config,
+    browse_folder, BrowseResult, default_pair_device_name, fx_delete_asset, fx_list_assets,
+    fx_cam_diag_once, fx_model_status_json, fx_person_mask, fx_prepare_model, fx_read_asset,
+    fx_read_model_asset, fx_save_asset, fx_vision_diag_update, hide_console, is_safe_host,
+    normalize_bw_mhz, normalize_fec_rate, normalize_gi_sel, normalize_modulation, normalize_tx_standard, presets_to_json,
+    reconcile_devices, resolve_cmd_exe, sanitize_pair_name, sanitize_presets_json, save_config,
     scan_slideshow_dir, scan_slideshow_summary, CamEngine,
 };
+use std::process::{Command, Stdio};
 use crate::json::Json;
 use crate::tiny_gunzip;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -22,6 +26,20 @@ use std::time::{Duration, Instant};
 
 static EMBEDDED_WEBCAM_HTML_GZ: &[u8] = include_bytes!("../assets/webcam.html.gz");
 static EMBEDDED_MPEGTS_JS_GZ: &[u8] = include_bytes!("../assets/mpegts.js.gz");
+static EMBEDDED_FX_WORKER_JS_GZ: &[u8] = include_bytes!("../assets/fx_worker.js.gz");
+
+fn embedded_stock_bg(id: &str) -> Option<&'static [u8]> {
+    match id {
+        "stock_repeater" => Some(include_bytes!("../stock_bg/stock_repeater.jpg")),
+        "stock_studio" => Some(include_bytes!("../stock_bg/stock_studio.jpg")),
+        "stock_shack" => Some(include_bytes!("../stock_bg/stock_shack.jpg")),
+        "stock_cabin" => Some(include_bytes!("../stock_bg/stock_cabin.jpg")),
+        "stock_winter_forest" => Some(include_bytes!("../stock_bg/stock_winter_forest.jpg")),
+        "stock_space" => Some(include_bytes!("../stock_bg/stock_space.jpg")),
+        "stock_beach" => Some(include_bytes!("../stock_bg/stock_beach.jpg")),
+        _ => None,
+    }
+}
 
 #[cfg(unix)]
 static G_WAKE_WR: AtomicI32 = AtomicI32::new(-1);
@@ -29,9 +47,14 @@ static G_WAKE_WR: AtomicI32 = AtomicI32::new(-1);
 static G_WAKE_PORT: AtomicU16 = AtomicU16::new(0);
 static G_SERVER_PORT: AtomicU16 = AtomicU16::new(8090);
 static G_SKIP_EXIT_MUTE: AtomicBool = AtomicBool::new(false);
+static G_SKIP_EXIT_SLEEP: AtomicBool = AtomicBool::new(false);
 
 pub fn skip_exit_mute() -> bool {
     G_SKIP_EXIT_MUTE.load(Ordering::Acquire)
+}
+
+pub fn skip_exit_sleep() -> bool {
+    G_SKIP_EXIT_SLEEP.load(Ordering::Acquire)
 }
 
 fn is_safe_token(tok: &str) -> bool {
@@ -59,9 +82,14 @@ struct PollFd {
     revents: i16,
 }
 
+#[cfg(target_os = "macos")]
+type NfdsT = u32;
+#[cfg(all(unix, not(target_os = "macos")))]
+type NfdsT = u64;
+
 #[cfg(unix)]
 extern "C" {
-    fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+    fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: i32) -> i32;
     fn pipe(fds: *mut i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
@@ -230,11 +258,20 @@ fn send_http_bytes_extra(s: &mut TcpStream, code: i32, ctype: &str, data: &[u8],
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        429 => "Too Many Requests",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "Error",
     };
+    let cc = if extra_hdr.to_ascii_lowercase().contains("cache-control:") {
+        ""
+    } else {
+        "Cache-Control: no-store\r\n"
+    };
     let hdr = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: no-referrer\r\n{}Cache-Control: no-store\r\nConnection: close\r\n\r\n",
-        code, reason, ctype, data.len(), extra_hdr
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: no-referrer\r\n{}{}Connection: close\r\n\r\n",
+        code, reason, ctype, data.len(), extra_hdr, cc
     );
     let _ = s.write_all(hdr.as_bytes());
     if !data.is_empty() {
@@ -251,7 +288,53 @@ fn send_http_json(s: &mut TcpStream, j: &Json, code: i32) {
     send_http_bytes(s, code, "application/json", b.as_bytes());
 }
 
-fn recv_http_request(s: &mut TcpStream) -> Option<(String, String, BTreeMap<String, String>, Vec<u8>)> {
+fn parse_query_u32(query: &str, key: &str) -> Option<u32> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return v.parse::<u32>().ok();
+            }
+        }
+    }
+    None
+}
+
+fn url_decode_simple(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let h1 = (b[i + 1] as char).to_digit(16);
+            let h2 = (b[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(c)) = (h1, h2) {
+                out.push(((a << 4) | c) as u8);
+                i += 3;
+                continue;
+            }
+        } else if b[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn parse_query_str(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(url_decode_simple(v));
+            }
+        }
+    }
+    None
+}
+
+fn recv_http_request(s: &mut TcpStream) -> Option<(String, String, String, BTreeMap<String, String>, Vec<u8>)> {
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 4096];
@@ -274,7 +357,12 @@ fn recv_http_request(s: &mut TcpStream) -> Option<(String, String, BTreeMap<Stri
     let mut parts = req_line.split_whitespace();
     let method = parts.next()?.to_string();
     let raw_path = parts.next()?;
-    let path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+    let (path_s, query_s) = match raw_path.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (raw_path, ""),
+    };
+    let path = path_s.to_string();
+    let query = query_s.to_string();
 
     let mut headers = BTreeMap::new();
     let mut content_len: usize = 0;
@@ -288,19 +376,20 @@ fn recv_http_request(s: &mut TcpStream) -> Option<(String, String, BTreeMap<Stri
             headers.insert(kl, vt);
         }
     }
-    if content_len > 4194304 {
+    let max_body = if path == "/api/fx/upload" { 16 * 1024 * 1024 } else { 4 * 1024 * 1024 };
+    if content_len > max_body {
         return None;
     }
     while body.len() < content_len {
         let want = (content_len - body.len()).min(tmp.len());
         let n = match s.read(&mut tmp[..want]) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => return None,
             Ok(n) => n,
         };
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_len);
-    Some((method, path, headers, body))
+    Some((method, path, query, headers, body))
 }
 
 fn handle_screen_keepalive(
@@ -311,7 +400,7 @@ fn handle_screen_keepalive(
 ) {
     let ok_ka = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n";
     while !stop_flag.load(Ordering::Relaxed) {
-        let (method, path, hdrs, body) = match recv_http_request(&mut client) {
+        let (method, path, query, hdrs, body) = match recv_http_request(&mut client) {
             Some(v) => v,
             None => break,
         };
@@ -323,13 +412,20 @@ fn handle_screen_keepalive(
         } else {
             // Browser reused the keep-alive TCP socket for another API route (e.g. /api/slideshow/scan):
             // dispatch it cleanly instead of returning 400!
-            handle_parsed_request(client, method, path, hdrs, body, &engine, &web_dir, stop_flag);
+            handle_parsed_request(client, method, path, query, hdrs, body, &engine, &web_dir, stop_flag);
             break;
         }
     }
 }
 
-fn proxy_rx_stream(client: &mut TcpStream, sdr_ip: &str, sdr_tok: &str, stop_flag: &AtomicBool) {
+fn proxy_rx_http_stream(
+    client: &mut TcpStream,
+    sdr_ip: &str,
+    sdr_tok: &str,
+    up_path: &str,
+    content_type: &str,
+    stop_flag: &AtomicBool,
+) {
     if sdr_ip.is_empty() || !is_safe_host(sdr_ip) {
         send_http_bytes(client, 400, "text/plain", b"No SDR IP configured");
         return;
@@ -350,7 +446,7 @@ fn proxy_rx_stream(client: &mut TcpStream, sdr_ip: &str, sdr_tok: &str, stop_fla
     };
     let _ = up.set_nodelay(true);
     let _ = client.set_nodelay(true);
-    let mut req = format!("GET /stream.ts HTTP/1.1\r\nHost: {}:8088\r\nConnection: close\r\n", sdr_ip);
+    let mut req = format!("GET {} HTTP/1.1\r\nHost: {}:8088\r\nConnection: close\r\n", up_path, sdr_ip);
     if is_safe_token(sdr_tok) {
         req.push_str(&format!("Authorization: Bearer {}\r\nCookie: dvbt_auth={}\r\n", sdr_tok, sdr_tok));
     }
@@ -376,11 +472,12 @@ fn proxy_rx_stream(client: &mut TcpStream, sdr_ip: &str, sdr_tok: &str, stop_fla
         return;
     }
 
-    let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
-    if client.write_all(hdr).is_err() { return; }
+    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", content_type);
+    if client.write_all(hdr.as_bytes()).is_err() { return; }
     if !leftover.is_empty() && client.write_all(leftover).is_err() { return; }
 
     let _ = up.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
     let _ = client.set_nonblocking(true);
     let mut chunk = [0u8; 188 * 64];
     let mut probe = [0u8; 16];
@@ -404,17 +501,127 @@ fn proxy_rx_stream(client: &mut TcpStream, sdr_ip: &str, sdr_tok: &str, stop_fla
     }
 }
 
-fn stream_mjpeg(mut client: TcpStream, engine: Arc<CamEngine>, stop_flag: &'static AtomicBool) {
+// Local low-latency HEVC (H.265) -> H.264 MPEG-TS transcode proxy for browsers without native hvc1 MSE support
+fn proxy_rx_transcode_h264(client: &mut TcpStream, sdr_ip: &str, sdr_tok: &str, stop_flag: &'static AtomicBool) {
+    if sdr_ip.is_empty() || !is_safe_host(sdr_ip) {
+        send_http_bytes(client, 400, "text/plain", b"No SDR IP configured");
+        return;
+    }
+    let exe = resolve_cmd_exe("ffmpeg");
+    let mut cmd = Command::new(&exe);
+    hide_console(&mut cmd);
+    cmd.args([
+        "-hide_banner", "-loglevel", "error",
+        "-fflags", "+nobuffer+genpts", "-flags", "low_delay",
+        "-rw_timeout", "5000000",
+    ]);
+    if is_safe_token(sdr_tok) {
+        cmd.args(["-headers", &format!("Authorization: Bearer {}\r\nCookie: dvbt_auth={}\r\n", sdr_tok, sdr_tok)]);
+    }
+    cmd.args([
+        "-analyzeduration", "250000", "-probesize", "131072",
+        "-f", "mpegts", "-i", &format!("http://{}:8088/stream.ts", sdr_ip),
+        "-map", "0:v:0", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-threads", "3",
+        "-x264-params", "sliced-threads=1:bframes=0:rc-lookahead=0:sync-lookahead=0:repeat-headers=1:aud=1:keyint=30:min-keyint=30:scenecut=0",
+        "-pix_fmt", "yuv420p", "-g", "30", "-b:v", "3500k",
+        "-c:a", "copy",
+        "-flush_packets", "1", "-muxdelay", "0", "-muxpreload", "0", "-max_interleave_delta", "50000",
+        "-f", "mpegts", "-mpegts_flags", "+resend_headers", "pipe:1",
+    ]);
+    let mut child = match cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            send_http_bytes(client, 502, "text/plain", b"Failed to start local HEVC->H.264 ffmpeg transcoder");
+            return;
+        }
+    };
+    let mut out = match child.stdout.take() {
+        Some(o) => o,
+        None => { let _ = child.kill(); let _ = child.wait(); return; }
+    };
+    let _ = client.set_nodelay(true);
+    let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
+
+    // Watchdog thread kills ffmpeg promptly if browser disconnects or app shuts down while out.read() is blocked
+    let child_arc = Arc::new(Mutex::new(child));
+    let done = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    let client_fd = client.as_raw_fd();
+    let wd_child = Arc::clone(&child_arc);
+    let wd_done = Arc::clone(&done);
+    let wd = thread::spawn(move || {
+        while !wd_done.load(Ordering::Relaxed) {
+            if stop_flag.load(Ordering::Relaxed) {
+                if let Ok(mut ch) = wd_child.lock() { let _ = ch.kill(); }
+                break;
+            }
+            #[cfg(unix)]
+            {
+                let mut pfd = PollFd { fd: client_fd, events: 0x0019 /* POLLIN|POLLERR|POLLHUP */, revents: 0 };
+                let r = unsafe { poll(&mut pfd as *mut PollFd, 1, 150) };
+                if r > 0 && (pfd.revents & 0x0019) != 0 {
+                    if let Ok(mut ch) = wd_child.lock() { let _ = ch.kill(); }
+                    break;
+                }
+            }
+            #[cfg(windows)]
+            {
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
+    });
+
+    let mut buf = [0u8; 188 * 32];
+    let mut sent_hdr = false;
+    while !stop_flag.load(Ordering::Relaxed) {
+        match out.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if !sent_hdr {
+                    let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+                    if client.write_all(hdr).is_err() { break; }
+                    sent_hdr = true;
+                }
+                if client.write_all(&buf[..n]).is_err() { break; }
+            }
+        }
+    }
+    if !sent_hdr {
+        send_http_bytes(client, 502, "text/plain", b"Upstream HEVC stream unavailable");
+    }
+    done.store(true, Ordering::Relaxed);
+    if let Ok(mut ch) = child_arc.lock() {
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+    let _ = wd.join();
+}
+
+fn stream_mjpeg_mode(mut client: TcpStream, engine: Arc<CamEngine>, stop_flag: &'static AtomicBool, fx_cam: bool) {
+    let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
     let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
     #[cfg(unix)]
     let fd = client.as_raw_fd();
     if client.write_all(hdr).is_ok() {
         let mut last_seq = 0u64;
+        let mut logged_diag = false;
         let mut pkt = Vec::with_capacity(131072);
         while !stop_flag.load(Ordering::Relaxed) {
-            if let Some((jpg, seq)) = engine.get_latest_jpeg(last_seq, 1000) {
+            let next = if fx_cam {
+                engine.get_latest_fx_cam_jpeg(last_seq, 1000)
+            } else {
+                engine.get_latest_jpeg(last_seq, 1000)
+            };
+            if let Some((jpg, seq)) = next {
                 if seq != last_seq {
                     last_seq = seq;
+                    if fx_cam && !logged_diag {
+                        if let Some(diag) = fx_cam_diag_once() {
+                            engine.log_event("FXCAM", &diag);
+                            logged_diag = true;
+                        }
+                    }
                     pkt.clear();
                     use std::io::Write as _;
                     let _ = write!(&mut pkt, "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpg.len());
@@ -459,17 +666,18 @@ fn stream_mjpeg(mut client: TcpStream, engine: Arc<CamEngine>, stop_flag: &'stat
 
 fn handle_client(mut client: TcpStream, engine: &Arc<CamEngine>, web_dir: &str, stop_flag: &'static AtomicBool) {
     let _ = client.set_nodelay(true);
-    let (method, path, headers, body) = match recv_http_request(&mut client) {
+    let (method, path, query, headers, body) = match recv_http_request(&mut client) {
         Some(v) => v,
         None => return,
     };
-    handle_parsed_request(client, method, path, headers, body, engine, web_dir, stop_flag);
+    handle_parsed_request(client, method, path, query, headers, body, engine, web_dir, stop_flag);
 }
 
 fn handle_parsed_request(
     mut client: TcpStream,
     method: String,
     path: String,
+    query: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
     engine: &Arc<CamEngine>,
@@ -538,7 +746,6 @@ fn handle_parsed_request(
             "/" | "/index.html" | "/webcam.html" => load_asset(&mut client, "webcam.html", EMBEDDED_WEBCAM_HTML_GZ, "text/html; charset=utf-8"),
             "/mpegts.js" => load_asset(&mut client, "mpegts.js", EMBEDDED_MPEGTS_JS_GZ, "application/javascript; charset=utf-8"),
             "/api/status" => {
-                engine.touch_client();
                 send_http_json(&mut client, &engine.status_json(), 200);
             }
             "/api/devices" => {
@@ -595,23 +802,174 @@ fn handle_parsed_request(
                 };
                 send_http_json(&mut client, &cam_ctrl::get_camera_state(&vdev, &vc), 200);
             }
+            "/api/fx/assets" => {
+                send_http_json(&mut client, &fx_list_assets(), 200);
+            }
+            p if p.starts_with("/api/fx/stock/") => {
+                let raw = &p["/api/fx/stock/".len()..];
+                let id = raw.strip_suffix(".jpg").unwrap_or(raw);
+                if let Some(bytes) = embedded_stock_bg(id) {
+                    send_http_bytes_extra(
+                        &mut client,
+                        200,
+                        "image/jpeg",
+                        bytes,
+                        "Cache-Control: public, max-age=86400\r\n",
+                    );
+                } else {
+                    send_http_bytes(&mut client, 404, "text/plain", b"Not Found");
+                }
+            }
+            p if p.starts_with("/api/fx/asset/") => {
+                let rest = &p["/api/fx/asset/".len()..];
+                if let Some((kind, fname)) = rest.split_once('/') {
+                    let dec = url_decode_simple(fname);
+                    if let Some((data, mime)) = fx_read_asset(kind, &dec) {
+                        send_http_bytes(&mut client, 200, mime, &data);
+                    } else {
+                        send_http_bytes(&mut client, 404, "text/plain", b"Not Found");
+                    }
+                } else {
+                    send_http_bytes(&mut client, 404, "text/plain", b"Not Found");
+                }
+            }
             "/favicon.ico" => {
                 send_http_bytes(&mut client, 204, "image/x-icon", b"");
             }
             "/preview.mjpg" => {
                 // Detach long-lived stream so API worker returns to pool immediately
                 let eng = Arc::clone(engine);
-                thread::spawn(move || stream_mjpeg(client, eng, stop_flag));
+                thread::spawn(move || stream_mjpeg_mode(client, eng, stop_flag, false));
                 return;
             }
+            "/api/fx/cam.mjpg" => {
+                let eng = Arc::clone(engine);
+                thread::spawn(move || stream_mjpeg_mode(client, eng, stop_flag, true));
+                return;
+            }
+            "/api/fx/worker.js" => {
+                send_http_bytes_extra(
+                    &mut client,
+                    200,
+                    "application/javascript; charset=utf-8",
+                    EMBEDDED_FX_WORKER_JS_GZ,
+                    "Content-Encoding: gzip\r\nCache-Control: no-cache\r\n",
+                );
+            }
+            "/api/fx/model_status" => {
+                let st = fx_model_status_json();
+                send_http_json(&mut client, &st, 200);
+            }
+            p if p.starts_with("/api/fx/mp/") => {
+                let fname = &p["/api/fx/mp/".len()..];
+                match fx_read_model_asset(fname) {
+                    Ok((data, mime, is_gz)) => {
+                        let extra = if is_gz {
+                            "Content-Encoding: gzip\r\nCache-Control: public, max-age=86400\r\n"
+                        } else {
+                            "Cache-Control: public, max-age=86400\r\n"
+                        };
+                        send_http_bytes_extra(&mut client, 200, mime, data.as_slice(), extra);
+                    }
+                    Err(err) => {
+                        engine.log_event("FX", &format!("model asset failed ({}): {}", fname, err));
+                        send_http_bytes(&mut client, 502, "text/plain", err.as_bytes());
+                    }
+                }
+            }
+            "/api/sdr/pair_status" => {
+                let (ip, tok, auth_mode, pair_name) = {
+                    let s = engine.state.lock().unwrap();
+                    (
+                        s.cfg.sdr_ip.clone(),
+                        s.cfg.sdr_token.clone(),
+                        s.cfg.sdr_auth_mode.clone(),
+                        s.cfg.sdr_pair_name.clone(),
+                    )
+                };
+                let mut out = Json::object();
+                out.set("ok", false);
+                out.set("pair_supported", false);
+                out.set("pairing", false);
+                out.set("paired", false);
+                out.set("code_required", true);
+                out.set("auth_mode", auth_mode.as_str());
+                out.set("pair_name", pair_name.as_str());
+                if !ip.is_empty() && is_safe_host(&ip) {
+                    out.set("pair_page_url", format!("http://{}:8089/pair", ip));
+                    let pr = sdr_http_request(&ip, 8089, "/api/pair/status", "GET", "", 1500, &tok);
+                    if pr.status == 200 {
+                        if let Some(jr) = Json::parse(&pr.body) {
+                            let pairing = jr.get("pairing").as_bool(false);
+                            out.set("ok", true);
+                            out.set("pair_supported", pairing);
+                            out.set("pairing", pairing);
+                            out.set("paired", jr.get("paired").as_bool(false));
+                            out.set("code_required", jr.get("code_required").as_bool(true));
+                            out.set("device_name", jr.get("device_name").as_str(""));
+                            out.set("device_id", jr.get("device_id").as_str(""));
+                            out.set("devices", jr.get("devices").as_int(0));
+                            out.set("max_devices", jr.get("max_devices").as_int(16));
+                        }
+                    } else if pr.status > 0 {
+                        out.set("ok", true);
+                        out.set("pair_supported", false);
+                    }
+                }
+                send_http_json(&mut client, &out, 200);
+            }
+            "/api/photos/albums" => {
+                let res = engine.list_photo_albums();
+                send_http_json(&mut client, &res, 200);
+            }
+            "/api/screen/sources" => {
+                let res = engine.list_screen_sources();
+                send_http_json(&mut client, &res, 200);
+            }
+            "/proxy/sdr/perf" => {
+                let (ip, tok) = {
+                    let s = engine.state.lock().unwrap();
+                    (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone())
+                };
+                if ip.is_empty() || !is_safe_host(&ip) {
+                    let mut e = Json::object();
+                    e.set("ok", false);
+                    e.set("error", "No SDR IP configured");
+                    send_http_json(&mut client, &e, 400);
+                    return;
+                }
+                let hist = parse_query_u32(&query, "history").map(|n| n.min(120)).unwrap_or(0);
+                let up_path = if hist > 0 {
+                    format!("/api/perf?history={}", hist)
+                } else {
+                    "/api/perf".to_string()
+                };
+                let r = sdr_http_request(&ip, 8089, &up_path, "GET", "", 2500, &tok);
+                if r.status == 200 {
+                    send_http_bytes(&mut client, 200, "application/json", r.body.as_bytes());
+                } else if r.status == 401 {
+                    let mut e = Json::object();
+                    e.set("ok", false);
+                    e.set("auth_required", true);
+                    e.set("error", "Authentication required");
+                    send_http_json(&mut client, &e, 401);
+                } else {
+                    let mut e = Json::object();
+                    e.set("ok", false);
+                    e.set("error", if r.err.is_empty() { format!("HTTP {}", r.status) } else { r.err });
+                    send_http_json(&mut client, &e, if r.status > 0 { r.status } else { 502 });
+                }
+            }
             "/proxy/sdr/status" => {
-                let (ip, mut tok, user, pass, failed_key) = {
+                let (ip, mut tok, user, pass, auth_mode, pair_name, failed_key) = {
                     let s = engine.state.lock().unwrap();
                     (
                         s.cfg.sdr_ip.clone(),
                         s.cfg.sdr_token.clone(),
                         s.cfg.sdr_user.clone(),
                         s.cfg.sdr_pass.clone(),
+                        s.cfg.sdr_auth_mode.clone(),
+                        s.cfg.sdr_pair_name.clone(),
                         s.auto_login_failed_key.clone(),
                     )
                 };
@@ -619,6 +977,14 @@ fn handle_parsed_request(
                 out.set("ok", false);
                 out.set("auth_required", false);
                 out.set("auth_user", user.as_str());
+                out.set("auth_mode", auth_mode.as_str());
+                out.set("pair_name", pair_name.as_str());
+                out.set("pair_supported", true);
+                out.set("pair_code_required", true);
+                out.set("paired", auth_mode == "paired" && !tok.is_empty());
+                out.set("pair_revoked", false);
+                out.set("pair_device_name", "");
+                out.set("pair_page_url", if !ip.is_empty() && is_safe_host(&ip) { format!("http://{}:8089/pair", ip) } else { String::new() });
                 out.set("rx", Json::Null);
                 out.set("tx", Json::Null);
                 if !ip.is_empty() && is_safe_host(&ip) {
@@ -628,9 +994,9 @@ fn handle_parsed_request(
                     } else {
                         sdr_http_request(&ip, 8088, "/api/status", "GET", "", 1200, &tok)
                     };
-                    // If the SDR rebooted (wiping ramfs /tmp/dvbt_sessions.txt) or the 7-day token expired,
-                    // seamlessly re-authenticate once using the saved Remember-login credentials.
-                    if (rt.status == 401 || rr.status == 401) && !user.is_empty() && !pass.is_empty() {
+                    // If the SDR rebooted (wiping ramfs /tmp/dvbt_sessions.txt) or the 7-day session token expired,
+                    // seamlessly re-authenticate once using saved Remember-login credentials (session fallback only).
+                    if (rt.status == 401 || rr.status == 401) && auth_mode != "paired" && !user.is_empty() && !pass.is_empty() {
                         let attempt_key = format!("{}|{}|{}", ip, user, pass);
                         if failed_key != attempt_key {
                             let mut lb = Json::object();
@@ -647,6 +1013,7 @@ fn handle_parsed_request(
                                             tok = new_tok.clone();
                                             let mut st = engine.state.lock().unwrap();
                                             st.cfg.sdr_token = new_tok;
+                                            st.cfg.sdr_auth_mode = "session".to_string();
                                             st.auto_login_failed_key.clear();
                                             save_config(&st.cfg);
                                             renewed = true;
@@ -663,13 +1030,52 @@ fn handle_parsed_request(
                             }
                         }
                     }
-                    if rt.status == 401 { out.set("auth_required", true); }
+                    let mut auth_req = false;
+                    let mut dev_name = String::new();
+                    if rt.status == 401 { auth_req = true; }
                     else if rt.status == 200 {
-                        if let Some(j) = Json::parse(&rt.body) { out.set("tx", j); out.set("ok", true); }
+                        if let Some(j) = Json::parse(&rt.body) {
+                            let dn = j.get("device_name").as_str("");
+                            if !dn.is_empty() { dev_name = dn; }
+                            out.set("tx", j);
+                            out.set("ok", true);
+                        }
                     }
-                    if rr.status == 401 { out.set("auth_required", true); }
+                    if rr.status == 401 { auth_req = true; }
                     else if rr.status == 200 {
-                        if let Some(j) = Json::parse(&rr.body) { out.set("rx", j); out.set("ok", true); }
+                        if let Some(j) = Json::parse(&rr.body) {
+                            if dev_name.is_empty() {
+                                let dn = j.get("device_name").as_str("");
+                                if !dn.is_empty() { dev_name = dn; }
+                            }
+                            out.set("rx", j);
+                            out.set("ok", true);
+                        }
+                    }
+                    if !dev_name.is_empty() {
+                        out.set("pair_device_name", dev_name.as_str());
+                    }
+                    if auth_req {
+                        out.set("auth_required", true);
+                        out.set("paired", false);
+                        // Probe board pairing capabilities so UI prioritizes Pairing or auto-falls back to user/pass
+                        let pr = sdr_http_request(&ip, 8089, "/api/pair/status", "GET", "", 1200, &tok);
+                        if pr.status == 200 {
+                            if let Some(jr) = Json::parse(&pr.body) {
+                                let pairing_on = jr.get("pairing").as_bool(false);
+                                let is_paired = jr.get("paired").as_bool(false);
+                                out.set("pair_supported", pairing_on);
+                                out.set("pair_code_required", jr.get("code_required").as_bool(true));
+                                out.set("paired", is_paired);
+                                let dn = jr.get("device_name").as_str("");
+                                if !dn.is_empty() { out.set("pair_device_name", dn.as_str()); }
+                                if auth_mode == "paired" && !tok.is_empty() && !is_paired {
+                                    out.set("pair_revoked", true);
+                                }
+                            }
+                        } else if pr.status > 0 {
+                            out.set("pair_supported", false);
+                        }
                     }
                 }
                 send_http_json(&mut client, &out, 200);
@@ -679,7 +1085,34 @@ fn handle_parsed_request(
                     let s = engine.state.lock().unwrap();
                     (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone())
                 };
-                thread::spawn(move || proxy_rx_stream(&mut client, &ip, &tok, stop_flag));
+                let want_tc = parse_query_str(&query, "transcode").unwrap_or_default() == "h264";
+                thread::spawn(move || {
+                    if want_tc {
+                        proxy_rx_transcode_h264(&mut client, &ip, &tok, stop_flag);
+                    } else {
+                        proxy_rx_http_stream(&mut client, &ip, &tok, "/stream.ts", "video/mp2t", stop_flag);
+                    }
+                });
+                return;
+            }
+            "/proxy/rx/ntsc.mjpg" => {
+                let (ip, tok) = {
+                    let s = engine.state.lock().unwrap();
+                    (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone())
+                };
+                thread::spawn(move || {
+                    proxy_rx_http_stream(&mut client, &ip, &tok, "/ntsc.mjpg", "multipart/x-mixed-replace; boundary=frame", stop_flag);
+                });
+                return;
+            }
+            "/proxy/rx/ntsc.wav" => {
+                let (ip, tok) = {
+                    let s = engine.state.lock().unwrap();
+                    (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone())
+                };
+                thread::spawn(move || {
+                    proxy_rx_http_stream(&mut client, &ip, &tok, "/ntsc.wav", "audio/wav", stop_flag);
+                });
                 return;
             }
             _ => send_http_bytes(&mut client, 404, "text/plain", b"Not Found"),
@@ -703,6 +1136,50 @@ fn handle_parsed_request(
             let mut ok = Json::object();
             ok.set("ok", ok_img);
             send_http_json(&mut client, &ok, if ok_img { 200 } else { 400 });
+            return;
+        }
+        if path == "/api/fx/cam/start" {
+            let jbody = Json::parse(&String::from_utf8_lossy(&body)).unwrap_or_else(Json::object);
+            let dev = jbody.get("video_dev").as_str("");
+            let res = engine.start_native_fx_cam(&dev);
+            send_http_json(&mut client, &res, if res.get("ok").as_bool(false) { 200 } else { 400 });
+            return;
+        }
+        if path == "/api/fx/cam/stop" {
+            engine.stop_native_fx_cam();
+            let mut ok = Json::object();
+            ok.set("ok", true);
+            send_http_json(&mut client, &ok, 200);
+            return;
+        }
+        if path == "/api/fx/prepare" {
+            let model = parse_query_str(&query, "model").unwrap_or_else(|| "multiclass".to_string());
+            let res = fx_prepare_model(&model);
+            send_http_json(&mut client, &res, 200);
+            return;
+        }
+        if path == "/api/fx/mask" {
+            let w = parse_query_u32(&query, "w").unwrap_or(0) as i32;
+            let h = parse_query_u32(&query, "h").unwrap_or(0) as i32;
+            if let Some(mask) = fx_person_mask(&body, w, h) {
+                if let Some(diag) = fx_vision_diag_update() {
+                    engine.log_event("VISION", &diag);
+                }
+                send_http_bytes(&mut client, 200, "application/octet-stream", &mask);
+            } else {
+                if let Some(diag) = fx_vision_diag_update() {
+                    engine.log_event("VISION", &diag);
+                }
+                send_http_bytes(&mut client, 501, "text/plain", b"Native Vision segmentation unavailable");
+            }
+            return;
+        }
+        if path == "/api/fx/upload" {
+            let kind = parse_query_str(&query, "kind").unwrap_or_default();
+            let name = parse_query_str(&query, "name").unwrap_or_default();
+            let res = fx_save_asset(&kind, &name, &body);
+            let code = if res.get("ok").as_bool(false) { 200 } else { 400 };
+            send_http_json(&mut client, &res, code);
             return;
         }
         if path == "/api/screen/clear" {
@@ -752,6 +1229,90 @@ fn handle_parsed_request(
                 engine.notify_overlay();
                 send_http_json(&mut client, &engine.status_json(), 200);
             }
+            "/api/sdr/pair" => {
+                let mut ip = jbody.get("sdr_ip").as_str("").trim().to_string();
+                let mut dev_name = jbody.get("name").as_str("").trim().to_string();
+                {
+                    let s = engine.state.lock().unwrap();
+                    if ip.is_empty() { ip = s.cfg.sdr_ip.clone(); }
+                    if dev_name.is_empty() { dev_name = s.cfg.sdr_pair_name.clone(); }
+                }
+                dev_name = sanitize_pair_name(&dev_name);
+                if dev_name.is_empty() { dev_name = default_pair_device_name(); }
+                let code: String = jbody
+                    .get("code")
+                    .as_str("")
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(16)
+                    .collect();
+                if ip.is_empty() || !is_safe_host(&ip) {
+                    let mut e = Json::object();
+                    e.set("ok", false);
+                    e.set("error", "Enter a valid LibreSDR IP address first.");
+                    send_http_json(&mut client, &e, 400);
+                } else {
+                    let mut pb = Json::object();
+                    pb.set("name", dev_name.as_str());
+                    if !code.is_empty() {
+                        pb.set("code", code.as_str());
+                    }
+                    let r = sdr_http_request(&ip, 8089, "/api/pair", "POST", &pb.dump(), 3500, "");
+                    if r.status == 200 {
+                        if let Some(jr) = Json::parse(&r.body) {
+                            if jr.get("ok").as_bool(false) {
+                                let tok_in = jr.get("token").as_str("");
+                                if is_safe_token(&tok_in) {
+                                    let saved_name = {
+                                        let nm = jr.get("name").as_str("");
+                                        if nm.is_empty() { dev_name.clone() } else { sanitize_pair_name(&nm) }
+                                    };
+                                    {
+                                        let mut st = engine.state.lock().unwrap();
+                                        st.cfg.sdr_ip = ip;
+                                        st.cfg.sdr_token = tok_in;
+                                        st.cfg.sdr_auth_mode = "paired".to_string();
+                                        st.cfg.sdr_pair_name = saved_name.clone();
+                                        st.cfg.sdr_pass.clear();
+                                        st.auto_login_failed_key.clear();
+                                        save_config(&st.cfg);
+                                    }
+                                    let mut ok = Json::object();
+                                    ok.set("ok", true);
+                                    ok.set("paired", true);
+                                    ok.set("auth_mode", "paired");
+                                    ok.set("name", saved_name.as_str());
+                                    ok.set("id", jr.get("id").as_str(""));
+                                    send_http_json(&mut client, &ok, 200);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    let mut msg = if r.err.is_empty() {
+                        format!("HTTP {}", r.status)
+                    } else {
+                        format!("Cannot reach SDR: {}", r.err)
+                    };
+                    let mut e = Json::object();
+                    e.set("ok", false);
+                    if let Some(jr) = Json::parse(&r.body) {
+                        let em = jr.get("error").as_str("");
+                        if !em.is_empty() { msg = em; }
+                        if jr.has("code_required") {
+                            e.set("code_required", jr.get("code_required").as_bool(true));
+                        }
+                        if jr.has("pairing") {
+                            e.set("pairing", jr.get("pairing").as_bool(false));
+                        }
+                        if jr.has("retry_after") {
+                            e.set("retry_after", jr.get("retry_after").as_int(0));
+                        }
+                    }
+                    e.set("error", msg);
+                    send_http_json(&mut client, &e, if r.status > 0 { r.status } else { 502 });
+                }
+            }
             "/api/sdr/login" => {
                 let mut ip = jbody.get("sdr_ip").as_str("").trim().to_string();
                 if ip.is_empty() {
@@ -784,6 +1345,7 @@ fn handle_parsed_request(
                                     st.cfg.sdr_ip = ip;
                                     st.cfg.sdr_token = if is_safe_token(&tok_in) { tok_in } else { String::new() };
                                     st.cfg.sdr_user = u.clone();
+                                    st.cfg.sdr_auth_mode = "session".to_string();
                                     if remember {
                                         st.cfg.sdr_pass = pass.to_string();
                                     } else {
@@ -794,6 +1356,7 @@ fn handle_parsed_request(
                                 }
                                 let mut ok = Json::object();
                                 ok.set("ok", true);
+                                ok.set("auth_mode", "session");
                                 ok.set("username", u);
                                 ok.set("role", jr.get("role").as_str(""));
                                 send_http_json(&mut client, &ok, 200);
@@ -813,18 +1376,25 @@ fn handle_parsed_request(
                 }
             }
             "/api/sdr/logout" => {
-                let (ip, tok) = {
+                let (ip, tok, auth_mode) = {
                     let mut s = engine.state.lock().unwrap();
-                    let prev = (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone());
+                    let prev = (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone(), s.cfg.sdr_auth_mode.clone());
                     s.cfg.sdr_token.clear();
-                    s.cfg.sdr_user.clear();
+                    if prev.2 != "paired" {
+                        s.cfg.sdr_user.clear();
+                    }
                     s.cfg.sdr_pass.clear();
+                    s.cfg.sdr_auth_mode.clear();
                     s.auto_login_failed_key.clear();
                     save_config(&s.cfg);
                     prev
                 };
                 if !ip.is_empty() && !tok.is_empty() && is_safe_host(&ip) {
-                    let _ = sdr_http_request(&ip, 8089, "/api/auth/logout", "POST", "{}", 1500, &tok);
+                    if auth_mode == "paired" {
+                        let _ = sdr_http_request(&ip, 8089, "/api/pair/unpair", "POST", "{}", 1500, &tok);
+                    } else {
+                        let _ = sdr_http_request(&ip, 8089, "/api/auth/logout", "POST", "{}", 1500, &tok);
+                    }
                 }
                 let mut ok = Json::object();
                 ok.set("ok", true);
@@ -832,13 +1402,27 @@ fn handle_parsed_request(
             }
             "/api/browse_dir" => {
                 let init = jbody.get("initial").as_str("");
+                let title = jbody.get("title").as_str("");
                 let mut out = Json::object();
-                if let Some(p) = browse_folder(&init) {
-                    out.set("ok", true);
-                    out.set("path", p.as_str());
-                } else {
-                    out.set("ok", false);
-                    out.set("cancelled", true);
+                match browse_folder(&init, &title) {
+                    BrowseResult::Selected { path, backend } => {
+                        engine.log_event("BROWSE", &format!("ok backend={} title={}", backend, title));
+                        out.set("ok", true);
+                        out.set("path", path.as_str());
+                        out.set("backend", backend);
+                    }
+                    BrowseResult::Cancelled { backend } => {
+                        engine.log_event("BROWSE", &format!("cancelled backend={} title={}", backend, title));
+                        out.set("ok", false);
+                        out.set("cancelled", true);
+                        out.set("backend", backend);
+                    }
+                    BrowseResult::Unavailable { reason } => {
+                        engine.log_event("WARN", &format!("browse_dir unavailable: {}", reason));
+                        out.set("ok", false);
+                        out.set("unavailable", true);
+                        out.set("error", reason.as_str());
+                    }
                 }
                 send_http_json(&mut client, &out, 200);
             }
@@ -853,6 +1437,22 @@ fn handle_parsed_request(
                 let mut out = Json::object();
                 out.set("ok", true);
                 send_http_json(&mut client, &out, 200);
+            }
+            "/api/photos/select" => {
+                let aid = jbody.get("album_id").as_str("");
+                let res = engine.select_photo_album(&aid);
+                send_http_json(&mut client, &res, 200);
+            }
+            "/api/screen/select" => {
+                let sid = jbody.get("source_id").as_str("");
+                let res = engine.start_native_screen(&sid);
+                send_http_json(&mut client, &res, 200);
+            }
+            "/api/fx/delete" => {
+                let kind = jbody.get("kind").as_str("");
+                let name = jbody.get("name").as_str("");
+                let res = fx_delete_asset(&kind, &name);
+                send_http_json(&mut client, &res, 200);
             }
             "/api/calibration/capture" => {
                 let tgt = jbody.get("target").as_str("upper");
@@ -871,14 +1471,12 @@ fn handle_parsed_request(
                 send_http_json(&mut client, &engine.status_json(), if ok { 200 } else { 400 });
             }
             "/api/stream/start" => {
-                let (want_arm, ip, tok, bw, fec, gi, mod_s, freq, tx_port, tr, ss_blocked) = {
+                let (cfg_save, want_arm, ip, tok, bw, fec, gi, mod_s, std_s, t2_pp, freq, tx_port, tr, ss_dir) = {
                     let mut s = engine.state.lock().unwrap();
                     s.cfg.merge_from(&jbody, false);
-                    save_config(&s.cfg);
-                    let ss_blocked = s.cfg.input_mode == "slideshow"
-                        && (s.cfg.slideshow_dir.is_empty()
-                            || scan_slideshow_dir(&s.cfg.slideshow_dir).is_empty());
+                    let ss_dir = if s.cfg.input_mode == "slideshow" { Some(s.cfg.slideshow_dir.clone()) } else { None };
                     (
+                        s.cfg.clone(),
                         s.cfg.arm_sdr_tx,
                         s.cfg.sdr_ip.clone(),
                         s.cfg.sdr_token.clone(),
@@ -886,33 +1484,40 @@ fn handle_parsed_request(
                         s.cfg.fec_rate.clone(),
                         s.cfg.gi_sel,
                         s.cfg.modulation.clone(),
+                        s.cfg.tx_standard.clone(),
+                        s.cfg.t2_pp,
                         s.cfg.tx_freq_mhz,
                         s.cfg.tx_rf_port,
                         if s.cfg.transport == "tcp" { "tcp" } else { "udp" }.to_string(),
-                        ss_blocked,
+                        ss_dir,
                     )
                 };
+                save_config(&cfg_save);
+                let ss_blocked = ss_dir
+                    .as_ref()
+                    .map(|d| d.is_empty() || scan_slideshow_dir(d).is_empty())
+                    .unwrap_or(false);
+                let is_ntsc_tx = std_s == "ntsc_am" || std_s == "ntsc_fm";
                 let mut arm_err = String::new();
-                if want_arm && !ss_blocked && (freq < 70.0 || freq > 6000.0) {
-                    let msg = "Enter a valid TX frequency (70–6000 MHz) or select a saved preset pill first.";
-                    engine.state.lock().unwrap().last_error = msg.to_string();
-                    let mut err = engine.status_json();
-                    err.set("ok", false);
-                    err.set("error", msg);
-                    send_http_json(&mut client, &err, 400);
-                    return;
-                }
-                if want_arm && !ss_blocked && !ip.is_empty() && is_safe_host(&ip) {
+                let mut armed_ok = false;
+                let mut gen_after_stop: Option<u64> = None;
+                if (want_arm || is_ntsc_tx) && (!ss_blocked || is_ntsc_tx) && !ip.is_empty() && is_safe_host(&ip) {
                     engine.stop();
+                    gen_after_stop = Some(engine.lifecycle_gen());
                     let mut arm = Json::object();
+                    arm.set("standard", std_s.as_str());
+                    arm.set("t2_pp", t2_pp);
                     arm.set("freq_mhz", freq);
                     arm.set("bw_mhz", bw);
                     arm.set("fec_rate", fec);
                     arm.set("gi_sel", gi);
                     arm.set("modulation", mod_s);
                     arm.set("source", tr);
-                    arm.set("auto_key", true);
+                    arm.set("auto_key", !is_ntsc_tx);
                     arm.set("require_heartbeat", true);
+                    if is_ntsc_tx {
+                        arm.set("ntsc_audio_mhz", if std_s == "ntsc_fm" { 6.0 } else { 4.5 });
+                    }
                     arm.set("rf_port", if tx_port == 2 { 2 } else { 1 });
                     let r = sdr_http_request(&ip, 8089, "/api/tx/start", "POST", &arm.dump(), 2500, &tok);
                     if r.status == 401 {
@@ -931,15 +1536,34 @@ fn handle_parsed_request(
                                 format!("Could not arm SDR TX: {}", r.err)
                             };
                         }
+                    } else {
+                        armed_ok = true;
                     }
+                } else if is_ntsc_tx {
+                    arm_err = "Enter a valid LibreSDR IP address before starting Analog NTSC TX.".to_string();
                 }
-                if !arm_err.is_empty() {
+                let cancelled = gen_after_stop.map(|g| engine.lifecycle_gen() != g).unwrap_or(false);
+                if cancelled {
+                    if armed_ok {
+                        sdr_http_request(&ip, 8089, "/api/tx/stop", "POST", "{}", 1500, &tok);
+                    }
+                    send_http_json(&mut client, &engine.status_json(), 409);
+                } else if !arm_err.is_empty() {
                     engine.state.lock().unwrap().last_error = arm_err;
                     send_http_json(&mut client, &engine.status_json(), 400);
+                } else if is_ntsc_tx {
+                    let ok = engine.start_ntsc_card(&std_s);
+                    if ok {
+                        engine.notify_heartbeat();
+                    }
+                    send_http_json(&mut client, &engine.status_json(), if ok { 200 } else { 400 });
                 } else {
                     let ok = engine.start_stream(Some(&jbody), false);
                     if ok {
                         engine.notify_heartbeat();
+                    } else if armed_ok {
+                        // Roll back SDR TX arm if local ffmpeg failed to launch
+                        sdr_http_request(&ip, 8089, "/api/tx/stop", "POST", "{}", 1500, &tok);
                     }
                     send_http_json(&mut client, &engine.status_json(), if ok { 200 } else { 400 });
                 }
@@ -954,8 +1578,11 @@ fn handle_parsed_request(
                 if jbody.get("sleep_cam").as_bool(false) {
                     cam_ctrl::sleep_if_obsbot(&vdev);
                 }
-                let mute = jbody.get("mute_sdr").as_bool(false)
-                    || (arm_tx && (!jbody.has("mute_sdr") || jbody.get("mute_sdr").as_bool(false)));
+                let mute = if jbody.has("mute_sdr") {
+                    jbody.get("mute_sdr").as_bool(false)
+                } else {
+                    arm_tx
+                };
                 if mute && !ip.is_empty() && is_safe_host(&ip) {
                     sdr_http_request(&ip, 8089, "/api/tx/stop", "POST", "{}", 2000, &tok);
                 }
@@ -974,15 +1601,42 @@ fn handle_parsed_request(
                 send_http_json(&mut client, &ok, 200);
             }
             "/api/latency/ping" => {
+                let sw = jbody.get("server_watch").as_bool(false);
                 let mut out = Json::object();
                 out.set("ok", true);
-                out.set("sent_ms", engine.trigger_ping());
+                out.set("sent_ms", engine.trigger_ping_opts(sw));
                 send_http_json(&mut client, &out, 200);
+            }
+            "/api/latency/watch" => {
+                let en = jbody.get("enable").as_bool(true);
+                engine.set_optical_watch(en);
+                let mut ok = Json::object(); ok.set("ok", true);
+                send_http_json(&mut client, &ok, 200);
             }
             "/api/latency/result" => {
                 engine.add_ping_result(&jbody);
                 let mut ok = Json::object(); ok.set("ok", true);
                 send_http_json(&mut client, &ok, 200);
+            }
+            "/api/cam/wake" => {
+                let mut vdev = jbody.get("video_dev").as_str("");
+                let valid_dev = {
+                    let s = engine.state.lock().unwrap();
+                    if vdev.is_empty() { vdev = s.cfg.video_dev.clone(); }
+                    vdev.is_empty() || s.devices.videos.iter().any(|v| v.id == vdev)
+                };
+                if !valid_dev {
+                    let mut e = Json::object();
+                    e.set("ok", false);
+                    e.set("error", "Unknown or unapproved video device");
+                    send_http_json(&mut client, &e, 400);
+                } else {
+                    let woke = cam_ctrl::ensure_awake(&vdev);
+                    let mut ok = Json::object();
+                    ok.set("ok", true);
+                    ok.set("woke", woke);
+                    send_http_json(&mut client, &ok, 200);
+                }
             }
             "/api/camctrl/action" => {
                 let mut vdev = jbody.get("video_dev").as_str("");
@@ -998,8 +1652,12 @@ fn handle_parsed_request(
                     e.set("error", "Unknown or unapproved video device");
                     send_http_json(&mut client, &e, 400);
                 } else {
-                    let res = cam_ctrl::apply_camera_action(&vdev, &vc, &jbody.get("action").as_str(""), jbody.get("value"));
+                    let act = jbody.get("action").as_str("");
+                    let res = cam_ctrl::apply_camera_action(&vdev, &vc, &act, jbody.get("value"));
                     let ok = res.get("ok").as_bool(false);
+                    if matches!(act.as_str(), "pan_left" | "pan_right" | "tilt_up" | "tilt_down" | "ptz_center" | "sleep" | "wake" | "ai_mode") {
+                        engine.log_event("PTZ", &format!("action={} dev={} ok={}", act, vdev, ok));
+                    }
                     send_http_json(&mut client, &res, if ok { 200 } else { 400 });
                 }
             }
@@ -1016,6 +1674,16 @@ fn handle_parsed_request(
                 };
                 send_http_json(&mut client, &cam_ctrl::get_camera_state(&vdev, &vc), 200);
             }
+            "/api/debug/fx_log" => {
+                let msg = jbody.get("msg").as_str("");
+                let save_dir = jbody.get("save_dir").as_str("");
+                if !msg.is_empty() {
+                    engine.log_fx_event(&msg, &save_dir);
+                }
+                let mut ok = Json::object();
+                ok.set("ok", true);
+                send_http_json(&mut client, &ok, 200);
+            }
             "/api/debug/save" => {
                 let (ip, tok) = {
                     let s = engine.state.lock().unwrap();
@@ -1023,13 +1691,16 @@ fn handle_parsed_request(
                 };
                 let mut stx = Json::Null;
                 let mut srx = Json::Null;
+                let mut sperf = Json::Null;
                 if !ip.is_empty() && is_safe_host(&ip) {
                     let rt = sdr_http_request(&ip, 8089, "/api/tx/status", "GET", "", 1500, &tok);
                     if let Some(j) = Json::parse(&rt.body) { stx = j; }
                     let rr = sdr_http_request(&ip, 8088, "/api/status", "GET", "", 1500, &tok);
                     if let Some(j) = Json::parse(&rr.body) { srx = j; }
+                    let rp = sdr_http_request(&ip, 8089, "/api/perf", "GET", "", 1500, &tok);
+                    if let Some(j) = Json::parse(&rp.body) { sperf = j; }
                 }
-                let out = engine.save_debug_log(&jbody, &stx, &srx, &jbody.get("save_dir").as_str(""));
+                let out = engine.save_debug_log(&jbody, &stx, &srx, &sperf, &jbody.get("save_dir").as_str(""));
                 send_http_json(&mut client, &out, 200);
             }
             "/proxy/tx/stop" => {
@@ -1052,27 +1723,24 @@ fn handle_parsed_request(
                 }
             }
             "/proxy/tx/freq" => {
-                let f = jbody.get("freq_mhz").as_num(0.0);
-                if !f.is_finite() || f < 70.0 || f > 6000.0 {
-                    let mut err = Json::object();
-                    err.set("ok", false);
-                    err.set("error", "Enter a valid TX frequency (70–6000 MHz).");
-                    send_http_json(&mut client, &err, 400);
-                    return;
-                }
-                let (ip, tok, bw, fec, gi, mod_s, tx_port, src, is_streaming) = {
+                let f = jbody.get("freq_mhz").as_num(434.0);
+                let (ip, tok, bw, fec, gi, mod_s, std_s, t2_pp, tx_port, src, is_streaming) = {
                     let mut s = engine.state.lock().unwrap();
                     s.cfg.tx_freq_mhz = f;
                     if jbody.has("bw_mhz") { s.cfg.bw_mhz = normalize_bw_mhz(jbody.get("bw_mhz").as_num(2.0)); }
                     if jbody.has("fec_rate") { s.cfg.fec_rate = normalize_fec_rate(&jbody.get("fec_rate").as_str("2/3")); }
                     if jbody.has("gi_sel") { s.cfg.gi_sel = normalize_gi_sel(jbody.get("gi_sel").as_int(0) as i32); }
                     if jbody.has("modulation") { s.cfg.modulation = normalize_modulation(&jbody.get("modulation").as_str("QPSK")); }
+                    if jbody.has("tx_standard") { s.cfg.tx_standard = normalize_tx_standard(&jbody.get("tx_standard").as_str("dvbt")); }
+                    if jbody.has("standard") { s.cfg.tx_standard = normalize_tx_standard(&jbody.get("standard").as_str("dvbt")); }
+                    if jbody.has("t2_pp") { let p = jbody.get("t2_pp").as_int(0) as i32; s.cfg.t2_pp = if (0..=7).contains(&p) { p } else { 0 }; }
                     if jbody.has("rf_port") { s.cfg.tx_rf_port = if jbody.get("rf_port").as_int(1) == 2 { 2 } else { 1 }; }
                     if jbody.has("tx_rf_port") { s.cfg.tx_rf_port = if jbody.get("tx_rf_port").as_int(1) == 2 { 2 } else { 1 }; }
                     save_config(&s.cfg);
                     (
                         s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone(), s.cfg.bw_mhz,
                         s.cfg.fec_rate.clone(), s.cfg.gi_sel, s.cfg.modulation.clone(),
+                        s.cfg.tx_standard.clone(), s.cfg.t2_pp,
                         s.cfg.tx_rf_port, if s.cfg.transport == "tcp" { "tcp" } else { "udp" }.to_string(),
                         s.mode == "streaming",
                     )
@@ -1082,6 +1750,7 @@ fn handle_parsed_request(
                     send_http_json(&mut client, &ok, 200);
                 } else {
                     let mut b = Json::object();
+                    b.set("standard", std_s); b.set("t2_pp", t2_pp);
                     b.set("freq_mhz", f); b.set("bw_mhz", bw); b.set("fec_rate", fec);
                     b.set("gi_sel", gi); b.set("modulation", mod_s); b.set("source", src);
                     b.set("auto_key", true); b.set("require_heartbeat", is_streaming);
@@ -1098,6 +1767,32 @@ fn handle_parsed_request(
                 let (ip, tok) = { let s = engine.state.lock().unwrap(); (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone()) };
                 let mut b = Json::object(); b.set("iq_gain_db", jbody.get("iq_gain_db").as_num(0.0));
                 relay_resp(&mut client, sdr_http_request(&ip, 8089, "/api/tx/iq_gain", "POST", &b.dump(), 2000, &tok));
+            }
+            "/proxy/rx/config" => {
+                let (ip, tok) = { let s = engine.state.lock().unwrap(); (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone()) };
+                if ip.is_empty() || !is_safe_host(&ip) {
+                    let mut e = Json::object(); e.set("ok", false); e.set("error", "No SDR IP configured");
+                    send_http_json(&mut client, &e, 400);
+                } else {
+                    relay_resp(&mut client, sdr_http_request(&ip, 8088, "/api/config", "POST", &jbody.dump(), 2500, &tok));
+                }
+            }
+            "/proxy/tx/port" => {
+                let rp = if jbody.get("rf_port").as_int(1) == 2 { 2 } else { 1 };
+                let (ip, tok) = {
+                    let mut s = engine.state.lock().unwrap();
+                    s.cfg.tx_rf_port = rp;
+                    save_config(&s.cfg);
+                    (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone())
+                };
+                if ip.is_empty() || !is_safe_host(&ip) {
+                    let mut ok = Json::object(); ok.set("ok", true); ok.set("rf_port", rp);
+                    send_http_json(&mut client, &ok, 200);
+                } else {
+                    let mut b = Json::object();
+                    b.set("rf_port", rp);
+                    relay_resp(&mut client, sdr_http_request(&ip, 8089, "/api/tx/port", "POST", &b.dump(), 2000, &tok));
+                }
             }
             "/proxy/rx/port" => {
                 let rp = if jbody.get("rf_port").as_int(1) == 2 { 2 } else { 1 };
@@ -1118,7 +1813,14 @@ fn handle_parsed_request(
                         if let Some(cj) = Json::parse(&cur.body) {
                             let fh = cj.get("freq_hz").as_num(0.0);
                             if fh > 0.0 { b.set("freq_mhz", fh / 1e6); }
-                            b.set("bw_mhz", if cj.get("fpga").get("decim3").as_bool(false) { 2 } else { 6 });
+                            let bw_cur = cj.get("bw_mhz").as_num(0.0);
+                            if bw_cur >= 0.5 && bw_cur <= 16.0 {
+                                b.set("bw_mhz", bw_cur);
+                            } else {
+                                b.set("bw_mhz", if cj.get("fpga").get("decim3").as_bool(false) { 2 } else { 6 });
+                            }
+                            let pt = cj.get("pilot_smooth").as_int(0);
+                            if pt > 0 { b.set("pilot_smooth", pt); }
                             let fr = cj.get("fec_rate").as_str("");
                             if !fr.is_empty() { b.set("fec_rate", fr); }
                             b.set("gi_sel", cj.get("gi_sel").as_int(0));
@@ -1147,7 +1849,10 @@ fn handle_parsed_request(
                     let s = engine.state.lock().unwrap();
                     (s.cfg.video_dev.clone(), s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone())
                 };
-                if jbody.get("sleep_cam").as_bool(false) {
+                let want_sleep = !jbody.has("sleep_cam") || jbody.get("sleep_cam").as_bool(false);
+                if !want_sleep {
+                    G_SKIP_EXIT_SLEEP.store(true, Ordering::Release);
+                } else if jbody.get("sleep_cam").as_bool(false) {
                     cam_ctrl::sleep_if_obsbot(&vdev);
                 }
                 let want_mute = !jbody.has("mute_sdr") || jbody.get("mute_sdr").as_bool(true);
@@ -1206,6 +1911,9 @@ pub fn run_http_server(
     unsafe {
         if pipe(wake_fds.as_mut_ptr()) == 0 {
             const F_SETFL: i32 = 4;
+            #[cfg(target_os = "macos")]
+            const O_NONBLOCK: i32 = 0x0004;
+            #[cfg(not(target_os = "macos"))]
             const O_NONBLOCK: i32 = 0o4000;
             fcntl(wake_fds[0], F_SETFL, O_NONBLOCK);
             fcntl(wake_fds[1], F_SETFL, O_NONBLOCK);
@@ -1216,6 +1924,7 @@ pub fn run_http_server(
     G_WAKE_PORT.store(port, Ordering::Release);
     G_SERVER_PORT.store(port, Ordering::Release);
     G_SKIP_EXIT_MUTE.store(false, Ordering::Release);
+    G_SKIP_EXIT_SLEEP.store(false, Ordering::Release);
 
     ready_flag.store(true, Ordering::Release);
 

@@ -1,5 +1,7 @@
 use crate::json::Json;
 use std::env;
+#[cfg(target_os = "macos")]
+use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn find_chromium_binary() -> Option<PathBuf> {
     let candidates = [
         "google-chrome",
@@ -47,6 +49,32 @@ fn find_chromium_binary() -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "macos")]
+fn find_chromium_binary() -> Option<PathBuf> {
+    let rels = [
+        "Google Chrome.app/Contents/MacOS/Google Chrome",
+        "Chromium.app/Contents/MacOS/Chromium",
+        "Brave Browser.app/Contents/MacOS/Brave Browser",
+        "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "Vivaldi.app/Contents/MacOS/Vivaldi",
+    ];
+    let mut bases = vec![PathBuf::from("/Applications")];
+    if let Ok(home) = env::var("HOME") {
+        if !home.is_empty() {
+            bases.push(PathBuf::from(home).join("Applications"));
+        }
+    }
+    for base in bases {
+        for rel in rels {
+            let p = base.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn find_chromium_binary() -> Option<PathBuf> {
     let pf = env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
@@ -71,7 +99,7 @@ fn find_chromium_binary() -> Option<PathBuf> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn find_flatpak_chromium() -> Option<&'static str> {
     let apps = [
         "com.google.Chrome",
@@ -97,7 +125,7 @@ fn find_flatpak_chromium() -> Option<&'static str> {
     None
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn find_flatpak_chromium() -> Option<&'static str> {
     None
 }
@@ -112,7 +140,12 @@ fn app_profile_dir() -> PathBuf {
             .unwrap_or_else(env::temp_dir)
             .join("dvbt-cam-app")
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        let h = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        PathBuf::from(h).join("Library").join("Caches").join("dvbt-cam-app")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         env::var("XDG_CACHE_HOME")
             .ok()
@@ -161,11 +194,46 @@ fn ensure_camera_permission_pref(profile_dir: &Path, url: &str) {
     let _ = fs::write(&pref_path, root.dump());
 }
 
-/// Launch a frameless GPU-accelerated Chromium/Chrome/Brave/Edge `--app=` desktop window.
-/// Uses an isolated cache profile so closing the window exits the child process cleanly
-/// and triggers full hardware teardown (stop ffmpeg, mute SDR TX, stow OBSBOT).
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn dvbt_macos_run_webview(
+        url_cstr: *const c_char,
+        width: c_int,
+        height: c_int,
+        stop_fn: extern "C" fn(*mut c_void) -> bool,
+        stop_ctx: *mut c_void,
+    ) -> bool;
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn macos_stop_check(ctx: *mut c_void) -> bool {
+    if ctx.is_null() {
+        return true;
+    }
+    let flag = unsafe { &*(ctx as *const AtomicBool) };
+    flag.load(Ordering::Relaxed)
+}
+
+/// Launch the desktop app window.
+/// - macOS: native Cocoa `NSWindow` + `WKWebView` wrapper (no external browser needed;
+///   set `DVBT_CAM_USE_CHROME=1` to force Chromium `--app=` instead).
+/// - Linux / Windows: frameless GPU-accelerated Chromium/Chrome/Brave/Edge `--app=` window
+///   with an isolated cache profile so closing the window triggers full hardware teardown.
 pub fn run_native_window(url: &str, width: i32, height: i32, stop_flag: &AtomicBool) -> bool {
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        let force_chrome = env::var("DVBT_CAM_USE_CHROME")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if !force_chrome {
+            if let Ok(c_url) = CString::new(url) {
+                println!("[dvbt-cam-rs] Opening native macOS WKWebView app window");
+                let ctx = (stop_flag as *const AtomicBool) as *mut c_void;
+                return unsafe { dvbt_macos_run_webview(c_url.as_ptr(), width, height, macos_stop_check, ctx) };
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let has_disp = env::var("DISPLAY").map(|s| !s.is_empty()).unwrap_or(false)
             || env::var("WAYLAND_DISPLAY").map(|s| !s.is_empty()).unwrap_or(false);

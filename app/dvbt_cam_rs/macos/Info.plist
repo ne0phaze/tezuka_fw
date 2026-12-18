@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>Tezuka DVB-T Webcam</string>
+  <key>CFBundleExecutable</key>
+  <string>dvbt-cam-rs</string>
+  <key>CFBundleIdentifier</key>
+  <string>org.tezuka.dvbt-cam</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Tezuka DVB-T Webcam</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.13.0</string>
+  <key>CFBundleVersion</key>
+  <string>1.13.0</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.3</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSCameraUsageDescription</key>
+  <string>Tezuka DVB-T Webcam needs access to your camera for live preview and DVB-T video transmission.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Tezuka DVB-T Webcam needs access to your microphone for DVB-T audio transmission.</string>
+  <key>NSPhotoLibraryUsageDescription</key>
+  <string>Tezuka DVB-T Webcam accesses your Apple Photos / iCloud Photo Library albums to play slideshows over DVB-T.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Tezuka DVB-T Webcam connects to your LibreSDR / PlutoSky DVB-T transceiver on your local network.</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key>
+    <true/>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+</dict>
+</plist>

@@ -9,7 +9,7 @@ mod server;
 mod tiny_gunzip;
 
 use engine::{is_safe_host, load_saved_config, save_config, CamEngine};
-use server::{run_http_server, sdr_http_request, skip_exit_mute, wake_http_server};
+use server::{run_http_server, sdr_http_request, skip_exit_mute, skip_exit_sleep, wake_http_server};
 use std::env;
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -145,7 +145,7 @@ fn main() -> ExitCode {
     }
 
     let url = format!("http://127.0.0.1:{}/", port);
-    {
+    let startup_wake_dev = {
         let st = engine.state.lock().unwrap();
         println!("[dvbt-cam-rs] Native Rust DVB-T Webcam running at {}", url);
         println!(
@@ -153,6 +153,18 @@ fn main() -> ExitCode {
             st.devices.videos.len(),
             st.devices.audios.len().saturating_sub(1)
         );
+        if st.cfg.input_mode == "camera" && cam_ctrl::is_obsbot_device(&st.cfg.video_dev) {
+            Some(st.cfg.video_dev.clone())
+        } else {
+            None
+        }
+    };
+    // Wake sleeping OBSBOT cameras immediately while Chromium is opening, so direct
+    // getUserMedia preview receives live frames without waiting for Start Streaming.
+    if let Some(vdev) = startup_wake_dev {
+        thread::spawn(move || {
+            cam_ctrl::ensure_awake(&vdev);
+        });
     }
 
     let srv_rc = Arc::new(AtomicI32::new(0));
@@ -195,7 +207,11 @@ fn main() -> ExitCode {
                     .creation_flags(0x0800_0000)
                     .spawn();
             }
-            #[cfg(unix)]
+            #[cfg(target_os = "macos")]
+            {
+                let _ = Command::new("open").arg(&url).spawn();
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
             {
                 let _ = Command::new("xdg-open").arg(&url).spawn();
             }
@@ -203,7 +219,15 @@ fn main() -> ExitCode {
         // Zero-wakeup wait: srv_thread blocks in poll(-1) until signal or /api/shutdown
     }
 
-    let _ = srv_thread.join();
+    // If running headless/browser-only, wait for server thread to exit on signal or /api/shutdown.
+    // If native window just exited, stop FFmpeg and mute SDR TX FIRST so a stuck browse dialog
+    // in a server worker can never prevent RF TX mute on exit!
+    let mut srv_handle = Some(srv_thread);
+    if !ran_window {
+        if let Some(h) = srv_handle.take() {
+            let _ = h.join();
+        }
+    }
 
     let (was_streaming, arm_tx, sdr_ip, sdr_tok, vdev) = {
         let s = engine.state.lock().unwrap();
@@ -219,8 +243,17 @@ fn main() -> ExitCode {
     if !skip_exit_mute() && (was_streaming || arm_tx) && !sdr_ip.is_empty() && is_safe_host(&sdr_ip) {
         sdr_http_request(&sdr_ip, 8089, "/api/tx/stop", "POST", "{}", 1500, &sdr_tok);
     }
-    if ran_window {
+    if ran_window && !skip_exit_sleep() {
         cam_ctrl::sleep_if_obsbot(&vdev);
+    }
+    if let Some(h) = srv_handle.take() {
+        // Give HTTP workers a brief grace window to finish cleanly without hanging on open OS dialogs
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = h.join();
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(Duration::from_millis(800));
     }
 
     let rc = srv_rc.load(Ordering::Relaxed);
