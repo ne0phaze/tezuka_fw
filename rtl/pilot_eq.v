@@ -30,15 +30,23 @@ module pilot_eq #(
     //   0 = off (original estimator), 1 = [1 2 1]/4, 2 = [1 2 2 2 1]/8, 3 = [1 2 3 4 3 2 1]/16
     input  wire [1:0]  sp_smooth,
 
+    // Data-carrier constellation for the soft demapper (dvbt_qam_demap.v):
+    //   0 = QPSK, 1 = 16-QAM, 2 = 64-QAM (3 = QPSK)
+    input  wire [1:0]  constel,
+    // 1 = code rate 3/4 or higher: 16/64-QAM LLRs get a further gain of 2
+    input  wire        llr_hi_rate,
+
     // Natural-order 2K FFT stream (tdata = {Im[15:0], Re[15:0]})
     input  wire        s_axis_tvalid,
     input  wire [31:0] s_axis_tdata,
     input  wire        s_axis_tlast,
 
-    // Equalized CSI-weighted QPSK soft bits (1512 carriers/symbol)
+    // Equalized CSI-weighted soft bits (1512 carriers/symbol)
     output reg         out_valid,
     output reg  signed [7:0] out_re,
     output reg  signed [7:0] out_im,
+    // Per-carrier LLRs {y5, y4, y3, y2, y1, y0}, 8-bit signed each, positive = bit 0
+    output reg  [47:0] out_llr,
     output reg  [10:0] out_q,
     output reg         out_sym_odd,
     output reg         out_last,
@@ -47,7 +55,21 @@ module pilot_eq #(
     output reg         eq_locked,
     output reg  signed [6:0] icfo_shift,
     output reg  [1:0]  l_mod4_out,
-    output reg  [4:0]  agc_shift_out
+    output reg  [4:0]  agc_shift_out,
+
+    // MER telemetry: three sums over MER_SYMS data symbols, updated together
+    output reg  [31:0] mer_sum_zz,
+    output reg  [31:0] mer_sum_zh,
+    output reg  [31:0] mer_sum_hh,
+    output reg  [15:0] mer_count,
+
+    // TPS telemetry: last 68 differentially decoded TPS bits (newest in bit 0)
+    output reg  [67:0] tps_bits,
+    output reg  [6:0]  tps_weak,
+    output reg  [15:0] tps_count,
+
+    // Closed-loop circular CP wrap step to gi_sync (+1 / -1 / 0 samples per symbol)
+    output reg  signed [1:0] cp_wrap_step
 );
 
     localparam integer K_MAX = 1704;
@@ -94,6 +116,22 @@ module pilot_eq #(
                     is_cp_or_tps = 1'b1;
                 default:
                     is_cp_or_tps = 1'b0;
+            endcase
+        end
+    endfunction
+
+    // Index 0..16 of a TPS carrier, 31 for any other carrier
+    function [4:0] tps_idx;
+        input [10:0] k;
+        begin
+            case (k)
+                11'd34:   tps_idx = 5'd0;   11'd50:   tps_idx = 5'd1;   11'd209:  tps_idx = 5'd2;
+                11'd346:  tps_idx = 5'd3;   11'd413:  tps_idx = 5'd4;   11'd569:  tps_idx = 5'd5;
+                11'd595:  tps_idx = 5'd6;   11'd688:  tps_idx = 5'd7;   11'd790:  tps_idx = 5'd8;
+                11'd901:  tps_idx = 5'd9;   11'd1073: tps_idx = 5'd10;  11'd1219: tps_idx = 5'd11;
+                11'd1262: tps_idx = 5'd12;  11'd1286: tps_idx = 5'd13;  11'd1469: tps_idx = 5'd14;
+                11'd1594: tps_idx = 5'd15;  11'd1687: tps_idx = 5'd16;
+                default:  tps_idx = 5'd31;
             endcase
         end
     endfunction
@@ -217,19 +255,30 @@ module pilot_eq #(
     reg [47:0] icfo_rd_data;
     reg [31:0] fft_rd_data;
 
-    // Shared 4-DSP complex multiplier (ST_ICFO_ACC and ST_RUN_EQ are mutually exclusive: -4 DSPs!)
+    // Shared 4-DSP complex multiplier (ST_ICFO_ACC, ST_RUN_SP slope, and ST_RUN_EQ are mutually exclusive: 0 extra DSPs!)
     reg        eq2_v, eq2_is_data, eq2_sym_last;
+    reg        eq2_is_tps;
+    reg [4:0]  eq2_tps_idx;
     reg signed [15:0] eq2_yr, eq2_yi;
     reg signed [15:0] eq2_hr, eq2_hi;
 
-    wire signed [15:0] cmul_ar = eq2_v ? eq2_yr : p1_cr;
-    wire signed [15:0] cmul_ai = eq2_v ? eq2_yi : p1_ci;
-    wire signed [15:0] cmul_br = eq2_v ? eq2_hr : p1_pr;
-    wire signed [15:0] cmul_bi = eq2_v ? eq2_hi : p1_pi;
+    // Scattered-pilot frequency-domain phase-slope estimator (H[p] * conj(H[p-1]))
+    // Drives gi_sync Stage 9 circular CP wrap to zero phase slope for any TX taper/multipath.
+    reg signed [29:0] sp_slope_re, sp_slope_im;
+    reg signed [2:0]  sp_slope_vote;
+    wire              sp_slope_en = ((state == ST_RUN_SP) && sp_ext_p1_v && (sp_ext_p1_idx >= 8'd2)) ||
+                                    ((state == ST_RUN_SP_TAIL) && (tail_step == 3'd0));
+
+    wire signed [15:0] cmul_ar = eq2_v ? eq2_yr : (sp_slope_en ? spw1[15:0]  : p1_cr);
+    wire signed [15:0] cmul_ai = eq2_v ? eq2_yi : (sp_slope_en ? spw1[31:16] : p1_ci);
+    wire signed [15:0] cmul_br = eq2_v ? eq2_hr : (sp_slope_en ? spw2[15:0]  : p1_pr);
+    wire signed [15:0] cmul_bi = eq2_v ? eq2_hi : (sp_slope_en ? spw2[31:16] : p1_pi);
     /* verilator lint_off UNUSEDSIGNAL */
     wire signed [32:0] cmul_re_full = (cmul_ar * cmul_br) + (cmul_ai * cmul_bi);
     wire signed [32:0] cmul_im_full = (cmul_ai * cmul_br) - (cmul_ar * cmul_bi);
     /* verilator lint_on UNUSEDSIGNAL */
+    wire signed [29:0] sp_slope_thr  = (sp_slope_re >>> 6) + (sp_slope_re >>> 7); // ~3/128 rad (+/-0.64 samp deadband)
+    wire signed [29:0] sp_slope_fast = (sp_slope_re >>> 3);                       // 1/8 rad (+/-3.4 samp fast pull-in)
 
     wire signed [23:0] old_re = icfo_rd_data[23:0];
     wire signed [23:0] old_im = icfo_rd_data[47:24];
@@ -314,6 +363,8 @@ module pilot_eq #(
     //   Stage 2: Linear interpolate H_est
     //   Stage 3: Complex multiply Z = Y * conj(H_est) + fine AGC + round + saturate
     reg        eq1_v, eq1_is_data, eq1_sym_last;
+    reg        eq1_is_tps;
+    reg [4:0]  eq1_tps_idx;
     reg [3:0]  eq1_d;
     reg        eq1_edge;
     reg [31:0] eq1_h0, eq1_h1;
@@ -493,6 +544,63 @@ module pilot_eq #(
         end
     endfunction
 
+    // ------------------------------------------------------------------------
+    // QAM soft demapper (dvbt_qam_demap.v) on the same carrier as out_re / out_im
+    // ------------------------------------------------------------------------
+    wire [1:0] qam_k = (constel == 2'd1) ? 2'd1 : ((constel == 2'd2) ? 2'd2 : 2'd0);
+    wire [2:0] qam_dn = 3'd3 - {1'b0, qam_k} - {2'b00, (qam_k != 2'd0) && llr_hi_rate};
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire signed [32:0] qam_h_pwr = (eq2_hr * eq2_hr) + (eq2_hi * eq2_hi);
+    wire signed [34:0] qam_zr_x4 = $signed({z_re_full, 2'b00}) >>> agc_shift;
+    wire signed [34:0] qam_zi_x4 = $signed({z_im_full, 2'b00}) >>> agc_shift;
+    wire        [34:0] qam_h_x4  = {qam_h_pwr[32:0], 2'b00} >> agc_shift;
+    wire signed [35:0] qam_zr_s  = $signed({qam_zr_x4, 1'b0}) >>> qam_dn;
+    wire signed [35:0] qam_zi_s  = $signed({qam_zi_x4, 1'b0}) >>> qam_dn;
+    wire        [35:0] qam_h_s   = {qam_h_x4, 1'b0} >> qam_dn;
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    function signed [13:0] clamp14s;
+        input signed [35:0] val;
+        begin
+            if (val > 36'sd8191)       clamp14s = 14'sd8191;
+            else if (val < -36'sd8191) clamp14s = -14'sd8191;
+            else                       clamp14s = val[13:0];
+        end
+    endfunction
+
+    wire signed [13:0] qam_zr = clamp14s(qam_zr_s);
+    wire signed [13:0] qam_zi = clamp14s(qam_zi_s);
+    wire        [13:0] qam_hh = (qam_h_s > 36'd16383) ? 14'd16383 : qam_h_s[13:0];
+    wire signed [15:0] qam_y0, qam_y1, qam_y2, qam_y3, qam_y4, qam_y5;
+
+    dvbt_qam_demap #(.W(14)) u_qam_demap (
+        .constel (constel),
+        .zr      (qam_zr),
+        .zi      (qam_zi),
+        .hh      (qam_hh),
+        .y0      (qam_y0),
+        .y1      (qam_y1),
+        .y2      (qam_y2),
+        .y3      (qam_y3),
+        .y4      (qam_y4),
+        .y5      (qam_y5)
+    );
+
+    function signed [7:0] sat8w;
+        input signed [15:0] val;
+        begin
+            if (val > 16'sd127)       sat8w = 8'sd127;
+            else if (val < -16'sd127) sat8w = -8'sd127;
+            else                      sat8w = val[7:0];
+        end
+    endfunction
+
+    // QPSK keeps v8 fine-AGC soft bits; 16/64-QAM take the demapper's LLRs
+    wire        qam_on      = (qam_k != 2'd0);
+    wire [47:0] qam_llr_out = qam_on ? {sat8w(qam_y5), sat8w(qam_y4), sat8w(qam_y3), sat8w(qam_y2),
+                                        sat8w(qam_y1), sat8w(qam_y0)}
+                                     : {32'd0, sat8(z_im_sh), sat8(z_re_sh)};
+
     // Priority encoder for 44-bit AGC sum -> optimal power-of-2 shift + 3-bit fine index
     reg [5:0] agc_msb;
     integer   agc_b;
@@ -649,6 +757,8 @@ module pilot_eq #(
             eq_next_sp_k   <= 11'd0;
             eq1_v          <= 1'b0;
             eq1_is_data    <= 1'b0;
+            eq1_is_tps     <= 1'b0;
+            eq1_tps_idx    <= 5'd0;
             eq1_sym_last   <= 1'b0;
             eq1_d          <= 4'd0;
             eq1_edge       <= 1'b0;
@@ -656,6 +766,8 @@ module pilot_eq #(
             eq1_h1         <= 32'd0;
             eq2_v          <= 1'b0;
             eq2_is_data    <= 1'b0;
+            eq2_is_tps     <= 1'b0;
+            eq2_tps_idx    <= 5'd0;
             eq2_sym_last   <= 1'b0;
             eq2_yr         <= 16'sd0;
             eq2_yi         <= 16'sd0;
@@ -668,6 +780,7 @@ module pilot_eq #(
             out_valid      <= 1'b0;
             out_re         <= 8'sd0;
             out_im         <= 8'sd0;
+            out_llr        <= 48'd0;
             out_q          <= 11'd0;
             out_sym_odd    <= 1'b0;
             out_last       <= 1'b0;
@@ -675,16 +788,21 @@ module pilot_eq #(
             icfo_shift     <= 7'sd0;
             l_mod4_out     <= 2'd0;
             agc_shift_out  <= 5'd14;
+            sp_slope_re    <= 30'sd0;
+            sp_slope_im    <= 30'sd0;
+            sp_slope_vote  <= 3'sd0;
+            cp_wrap_step   <= 2'sd0;
         end else begin
-            sym_ready   <= 1'b0;
-            acc_p1_en   <= 1'b0;
-            srch_pipe_v <= 1'b0;
-            sp_p1_v     <= 1'b0;
-            sp_ext_p1_v <= 1'b0;
-            eq1_v       <= 1'b0;
-            eq2_v       <= 1'b0;
-            out_valid   <= 1'b0;
-            out_last    <= 1'b0;
+            sym_ready    <= 1'b0;
+            acc_p1_en    <= 1'b0;
+            srch_pipe_v  <= 1'b0;
+            sp_p1_v      <= 1'b0;
+            sp_ext_p1_v  <= 1'b0;
+            eq1_v        <= 1'b0;
+            eq2_v        <= 1'b0;
+            out_valid    <= 1'b0;
+            out_last     <= 1'b0;
+            cp_wrap_step <= 2'sd0;
 
             // ----------------------------------------------------------------
             // Incoming FFT Write Port (always active)
@@ -836,11 +954,13 @@ module pilot_eq #(
                 // ------------------------------------------------------------
                 ST_RUN_IDLE: begin
                     if (sym_ready) begin
-                        l_mod4_out <= cur_l_mod4;
-                        sm_sel     <= sp_smooth;
-                        sp_ext_p   <= 8'd0;
-                        sp_ext_k   <= sp_first_k;
-                        state      <= ST_RUN_SP;
+                        l_mod4_out  <= cur_l_mod4;
+                        sm_sel      <= sp_smooth;
+                        sp_ext_p    <= 8'd0;
+                        sp_ext_k    <= sp_first_k;
+                        sp_slope_re <= 30'sd0;
+                        sp_slope_im <= 30'sd0;
+                        state       <= ST_RUN_SP;
                     end
                 end
 
@@ -858,6 +978,10 @@ module pilot_eq #(
                     end
 
                     if (sp_ext_p1_v) begin
+                        if (sp_ext_p1_idx >= 8'd2) begin
+                            sp_slope_re <= sp_slope_re + {{9{cmul_re_full[32]}}, cmul_re_full[32:12]};
+                            sp_slope_im <= sp_slope_im + {{9{cmul_im_full[32]}}, cmul_im_full[32:12]};
+                        end
                         // w_k = +1 (prbs_neg=0) or -1 (prbs_neg=1); sp_mem write driven above
                         spw1 <= sp_raw_new;
                         spw2 <= spw1;
@@ -882,10 +1006,41 @@ module pilot_eq #(
                 ST_RUN_SP_TAIL: begin
                     case (tail_step)
                         3'd0: begin
+                            // Accumulate final adjacent pilot pair H[last]*conj(H[last-1])
+                            sp_slope_re <= sp_slope_re + {{9{cmul_re_full[32]}}, cmul_re_full[32:12]};
+                            sp_slope_im <= sp_slope_im + {{9{cmul_im_full[32]}}, cmul_im_full[32:12]};
                             // fft_rd_addr_comb = k=0 (CP0); sp_mem[sp_last_p] written if sm_h>=1
                             tail_step <= 3'd1;
                         end
                         3'd1: begin
+                            // Closed-loop zero-slope circular CP wrap update (0 extra DSPs)
+                            if (sp_slope_re > 30'sd256) begin
+                                if (sp_slope_im > sp_slope_fast) begin
+                                    cp_wrap_step  <= -2'sd1;
+                                    sp_slope_vote <= 3'sd0;
+                                end else if (sp_slope_im < -sp_slope_fast) begin
+                                    cp_wrap_step  <= 2'sd1;
+                                    sp_slope_vote <= 3'sd0;
+                                end else if (sp_slope_im > sp_slope_thr) begin
+                                    if (sp_slope_vote >= 3'sd2) begin
+                                        cp_wrap_step  <= -2'sd1;
+                                        sp_slope_vote <= 3'sd0;
+                                    end else begin
+                                        sp_slope_vote <= sp_slope_vote + 3'sd1;
+                                    end
+                                end else if (sp_slope_im < -sp_slope_thr) begin
+                                    if (sp_slope_vote <= -3'sd2) begin
+                                        cp_wrap_step  <= 2'sd1;
+                                        sp_slope_vote <= 3'sd0;
+                                    end else begin
+                                        sp_slope_vote <= sp_slope_vote - 3'sd1;
+                                    end
+                                end else if (sp_slope_vote > 3'sd0) begin
+                                    sp_slope_vote <= sp_slope_vote - 3'sd1;
+                                end else if (sp_slope_vote < 3'sd0) begin
+                                    sp_slope_vote <= sp_slope_vote + 3'sd1;
+                                end
+                            end
                             // Capture CP0; fft_rd_addr_comb = k=1704 (CP1704)
                             cp0_h     <= prbs_neg[0] ? {-fft_rd_im, -fft_rd_re} : {fft_rd_im, fft_rd_re};
                             tail_step <= 3'd2;
@@ -928,6 +1083,8 @@ module pilot_eq #(
                         eq1_mod12    <= eq_mod12;
                         eq1_sym_last <= (eq_k == K_MAX[10:0]);
                         eq1_is_data  <= (!is_cp_or_tps(eq_k)) && (eq_k != eq_next_sp_k);
+                        eq1_is_tps   <= (tps_idx(eq_k) != 5'd31);
+                        eq1_tps_idx  <= tps_idx(eq_k);
 
                         if (eq_k < sp_first_k) begin
                             // Anchor left edge using continual pilot at k=0 -> first SP
@@ -987,6 +1144,8 @@ module pilot_eq #(
                 endcase
                 eq2_v        <= 1'b1;
                 eq2_is_data  <= eq1_is_data;
+                eq2_is_tps   <= eq1_is_tps;
+                eq2_tps_idx  <= eq1_tps_idx;
                 eq2_sym_last <= eq1_sym_last;
                 eq2_yr       <= fft_rd_re;
                 eq2_yi       <= fft_rd_im;
@@ -1004,6 +1163,7 @@ module pilot_eq #(
                     out_valid   <= 1'b1;
                     out_re      <= sat8(z_re_sh);
                     out_im      <= sat8(z_im_sh);
+                    out_llr     <= qam_llr_out;
                     out_q       <= eq_q_cnt;
                     out_sym_odd <= cur_l_mod4[0];
                     out_last    <= (eq_q_cnt == 11'd1511);
@@ -1029,6 +1189,206 @@ module pilot_eq #(
                         sp_slip_cnt <= 3'd0;
                     end
                     state <= ST_RUN_IDLE;
+                end
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // MER telemetry (decision-directed, divider-free, QPSK / 16-QAM / 64-QAM)
+    // ------------------------------------------------------------------------
+    localparam integer MER_SYMS_LOG2 = 6;   // 64 symbols per reading
+
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire signed [32:0] mer_h_pwr_s = qam_h_pwr;
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire        [34:0] mer_h_x4    = qam_h_x4;
+    wire signed [34:0] mer_zr_x4   = qam_zr_x4;
+    wire signed [34:0] mer_zi_x4   = qam_zi_x4;
+
+    wire [34:0] mer_azr_full = mer_zr_x4[34] ? (~mer_zr_x4 + 35'd1) : mer_zr_x4;
+    wire [34:0] mer_azi_full = mer_zi_x4[34] ? (~mer_zi_x4 + 35'd1) : mer_zi_x4;
+    wire [11:0] mer_azr_c    = (mer_azr_full > 35'd4095)  ? 12'd4095  : mer_azr_full[11:0];
+    wire [11:0] mer_azi_c    = (mer_azi_full > 35'd4095)  ? 12'd4095  : mer_azi_full[11:0];
+    wire [13:0] mer_hs_c     = (mer_h_x4     > 35'd16383) ? 14'd16383 : mer_h_x4[13:0];
+
+    reg        mer_m1_v, mer_m1_last, mer_m2_v, mer_m2_last;
+    reg [11:0] mer_m1_azr, mer_m1_azi;
+    reg [13:0] mer_m1_hs;
+    reg [2:0]  mer_m1_dr, mer_m1_di;
+    reg [24:0] mer_m2_zz;
+    reg [29:0] mer_m2_zh;
+    reg [33:0] mer_m2_hh;
+
+    wire [15:0] mer_hs_x = {2'b00, mer_hs_c};
+    wire [15:0] mer_t16  = (mer_hs_x >> 1) - (mer_hs_x >> 5) + (mer_hs_x >> 8);
+    wire [15:0] mer_t64  = (mer_hs_x >> 2) - (mer_hs_x >> 6) - (mer_hs_x >> 8);
+    function [2:0] mer_slice;
+        input [1:0]  mode;
+        input [11:0] az;
+        input [15:0] t16;
+        input [15:0] t64;
+        reg   [15:0] a;
+        begin
+            a = {4'd0, az};
+            if (mode == 2'd1)      mer_slice = (a > t16) ? 3'd3 : 3'd1;
+            else if (mode == 2'd2) mer_slice = (a < t64) ? 3'd1 : (a < (t64 << 1)) ? 3'd3 :
+                                               (a < (t64 + (t64 << 1))) ? 3'd5 : 3'd7;
+            else                   mer_slice = 3'd1;
+        end
+    endfunction
+    function [14:0] mul_d;
+        input [11:0] az;
+        input [2:0]  d;
+        begin
+            case (d)
+                3'd3:    mul_d = {3'd0, az} + {2'd0, az, 1'b0};
+                3'd5:    mul_d = {3'd0, az} + {1'd0, az, 2'b0};
+                3'd7:    mul_d = {az, 3'b0} - {3'd0, az};
+                default: mul_d = {3'd0, az};
+            endcase
+        end
+    endfunction
+    function [33:0] mul_w;
+        input [27:0] h2;
+        input [2:0]  dr;
+        input [2:0]  di;
+        reg   [6:0]  w;
+        integer      b;
+        begin
+            w = ({4'd0, dr} * {4'd0, dr} + {4'd0, di} * {4'd0, di}) >> 1;
+            mul_w = 34'd0;
+            for (b = 0; b < 6; b = b + 1)
+                if (w[b]) mul_w = mul_w + ({6'd0, h2} << b);
+        end
+    endfunction
+    wire [15:0] mer_m1_dsum = {1'b0, mul_d(mer_m1_azr, mer_m1_dr)} + {1'b0, mul_d(mer_m1_azi, mer_m1_di)};
+    wire [27:0] mer_m1_h2   = mer_m1_hs * mer_m1_hs;
+    wire [33:0] mer_m1_h2w  = mul_w(mer_m1_h2, mer_m1_dr, mer_m1_di);
+    wire [2:0]  mer_dr_new  = mer_slice(constel, mer_azr_c, mer_t16, mer_t64);
+    wire [2:0]  mer_di_new  = mer_slice(constel, mer_azi_c, mer_t16, mer_t64);
+    reg [47:0] mer_acc_zz, mer_acc_zh, mer_acc_hh;
+    reg [MER_SYMS_LOG2-1:0] mer_sym_cnt;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            mer_m1_v    <= 1'b0;
+            mer_m1_last <= 1'b0;
+            mer_m2_v    <= 1'b0;
+            mer_m2_last <= 1'b0;
+            mer_m1_azr  <= 12'd0;
+            mer_m1_azi  <= 12'd0;
+            mer_m1_hs   <= 14'd0;
+            mer_m1_dr   <= 3'd1;
+            mer_m1_di   <= 3'd1;
+            mer_m2_zz   <= 25'd0;
+            mer_m2_zh   <= 30'd0;
+            mer_m2_hh   <= 34'd0;
+            mer_acc_zz  <= 48'd0;
+            mer_acc_zh  <= 48'd0;
+            mer_acc_hh  <= 48'd0;
+            mer_sym_cnt <= {MER_SYMS_LOG2{1'b0}};
+            mer_sum_zz  <= 32'd0;
+            mer_sum_zh  <= 32'd0;
+            mer_sum_hh  <= 32'd0;
+            mer_count   <= 16'd0;
+        end else begin
+            mer_m1_v    <= eq2_v && eq2_is_data;
+            mer_m1_last <= eq2_v && eq2_sym_last;
+            if (eq2_v && eq2_is_data) begin
+                mer_m1_azr <= mer_azr_c;
+                mer_m1_azi <= mer_azi_c;
+                mer_m1_hs  <= mer_hs_c;
+                mer_m1_dr  <= mer_dr_new;
+                mer_m1_di  <= mer_di_new;
+            end
+            mer_m2_v    <= mer_m1_v;
+            mer_m2_last <= mer_m1_last;
+            if (mer_m1_v) begin
+                mer_m2_zz <= ({13'd0, mer_m1_azr} * {13'd0, mer_m1_azr}) + ({13'd0, mer_m1_azi} * {13'd0, mer_m1_azi});
+                mer_m2_zh <= {14'd0, mer_m1_dsum} * {16'd0, mer_m1_hs};
+                mer_m2_hh <= mer_m1_h2w;
+            end
+            if (!eq_locked) begin
+                mer_acc_zz  <= 48'd0;
+                mer_acc_zh  <= 48'd0;
+                mer_acc_hh  <= 48'd0;
+                mer_sym_cnt <= {MER_SYMS_LOG2{1'b0}};
+            end else if (mer_m2_last) begin
+                mer_sym_cnt <= mer_sym_cnt + 1'b1;
+                if (&mer_sym_cnt) begin
+                    mer_sum_zz <= mer_acc_zz[47:16];
+                    mer_sum_zh <= mer_acc_zh[47:16];
+                    mer_sum_hh <= mer_acc_hh[47:16];
+                    mer_count  <= mer_count + 16'd1;
+                    mer_acc_zz <= 48'd0;
+                    mer_acc_zh <= 48'd0;
+                    mer_acc_hh <= 48'd0;
+                end
+            end else if (mer_m2_v) begin
+                mer_acc_zz <= mer_acc_zz + {23'd0, mer_m2_zz};
+                mer_acc_zh <= mer_acc_zh + {18'd0, mer_m2_zh};
+                mer_acc_hh <= mer_acc_hh + {14'd0, mer_m2_hh};
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // TPS telemetry (ETSI EN 300 744 4.6)
+    // ------------------------------------------------------------------------
+    reg [16:0] tps_prev_sign;
+    reg [4:0]  tps_votes;
+    reg        tps_have_prev;
+    reg        tps_aligned;
+    reg [66:0] tps_shift;
+    reg [6:0]  tps_pos;
+    reg [6:0]  tps_weak_acc;
+    wire        tps_bit_now  = (tps_votes >= 5'd9);
+    wire        tps_weak_now = (tps_votes >= 5'd5) && (tps_votes <= 5'd12);
+    wire [15:0] tps_last16   = {tps_shift[14:0], tps_bit_now};
+    wire        tps_sync_now = (tps_last16 == 16'h35EE) || (tps_last16 == 16'hCA11);
+    wire [6:0]  tps_pos_now  = tps_sync_now ? 7'd16 : tps_pos;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            tps_prev_sign <= 17'd0;
+            tps_votes     <= 5'd0;
+            tps_have_prev <= 1'b0;
+            tps_aligned   <= 1'b0;
+            tps_shift     <= 67'd0;
+            tps_pos       <= 7'd0;
+            tps_weak_acc  <= 7'd0;
+            tps_bits      <= 68'd0;
+            tps_weak      <= 7'd0;
+            tps_count     <= 16'd0;
+        end else if (!eq_locked) begin
+            tps_votes     <= 5'd0;
+            tps_have_prev <= 1'b0;
+            tps_aligned   <= 1'b0;
+            tps_pos       <= 7'd0;
+            tps_weak_acc  <= 7'd0;
+        end else if (eq2_v) begin
+            if (eq2_is_tps) begin
+                if (z_re_full[32] ^ tps_prev_sign[eq2_tps_idx]) tps_votes <= tps_votes + 5'd1;
+                tps_prev_sign[eq2_tps_idx] <= z_re_full[32];
+            end
+            if (eq2_sym_last) begin
+                tps_votes     <= 5'd0;
+                tps_have_prev <= 1'b1;
+                if (tps_have_prev) begin
+                    tps_shift <= {tps_shift[65:0], tps_bit_now};
+                    if (tps_sync_now) tps_aligned <= 1'b1;
+                    if ((tps_aligned || tps_sync_now) && tps_pos_now == 7'd67) begin
+                        tps_bits     <= {tps_shift[66:0], tps_bit_now};
+                        tps_weak     <= tps_weak_acc + {6'd0, tps_weak_now};
+                        tps_count    <= tps_count + 16'd1;
+                        tps_pos      <= 7'd0;
+                        tps_weak_acc <= 7'd0;
+                    end else begin
+                        tps_pos      <= tps_pos_now + 7'd1;
+                        if (tps_pos_now != 7'd0)
+                            tps_weak_acc <= tps_weak_acc + {6'd0, tps_weak_now};
+                    end
                 end
             end
         end

@@ -9,7 +9,7 @@ single-port TX proxy (/rx/*) hops.
 
 Can run in TWO modes:
   1. Local self-contained harness (default):
-     Demodulates captures/dvbt_live_video.cs16 once to /tmp/dvbt_soft.bin
+     Demodulates captures/repeater_6m_qpsk.cs16 once to /tmp/dvbt_soft.bin
      and launches sim/dvbt_rx_daemon (-b 0 real-time 4.524 Mbps DVB-T FEC 1/2),
      optionally behind socat TLS (--tls) and/or sim/dvbt_tx_daemon (--via-tx-proxy).
   2. Live LibreSDR target mode:
@@ -961,7 +961,7 @@ def main():
     ap.add_argument("--slow-viewers", type=int, default=0, help="Number of deliberately throttled slow viewers per step (chaos isolation test)")
     ap.add_argument("--slow-kbps", type=float, default=400.0, help="Throttle rate for slow viewers in kbps (default: 400)")
     ap.add_argument("--reload-sec", type=float, default=2.5, help="Interval for simulated full UI reloads (/index.html + /mpegts.js); 0 disables")
-    ap.add_argument("--capture", default=str(ROOT_DIR / "captures" / "dvbt_live_video.cs16"), help="IQ capture for local harness")
+    ap.add_argument("--capture", default=str(ROOT_DIR / "captures" / "repeater_6m_qpsk.cs16"), help="IQ capture for local harness")
     ap.add_argument("--log-dir", default="", help="Directory to write metrics.jsonl and summary.json")
     args = ap.parse_args()
 

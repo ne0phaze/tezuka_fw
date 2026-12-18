@@ -1,4 +1,4 @@
-// dvbt_si.h - MPEG-2 PSI / DVB SI table builders for the DVB-T transmitter multiplexer
+// dvbt_si.h - MPEG-2 PSI / DVB SI table builders for the TEZUKA transmitter multiplexer
 //
 // PAT, PMT, SDT actual, NIT actual, EIT present/following actual, TDT, TOT (ISO/IEC 13818-1, EN 300 468)
 // and the WW7T "mux directory" private section (table 0xFD) on the app data PID 0x643.

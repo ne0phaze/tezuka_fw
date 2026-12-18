@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the SSDP / DNS-SD discovery daemon on a LibreSDR running the Tezuka DVB-T
+# Install the SSDP / DNS-SD discovery daemon on a LibreSDR running the TEZUKA
 # DVB-T firmware, next to the firmware's own S99dvbt boot script.
 #
 #   scripts/install_ssdp.sh <sdr-ip> [path/to/dvbt_ssdpd_arm]

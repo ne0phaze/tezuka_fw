@@ -20,6 +20,9 @@
 #    activate a venv first; maia-hdl generates its IP cores with Amaranth)
 #   BOARD         libre (default; DVB-T RX + TX), plutoskyr2 (PlutoSky R2,
 #                 xc7z020; DVB-T RX + TX) or plutoplus (xc7z010; TX only)
+#   DISABLE_MAIA  1 = strip maia_sdr waterfall IP (~29 BRAM36, 3.4k LUT, 18 DSP freed)
+#                 and wire ADC/DAC DMA directly to HP1/HP2 (Core 1 Maia-free mode).
+#                 0 (default) = include maia_sdr waterfall.
 #   OUT_DIR       where system_top.bin is written (default: build/bitstream,
 #                 build/bitstream-<BOARD> for the other boards)
 set -euo pipefail
@@ -112,6 +115,8 @@ case "$(echo "$MAIA_HDL_PY" | tr 'A-Z' 'a-z')" in
 esac
 
 # 2. Patch system_bd.tcl (idempotent across machines/paths via LIBRESDR_DVBT_REPO env var)
+git -C "$MAIA_DIR" checkout -- "maia-hdl/projects/tezuka/system_bd.tcl"
+
 # DVB-S2 modulator off for the RX + TX boards (libre, plutoskyr2): frees ~9k LUT /
 # 60 DSP for DVB-T RX+TX. Idempotent: a commented-out line no longer matches.
 for b in libre plutoskyr2; do
@@ -121,21 +126,108 @@ for b in libre plutoskyr2; do
     fi
 done
 
-# Strip any previous DVB-T hook block (old absolute-path or marked block) and rewrite cleanly
+DISABLE_MAIA="${DISABLE_MAIA:-0}"
+if [ "$DISABLE_MAIA" = "1" ]; then
+    echo ">>> DISABLE_MAIA=1: stripping maia_sdr + maia_sdr_clk + sweeper + cs12_8mux (shared HP2 DMA crossbar) <<<"
+    python3 - "$BD" <<'PY'
+import re, sys
+path = sys.argv[1]
+txt = open(path, "r", encoding="utf-8").read()
+txt = re.sub(
+    r'source \$::tezuka_hdl_dir/common/maia\.tcl\s*'
+    r'if \{\[info exists fftraw\]\} \{\s*'
+    r'source \$::tezuka_hdl_dir/common/maiaffttoiq\.tcl\s*'
+    r'\} else \{\s*'
+    r'source \$::tezuka_hdl_dir/common/maiafirtoiq\.tcl\s*'
+    r'\}',
+    '# Tezuka DISABLE_MAIA=1: keep both ADC & DAC DMAs on S_AXI_HP2 (matches v9.0 HP2 + NUM_SI=2 AXI crossbar)\n'
+    'ad_ip_parameter sys_ps7 CONFIG.PCW_USE_S_AXI_HP1 0\n'
+    'ad_mem_hp2_interconnect sys_cpu_clk sys_ps7/S_AXI_HP2\n'
+    'ad_mem_hp2_interconnect sys_cpu_clk axi_ad9361_adc_dma/m_dest_axi\n'
+    'ad_mem_hp2_interconnect sys_cpu_clk axi_ad9361_dac_dma/m_src_axi',
+    txt, flags=re.S
+)
+txt = txt.replace('source $::tezuka_hdl_dir/common/sweeper.tcl', '# source $::tezuka_hdl_dir/common/sweeper.tcl ;# Tezuka DISABLE_MAIA=1')
+txt = txt.replace('source $::tezuka_hdl_dir/common/cs12_cs8.tcl', '# source $::tezuka_hdl_dir/common/cs12_cs8.tcl ;# Tezuka DISABLE_MAIA=1')
+# Replace LibreSDR xo_corrector.tcl with Maia-free direct util_ad9361_adc_fifo -> iq_xo_corrector -> util_ad9361_adc_pack wiring
+xo_nomaia = """if {[info exists xo_corrector]} {
+    proc xo_disconnect_sink {pin_name} {
+        set pin [get_bd_pins -quiet $pin_name]
+        if {$pin eq ""} { error "XO corrector: pin '$pin_name' not found" }
+        set net [get_bd_nets -quiet -of_objects $pin]
+        if {$net ne ""} { disconnect_bd_net $net $pin }
+    }
+    create_bd_cell -type module -reference iq_xo_corrector iq_xo_corrector
+    ad_connect util_ad9361_divclk/clk_out iq_xo_corrector/clk
+    ad_connect util_ad9361_divclk_reset/peripheral_aresetn iq_xo_corrector/rst_n
+    ad_connect vctcxo_lock/NCO_RX_FTW iq_xo_corrector/cfg_rx_ftw
+    ad_connect vctcxo_lock/NCO_TX_FTW iq_xo_corrector/cfg_tx_ftw
+    ad_connect vctcxo_lock/NCO_CONTROL iq_xo_corrector/cfg_control
+
+    # RX ch0 + ch1 direct through iq_xo_corrector -> util_ad9361_adc_pack
+    xo_disconnect_sink util_ad9361_adc_pack/fifo_wr_data_0
+    xo_disconnect_sink util_ad9361_adc_pack/fifo_wr_data_1
+    xo_disconnect_sink util_ad9361_adc_pack/fifo_wr_data_2
+    xo_disconnect_sink util_ad9361_adc_pack/fifo_wr_data_3
+    xo_disconnect_sink util_ad9361_adc_pack/fifo_wr_en
+    ad_connect util_ad9361_adc_fifo/dout_data_0 iq_xo_corrector/rx_i0_in
+    ad_connect util_ad9361_adc_fifo/dout_data_1 iq_xo_corrector/rx_q0_in
+    ad_connect util_ad9361_adc_fifo/dout_data_2 iq_xo_corrector/rx_i1_in
+    ad_connect util_ad9361_adc_fifo/dout_data_3 iq_xo_corrector/rx_q1_in
+    ad_connect util_ad9361_adc_fifo/dout_valid_0 iq_xo_corrector/rx_valid_in
+    ad_connect iq_xo_corrector/rx_i0_out util_ad9361_adc_pack/fifo_wr_data_0
+    ad_connect iq_xo_corrector/rx_q0_out util_ad9361_adc_pack/fifo_wr_data_1
+    ad_connect iq_xo_corrector/rx_i1_out util_ad9361_adc_pack/fifo_wr_data_2
+    ad_connect iq_xo_corrector/rx_q1_out util_ad9361_adc_pack/fifo_wr_data_3
+    ad_connect iq_xo_corrector/rx_valid_out util_ad9361_adc_pack/fifo_wr_en
+
+    # TX ch0 + ch1 identical to upstream xo_corrector.tcl
+    xo_disconnect_sink axi_ad9361_dac_fifo/din_data_0
+    xo_disconnect_sink axi_ad9361_dac_fifo/din_data_1
+    xo_disconnect_sink axi_ad9361_dac_fifo/din_data_2
+    xo_disconnect_sink axi_ad9361_dac_fifo/din_data_3
+    ad_connect tx_fir_interpolator/data_out_0 iq_xo_corrector/tx_i0_in
+    ad_connect tx_fir_interpolator/data_out_1 iq_xo_corrector/tx_q0_in
+    ad_connect util_ad9361_dac_upack/fifo_rd_data_2 iq_xo_corrector/tx_i1_in
+    ad_connect util_ad9361_dac_upack/fifo_rd_data_3 iq_xo_corrector/tx_q1_in
+    ad_connect iq_xo_corrector/tx_i0_out axi_ad9361_dac_fifo/din_data_0
+    ad_connect iq_xo_corrector/tx_q0_out axi_ad9361_dac_fifo/din_data_1
+    ad_connect iq_xo_corrector/tx_i1_out axi_ad9361_dac_fifo/din_data_2
+    ad_connect iq_xo_corrector/tx_q1_out axi_ad9361_dac_fifo/din_data_3
+    xo_disconnect_sink axi_ad9361_dac_fifo/din_valid_in_0
+    xo_disconnect_sink axi_ad9361_dac_fifo/din_valid_in_1
+    xo_disconnect_sink axi_ad9361_dac_fifo/din_valid_in_2
+    xo_disconnect_sink axi_ad9361_dac_fifo/din_valid_in_3
+    ad_connect dac_fifo_valid_or/Res iq_xo_corrector/tx_valid0_in
+    ad_connect util_ad9361_dac_upack/fifo_rd_valid iq_xo_corrector/tx_valid1_in
+    ad_connect iq_xo_corrector/tx_valid0_out axi_ad9361_dac_fifo/din_valid_in_0
+    ad_connect iq_xo_corrector/tx_valid0_out axi_ad9361_dac_fifo/din_valid_in_1
+    ad_connect iq_xo_corrector/tx_valid1_out axi_ad9361_dac_fifo/din_valid_in_2
+    ad_connect iq_xo_corrector/tx_valid1_out axi_ad9361_dac_fifo/din_valid_in_3
+    rename xo_disconnect_sink {}
+}"""
+txt = txt.replace('if {[info exists xo_corrector]} { source $::tezuka_hdl_dir/boards/$project_name/xo_corrector.tcl }', xo_nomaia)
+if 'ad_mem_hp2_interconnect' not in txt:
+    raise SystemExit("ERROR: failed to patch system_bd.tcl for DISABLE_MAIA=1")
+open(path, "w", encoding="utf-8", newline="\n").write(txt)
+PY
+fi
+
+# Strip any previous TEZUKA hook block (old absolute-path or marked block) and rewrite cleanly
 python3 - "$BD" <<'PY'
 import re, sys
 path = sys.argv[1]
 txt = open(path, "r", encoding="utf-8").read()
 txt = re.sub(
-    r"\n?# ---- [A-Za-z0-9_-]+ DVB-T RX/TX hooks.*?# ---- END [A-Za-z0-9_-]+ DVB-T RX/TX hooks\n?",
+    r"\n?# ---- Tezuka DVB-T RX/TX hooks.*?# ---- END Tezuka DVB-T RX/TX hooks\n?",
     "\n", txt, flags=re.S,
 )
 txt = re.sub(
-    r"\n?# ---- [A-Za-z0-9_-]+ DVB-T RX/TX hooks \(added by [^\n]*\)\n(?:source [^\n]*\n)*if \{\$project_name eq \"libre\"\} \{.*?\n\}[ \t]*(?:\n|$)",
+    r"\n?# ---- Tezuka DVB-T RX/TX hooks \(added by [^\n]*\)\n(?:source [^\n]*\n)*if \{\$project_name eq \"libre\"\} \{.*?\n\}[ \t]*(?:\n|$)",
     "\n", txt, flags=re.S,
 )
 hook = """
-# ---- TEZUKA DVB-T RX/TX hooks (portable via LIBRESDR_DVBT_REPO)
+# ---- Tezuka DVB-T RX/TX hooks (portable via LIBRESDR_DVBT_REPO)
 if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name eq "plutoplus"} {
     if {![info exists ::env(LIBRESDR_DVBT_REPO)] || $::env(LIBRESDR_DVBT_REPO) eq ""} {
         error "LIBRESDR_DVBT_REPO environment variable is not set"
@@ -158,7 +250,7 @@ if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name e
         set_property CONFIG.ENABLE_HW_FEC {0} [get_bd_cells dvbt_tx_0]
     }
 }
-# ---- END TEZUKA DVB-T RX/TX hooks
+# ---- END Tezuka DVB-T RX/TX hooks
 """
 open(path, "w", encoding="utf-8", newline="\n").write(txt.rstrip() + "\n" + hook)
 PY

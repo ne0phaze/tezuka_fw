@@ -1,0 +1,170 @@
+name: Build FPGA Bitstreams (Vivado Self-Hosted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: 'Target FPGA board(s)'
+        required: true
+        default: 'libre'
+        type: choice
+        options:
+          - libre
+          - plutoskyr2
+          - both
+      vivado_version:
+        description: 'ADI expected Vivado version (2023.2 sets ADI_IGNORE_VERSION_CHECK=1 on 2023.1)'
+        required: false
+        default: '2023.2'
+        type: string
+      maia_ref:
+        description: 'F5OEO/maia-sdr git ref to build against'
+        required: false
+        default: 'refactor'
+        type: string
+      clean_maia:
+        description: 'Wipe cached maia-sdr build directory before starting'
+        required: false
+        default: false
+        type: boolean
+      disable_maia:
+        description: 'Build Maia-free Core 1 bitstream (strips maia_sdr to free ~29 BRAM36 / 3.4k LUT / 18 DSP)'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: build-vivado
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  vivado-build:
+    runs-on: [self-hosted, linux, vivado]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare maia-sdr cache & Python environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          MAIA_DIR="${MAIA_DIR:-${HOME}/maia-sdr-ci}"
+          echo "MAIA_DIR=${MAIA_DIR}" >> "$GITHUB_ENV"
+
+          if [ "${{ inputs.clean_maia }}" = "true" ] && [ -d "${MAIA_DIR}" ]; then
+            echo "Cleaning cached ${MAIA_DIR}..."
+            rm -rf "${MAIA_DIR}"
+          fi
+
+          if [ ! -d "${MAIA_DIR}/.git" ]; then
+            git clone https://github.com/F5OEO/maia-sdr.git "${MAIA_DIR}"
+          fi
+          git -C "${MAIA_DIR}" fetch --quiet origin
+          git -C "${MAIA_DIR}" checkout --quiet "${{ inputs.maia_ref }}"
+          git -C "${MAIA_DIR}" submodule update --init --recursive --quiet
+
+          python3 -m pip install --no-deps -e "${MAIA_DIR}/maia-hdl"
+          if [ -n "${VIVADO_BIN:-}" ] && [ -d "${VIVADO_BIN}" ]; then
+            echo "${VIVADO_BIN}" >> "$GITHUB_PATH"
+            export PATH="${VIVADO_BIN}:$PATH"
+          elif [ -d "/tools/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" ]; then
+            echo "/tools/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" >> "$GITHUB_PATH"
+            export PATH="/tools/Xilinx/Vivado/${{ inputs.vivado_version }}/bin:$PATH"
+          elif [ -d "/opt/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" ]; then
+            echo "/opt/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" >> "$GITHUB_PATH"
+            export PATH="/opt/Xilinx/Vivado/${{ inputs.vivado_version }}/bin:$PATH"
+          fi
+          which vivado bootgen python3
+          vivado -version | head -n 2
+
+      - name: Build LibreSDR FPGA bitstream
+        if: inputs.board == 'libre' || inputs.board == 'both'
+        shell: bash
+        env:
+          BOARD: libre
+          REQUIRED_VIVADO_VERSION: ${{ inputs.vivado_version }}
+          MAIA_REF: ${{ inputs.maia_ref }}
+          DISABLE_MAIA: ${{ inputs.disable_maia && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          [ -f /lib/x86_64-linux-gnu/libudev.so.1 ] && export LD_PRELOAD="/lib/x86_64-linux-gnu/libudev.so.1${LD_PRELOAD:+:$LD_PRELOAD}"
+          scripts/build_bitstream.sh "${MAIA_DIR}"
+          OUT_DIR="build/bitstream"
+          PROJ_DIR="${MAIA_DIR}/maia-hdl/projects/tezuka"
+          PLACED_RPT="$(find "${PROJ_DIR}/libre.runs/impl_1" -maxdepth 1 -name '*utilization_placed.rpt' | head -n 1 || true)"
+          ROUTED_DCP="$(find "${PROJ_DIR}/libre.runs/impl_1" -maxdepth 1 -name '*_routed.dcp' | head -n 1 || true)"
+          if [ -n "${PLACED_RPT}" ] && [ -f "${PLACED_RPT}" ]; then
+            if [ -n "${ROUTED_DCP}" ] && [ -f "${ROUTED_DCP}" ]; then
+              vivado -mode batch -nojournal -nolog \
+                -source scripts/fpga_util_hier.tcl \
+                -tclargs "${ROUTED_DCP}" "${OUT_DIR}/hier_util.rpt"
+              python3 scripts/fpga_util_json.py "${PLACED_RPT}" "${OUT_DIR}/system_top.bin" \
+                "${OUT_DIR}/fpga_util.json" --hier "${OUT_DIR}/hier_util.rpt"
+            else
+              python3 scripts/fpga_util_json.py "${PLACED_RPT}" "${OUT_DIR}/system_top.bin" \
+                "${OUT_DIR}/fpga_util.json"
+            fi
+          fi
+          {
+            echo "### LibreSDR (xc7z020clg400-2)"
+            sha256sum "${OUT_DIR}/system_top.bin"
+            [ -f "${OUT_DIR}/fpga_util.json" ] && cat "${OUT_DIR}/fpga_util.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload LibreSDR bitstream artifact
+        if: inputs.board == 'libre' || inputs.board == 'both'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitstream-libre
+          retention-days: 1
+          path: |
+            build/bitstream/system_top.bin
+            build/bitstream/fpga_util.json
+            build/bitstream/timing_impl.log
+
+      - name: Build PlutoSky R2 FPGA bitstream
+        if: inputs.board == 'plutoskyr2' || inputs.board == 'both'
+        shell: bash
+        env:
+          BOARD: plutoskyr2
+          REQUIRED_VIVADO_VERSION: ${{ inputs.vivado_version }}
+          MAIA_REF: ${{ inputs.maia_ref }}
+          DISABLE_MAIA: ${{ inputs.disable_maia && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          [ -f /lib/x86_64-linux-gnu/libudev.so.1 ] && export LD_PRELOAD="/lib/x86_64-linux-gnu/libudev.so.1${LD_PRELOAD:+:$LD_PRELOAD}"
+          scripts/build_bitstream.sh "${MAIA_DIR}"
+          OUT_DIR="build/bitstream-plutoskyr2"
+          PROJ_DIR="${MAIA_DIR}/maia-hdl/projects/tezuka"
+          PLACED_RPT="$(find "${PROJ_DIR}/plutoskyr2.runs/impl_1" -maxdepth 1 -name '*utilization_placed.rpt' | head -n 1 || true)"
+          ROUTED_DCP="$(find "${PROJ_DIR}/plutoskyr2.runs/impl_1" -maxdepth 1 -name '*_routed.dcp' | head -n 1 || true)"
+          if [ -n "${PLACED_RPT}" ] && [ -f "${PLACED_RPT}" ]; then
+            if [ -n "${ROUTED_DCP}" ] && [ -f "${ROUTED_DCP}" ]; then
+              vivado -mode batch -nojournal -nolog \
+                -source scripts/fpga_util_hier.tcl \
+                -tclargs "${ROUTED_DCP}" "${OUT_DIR}/hier_util.rpt"
+              python3 scripts/fpga_util_json.py "${PLACED_RPT}" "${OUT_DIR}/system_top.bin" \
+                "${OUT_DIR}/fpga_util_plutoskyr2.json" --hier "${OUT_DIR}/hier_util.rpt"
+            else
+              python3 scripts/fpga_util_json.py "${PLACED_RPT}" "${OUT_DIR}/system_top.bin" \
+                "${OUT_DIR}/fpga_util_plutoskyr2.json"
+            fi
+          fi
+          {
+            echo "### PlutoSky R2 (xc7z020clg484-2)"
+            sha256sum "${OUT_DIR}/system_top.bin"
+            [ -f "${OUT_DIR}/fpga_util_plutoskyr2.json" ] && cat "${OUT_DIR}/fpga_util_plutoskyr2.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload PlutoSky R2 bitstream artifact
+        if: inputs.board == 'plutoskyr2' || inputs.board == 'both'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitstream-plutoskyr2
+          retention-days: 1
+          path: |
+            build/bitstream-plutoskyr2/system_top.bin
+            build/bitstream-plutoskyr2/fpga_util_plutoskyr2.json
+            build/bitstream-plutoskyr2/timing_impl.log

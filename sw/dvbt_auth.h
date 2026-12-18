@@ -13,22 +13,27 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <sys/syscall.h>
+#include <errno.h>
 
 // ============================================================================
-// Hardened Multi-User Authentication, RBAC & Access-Review Engine
-// Shared by LibreSDR dvbt_tx_daemon (:8089) and dvbt_rx_daemon (:8088)
+// Hardened Multi-User Authentication, RBAC, Device Pairing & Access-Review Engine
+// Shared by LibreSDR / PlutoSky R2 dvbt_tx_daemon (:8089) and dvbt_rx_daemon (:8088)
 //
 // Files:
-//   /boot/dvbt/auth.json        (mode 0600) — global enabled & allow_register flags
+//   /boot/dvbt/auth.json        (mode 0600) — global enabled, allow_register & pairing flags
 //   /boot/dvbt/users.json       (mode 0600) — NDJSON user table (active/pending/disabled + roles)
+//   /boot/dvbt/paired.json      (mode 0600) — paired app devices (SHA-256 of permanent 256-bit tokens)
 //   /tmp/dvbt_sessions.txt      (mode 0600) — active 256-bit ramfs session tokens
+//   /tmp/dvbt_pair_code.txt     (mode 0600) — current one-time 6-digit pairing code (10 min TTL)
 //
 // Security hardening:
 //   - 10,000-iteration salted SHA-256 password hashing (constant-time verify)
 //   - Enforced password policy (8..128 chars, upper + lower + digit, no username, rejects common passwords)
+//   - Device pairing (companion app compatible): permanent 256-bit tokens stored as SHA-256 hashes only
 //   - Per-IP exponential backoff rate limiting (supports CF-Connecting-IP / X-Forwarded-For)
 //   - Role-based access control: viewer (RX watch), operator (RX+TX), admin (full + access review)
-//   - Instant session invalidation when an account is disabled, deleted, or role-changed
+//   - Instant session/token invalidation when an account is disabled/deleted or a device is unpaired
 //   - Multi-Cookie header scanning for HTTP/2 reverse proxies (Cloudflare Tunnel, Nginx, Caddy)
 // ============================================================================
 
@@ -256,6 +261,14 @@ DVBT_AUTH_FN int dvbt_rand_hex(size_t nbytes, char* out_hex) {
         }
         close(fd);
     }
+#ifdef SYS_getrandom
+    while (got < nbytes) {
+        long r = syscall(SYS_getrandom, buf + got, nbytes - got, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+#endif
     if (got < nbytes) {
         out_hex[0] = '\0';
         return -1;
@@ -327,7 +340,7 @@ DVBT_AUTH_FN int dvbt_auth_validate_password(const char* username, const char* p
     static const char* weak[] = {
         "password", "password1", "password123", "12345678", "123456789", "qwerty123",
         "admin123", "admin1234", "welcome1", "welcome123", "changeme1", "letmein1",
-        "libresdr1", "tezuka123", "dvbt1234", "abc12345", "iloveyou1", NULL
+        "libresdr1", "tezuka123", "tezuka123", "abc12345", "iloveyou1", NULL
     };
     for (int i = 0; weak[i]; ++i) {
         if (strcmp(low, weak[i]) == 0) {
@@ -423,6 +436,7 @@ DVBT_AUTH_FN void dvbt_auth_sanitize_text(const char* in, char* out, size_t sz) 
 typedef struct {
     int  enabled;
     int  allow_register;
+    int  pairing;      // 1 = app/device pairing enabled (default ON, compatible with companion app)
     char username[32]; // legacy primary admin username (v1.1 compat)
     char salt[40];     // legacy primary admin salt
     char hash[68];     // legacy primary admin hash
@@ -461,6 +475,7 @@ DVBT_AUTH_FN int dvbt_auth_validate_callsign(const char* raw, char* clean, size_
 static void dvbt_auth_load(DvbtAuthConfig* cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->allow_register = 1;
+    cfg->pairing = 1;
     snprintf(cfg->username, sizeof(cfg->username), "admin");
     FILE* f = fopen(dvbt_auth_file_path(), "r");
     if (!f) return;
@@ -468,9 +483,10 @@ static void dvbt_auth_load(DvbtAuthConfig* cfg) {
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
     fclose(f);
     buf[n] = '\0';
-    int en = 0, reg = 1;
+    int en = 0, reg = 1, pr = 1;
     if (dvbt_auth_jbool(buf, "enabled", &en) == 0) cfg->enabled = en ? 1 : 0;
     if (dvbt_auth_jbool(buf, "allow_register", &reg) == 0) cfg->allow_register = reg ? 1 : 0;
+    if (dvbt_auth_jbool(buf, "pairing", &pr) == 0) cfg->pairing = pr ? 1 : 0;
     (void)dvbt_auth_jstr(buf, "username", cfg->username, sizeof(cfg->username));
     (void)dvbt_auth_jstr(buf, "salt", cfg->salt, sizeof(cfg->salt));
     (void)dvbt_auth_jstr(buf, "hash", cfg->hash, sizeof(cfg->hash));
@@ -479,9 +495,10 @@ static void dvbt_auth_load(DvbtAuthConfig* cfg) {
 DVBT_AUTH_FN int dvbt_auth_save(const DvbtAuthConfig* cfg) {
     char buf[512];
     int n = snprintf(buf, sizeof(buf),
-                     "{\"enabled\":%s,\"allow_register\":%s,\"username\":\"%s\",\"salt\":\"%s\",\"hash\":\"%s\"}\n",
+                     "{\"enabled\":%s,\"allow_register\":%s,\"pairing\":%s,\"username\":\"%s\",\"salt\":\"%s\",\"hash\":\"%s\"}\n",
                      cfg->enabled ? "true" : "false",
                      cfg->allow_register ? "true" : "false",
+                     cfg->pairing ? "true" : "false",
                      cfg->username, cfg->salt, cfg->hash);
     if (n <= 0 || (size_t)n >= sizeof(buf)) return -1;
     return dvbt_atomic_write_file(dvbt_auth_file_path(), 0600, buf, (size_t)n);
@@ -915,8 +932,273 @@ DVBT_AUTH_FN int dvbt_req_is_remote(const char* req, const char* peer_ip) {
     return 0;
 }
 
+// ---- Device Pairing (TEZUKA Mobile / Desktop App Compatible) ---------------
+// A client (such as the companion app on iOS/Android/Windows/Linux) pairs once and
+// keeps a permanent 256-bit token. The board stores only SHA-256(token) in
+// /boot/dvbt/paired.json (mode 0600). Paired devices hold DVBT_ROLE_ADMIN.
+// On an open LAN board with 0 paired devices, the first device pairs without a
+// code; subsequent devices — and ALL devices when password protection is enabled
+// or connecting remotely — require the one-time 6-digit code shown on /pair or
+// in the Operator -> Access Control dashboard.
+#define DVBT_PAIR_MAX      16
+#define DVBT_PAIR_CODE_TTL 600
+
+typedef struct {
+    char      id[12];
+    char      name[40];
+    char      hash[68];
+    long long created;
+} DvbtPairDev;
+
+static inline const char* dvbt_pair_file_path(void) {
+    const char* p = getenv("DVBT_PAIR_FILE");
+    if (p && p[0]) return p;
+    return dvbt_boot_sd_mounted() ? "/boot/dvbt/paired.json" : "/tmp/dvbt_paired.json";
+}
+
+static inline const char* dvbt_pair_code_file_path(void) {
+    const char* p = getenv("DVBT_PAIR_CODE_FILE");
+    return (p && p[0]) ? p : "/tmp/dvbt_pair_code.txt";
+}
+
+static int dvbt_pair_lock_acquire(const char* target_path) {
+    if (!target_path || !target_path[0]) return -1;
+    if (strncmp(target_path, "/boot/", 6) == 0 && !dvbt_boot_sd_mounted()) return -1;
+    char lpath[360];
+    int n = snprintf(lpath, sizeof(lpath), "%s.lock", target_path);
+    if (n <= 0 || (size_t)n >= sizeof(lpath)) return -1;
+    int fd = open(lpath, O_RDWR | O_CREAT, 0600);
+    if (fd >= 0) (void)flock(fd, LOCK_EX);
+    return fd;
+}
+
+static void dvbt_pair_lock_release(int lfd) {
+    if (lfd >= 0) {
+        (void)flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+}
+
+static void dvbt_pair_token_hash(const char* tok, char out_hex[65]) {
+    uint8_t d[32];
+    dvbt_sha256((const uint8_t*)tok, strlen(tok), d);
+    dvbt_bytes_to_hex(d, 32, out_hex);
+}
+
+// One device per line. "name" is written last so free text cannot shadow earlier keys.
+DVBT_AUTH_FN int dvbt_pair_load(DvbtPairDev devs[DVBT_PAIR_MAX]) {
+    FILE* f = fopen(dvbt_pair_file_path(), "r");
+    if (!f) return 0;
+    char line[320];
+    int cnt = 0;
+    while (cnt < DVBT_PAIR_MAX && fgets(line, sizeof(line), f)) {
+        DvbtPairDev* d = &devs[cnt];
+        memset(d, 0, sizeof(*d));
+        if (dvbt_auth_jstr(line, "id", d->id, sizeof(d->id)) != 0 || !d->id[0]) continue;
+        if (dvbt_auth_jstr(line, "hash", d->hash, sizeof(d->hash)) != 0 || !dvbt_auth_is_hex64(d->hash)) continue;
+        (void)dvbt_auth_jll(line, "created", &d->created);
+        const char* nm = strstr(line, "\"name\":");
+        if (nm) (void)dvbt_auth_jstr(nm, "name", d->name, sizeof(d->name));
+        cnt++;
+    }
+    fclose(f);
+    return cnt;
+}
+
+static int dvbt_pair_save(const DvbtPairDev* devs, int cnt) {
+    char buf[DVBT_PAIR_MAX * 224 + 8];
+    size_t off = 0;
+    for (int i = 0; i < cnt; ++i) {
+        int n = snprintf(buf + off, sizeof(buf) - off,
+                         "{\"id\":\"%s\",\"hash\":\"%s\",\"created\":%lld,\"name\":\"%s\"}\n",
+                         devs[i].id, devs[i].hash, devs[i].created, devs[i].name);
+        if (n <= 0 || (size_t)n >= sizeof(buf) - off) return -1;
+        off += (size_t)n;
+    }
+    return dvbt_atomic_write_file(dvbt_pair_file_path(), 0600, buf, off);
+}
+
+DVBT_AUTH_FN int dvbt_pair_count(void) {
+    DvbtPairDev devs[DVBT_PAIR_MAX];
+    return dvbt_pair_load(devs);
+}
+
+// 1 when tok matches a paired device (copies out its name and id).
+DVBT_AUTH_FN int dvbt_pair_token_valid(const char* tok, char* out_name, size_t name_sz, char* out_id, size_t id_sz) {
+    if (!dvbt_auth_is_hex64(tok)) return 0;
+    DvbtPairDev devs[DVBT_PAIR_MAX];
+    int cnt = dvbt_pair_load(devs);
+    if (cnt <= 0) return 0;
+    char h[65];
+    dvbt_pair_token_hash(tok, h);
+    int hit = -1;
+    for (int i = 0; i < cnt; ++i) {
+        if (dvbt_ct_eq(devs[i].hash, h)) hit = i;
+    }
+    if (hit < 0) return 0;
+    if (out_name && name_sz > 0) snprintf(out_name, name_sz, "%s", devs[hit].name);
+    if (out_id && id_sz > 0) snprintf(out_id, id_sz, "%s", devs[hit].id);
+    return 1;
+}
+
+// Pairs a new device: 0 = ok (token & id copied out), -1 = entropy/storage error, -2 = full.
+DVBT_AUTH_FN int dvbt_pair_add(const char* name, char out_tok[65], char out_id[12]) {
+    out_tok[0] = '\0';
+    out_id[0] = '\0';
+    int lfd = dvbt_pair_lock_acquire(dvbt_pair_file_path());
+    DvbtPairDev devs[DVBT_PAIR_MAX];
+    int cnt = dvbt_pair_load(devs);
+    if (cnt >= DVBT_PAIR_MAX) {
+        dvbt_pair_lock_release(lfd);
+        return -2;
+    }
+    char id_hex[9];
+    if (dvbt_rand_hex(32, out_tok) != 0 || dvbt_rand_hex(4, id_hex) != 0) {
+        out_tok[0] = '\0';
+        dvbt_pair_lock_release(lfd);
+        return -1;
+    }
+    DvbtPairDev* d = &devs[cnt];
+    memset(d, 0, sizeof(*d));
+    snprintf(d->id, sizeof(d->id), "%s", id_hex);
+    dvbt_auth_sanitize_text(name ? name : "", d->name, sizeof(d->name));
+    if (!d->name[0]) snprintf(d->name, sizeof(d->name), "Device %s", id_hex);
+    dvbt_pair_token_hash(out_tok, d->hash);
+    d->created = (long long)time(NULL);
+    if (dvbt_pair_save(devs, cnt + 1) != 0) {
+        out_tok[0] = '\0';
+        dvbt_pair_lock_release(lfd);
+        return -1;
+    }
+    snprintf(out_id, 12, "%s", d->id);
+    dvbt_pair_lock_release(lfd);
+    return 0;
+}
+
+// 1 = removed, 0 = not found, -1 = storage error.
+DVBT_AUTH_FN int dvbt_pair_remove(const char* id) {
+    if (!id || !id[0]) return 0;
+    int lfd = dvbt_pair_lock_acquire(dvbt_pair_file_path());
+    DvbtPairDev devs[DVBT_PAIR_MAX];
+    int cnt = dvbt_pair_load(devs);
+    int hit = -1;
+    for (int i = 0; i < cnt; ++i) {
+        if (strcmp(devs[i].id, id) == 0) hit = i;
+    }
+    if (hit < 0) {
+        dvbt_pair_lock_release(lfd);
+        return 0;
+    }
+    if (hit < cnt - 1) memmove(&devs[hit], &devs[hit + 1], (size_t)(cnt - 1 - hit) * sizeof(DvbtPairDev));
+    int rc = dvbt_pair_save(devs, cnt - 1) == 0 ? 1 : -1;
+    dvbt_pair_lock_release(lfd);
+    return rc;
+}
+
+// Returns current 6-digit pairing code, generating a fresh one if absent or expired. 0 = ok.
+DVBT_AUTH_FN int dvbt_pair_code_get(char out[8], long* out_ttl) {
+    out[0] = '\0';
+    int lfd = dvbt_pair_lock_acquire(dvbt_pair_code_file_path());
+    time_t now = time(NULL);
+    FILE* f = fopen(dvbt_pair_code_file_path(), "r");
+    if (f) {
+        char c[8] = {0};
+        long long exp = 0;
+        int nf = fscanf(f, "%6s %lld", c, &exp);
+        fclose(f);
+        if (nf == 2 && strlen(c) == 6 && exp > (long long)now && exp <= (long long)now + DVBT_PAIR_CODE_TTL) {
+            snprintf(out, 8, "%s", c);
+            if (out_ttl) *out_ttl = (long)(exp - (long long)now);
+            dvbt_pair_lock_release(lfd);
+            return 0;
+        }
+    }
+    char hx[9];
+    if (dvbt_rand_hex(4, hx) != 0) {
+        dvbt_pair_lock_release(lfd);
+        return -1;
+    }
+    snprintf(out, 8, "%06lu", strtoul(hx, NULL, 16) % 1000000UL);
+    char buf[48];
+    int n = snprintf(buf, sizeof(buf), "%s %lld\n", out, (long long)now + DVBT_PAIR_CODE_TTL);
+    if (n <= 0 || dvbt_atomic_write_file(dvbt_pair_code_file_path(), 0600, buf, (size_t)n) != 0) {
+        out[0] = '\0';
+        dvbt_pair_lock_release(lfd);
+        return -1;
+    }
+    if (out_ttl) *out_ttl = DVBT_PAIR_CODE_TTL;
+    dvbt_pair_lock_release(lfd);
+    return 0;
+}
+
+// 1 when code matches the active unexpired pairing code. Strictly single-use: unlinks on match.
+// Does NOT create a new code if none has been displayed yet.
+DVBT_AUTH_FN int dvbt_pair_code_check(const char* code) {
+    if (!code || strlen(code) != 6) return 0;
+    for (int i = 0; i < 6; ++i) {
+        if (code[i] < '0' || code[i] > '9') return 0;
+    }
+    int lfd = dvbt_pair_lock_acquire(dvbt_pair_code_file_path());
+    time_t now = time(NULL);
+    FILE* f = fopen(dvbt_pair_code_file_path(), "r");
+    if (!f) {
+        dvbt_pair_lock_release(lfd);
+        return 0;
+    }
+    char cur[8] = {0};
+    long long exp = 0;
+    int nf = fscanf(f, "%6s %lld", cur, &exp);
+    fclose(f);
+    if (nf != 2 || strlen(cur) != 6 || exp <= (long long)now || exp > (long long)now + DVBT_PAIR_CODE_TTL) {
+        dvbt_pair_lock_release(lfd);
+        return 0;
+    }
+    if (!dvbt_ct_eq(cur, code)) {
+        dvbt_pair_lock_release(lfd);
+        return 0;
+    }
+    (void)unlink(dvbt_pair_code_file_path());
+    dvbt_pair_lock_release(lfd);
+    return 1;
+}
+
+// 1 when peer_ip is a direct local-network peer or loopback 127.0.0.1 / ::1.
+// Explicitly rejects 127.0.0.2 (used by the local socat TLS wrapper) so unauthenticated
+// TLS clients cannot pretend to be plain-HTTP LAN peers for pairing-code disclosure.
+DVBT_AUTH_FN int dvbt_peer_is_lan(const char* ip) {
+    if (!ip || !ip[0]) return 0;
+    if (strncasecmp(ip, "::ffff:", 7) == 0) ip += 7;
+    if (strcmp(ip, "::1") == 0) return 1;
+    if (strchr(ip, ':') != NULL) return dvbt_ip_is_private(ip);
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    char extra = 0;
+    if (sscanf(ip, "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) != 4) return 0;
+    if (a > 255 || b > 255 || c > 255 || d > 255) return 0;
+    if (a == 127) return (b == 0 && c == 0 && d == 1) ? 1 : 0;
+    if (a == 10) return 1;
+    if (a == 172 && b >= 16 && b <= 31) return 1;
+    if (a == 192 && b == 168) return 1;
+    if (a == 169 && b == 254) return 1;
+    if (a == 100 && b >= 64 && b <= 127) return 1;
+    return 0;
+}
+
+DVBT_AUTH_FN int dvbt_auth_check_paired_request(const char* req, const char* raw_path,
+                                                char* out_name, size_t name_sz,
+                                                char* out_id, size_t id_sz) {
+    if (out_name && name_sz > 0) out_name[0] = '\0';
+    if (out_id && id_sz > 0) out_id[0] = '\0';
+    DvbtAuthConfig cfg;
+    dvbt_auth_load(&cfg);
+    if (!cfg.pairing) return 0;
+    char tok[65];
+    if (!dvbt_auth_extract_token(req, raw_path, tok)) return 0;
+    return dvbt_pair_token_valid(tok, out_name, name_sz, out_id, id_sz);
+}
+
 // Returns 1 if request is authorized:
-// - If password protection is enabled: requires a valid active session token.
+// - If password protection is enabled: requires a valid active session token OR (when pairing is enabled)
+//   a valid paired device token (granted DVBT_ROLE_ADMIN).
 // - If password protection is disabled (fresh SD / open LAN mode): ONLY allowed from direct private LAN
 //   (fails CLOSED for Cloudflare Tunnel, reverse-proxied, or public-IP remote requests!).
 DVBT_AUTH_FN int dvbt_auth_check_request_role_ex(const char* req, const char* raw_path, const char* peer_ip,
@@ -931,6 +1213,12 @@ DVBT_AUTH_FN int dvbt_auth_check_request_role_ex(const char* req, const char* ra
             return 0;
         }
         if (out_user && user_sz > 0) out_user[0] = '\0';
+        if (cfg.pairing) {
+            char tok[65];
+            if (dvbt_auth_extract_token(req, raw_path, tok)) {
+                (void)dvbt_pair_token_valid(tok, out_user, user_sz, NULL, 0);
+            }
+        }
         if (out_role) *out_role = DVBT_ROLE_ADMIN;
         return 1;
     }
@@ -939,7 +1227,15 @@ DVBT_AUTH_FN int dvbt_auth_check_request_role_ex(const char* req, const char* ra
         if (out_role) *out_role = DVBT_ROLE_NONE;
         return 0;
     }
-    return dvbt_auth_session_valid(tok, out_user, user_sz, out_role);
+    if (dvbt_auth_session_valid(tok, out_user, user_sz, out_role)) {
+        return 1;
+    }
+    if (cfg.pairing && dvbt_pair_token_valid(tok, out_user, user_sz, NULL, 0)) {
+        if (out_role) *out_role = DVBT_ROLE_ADMIN;
+        return 1;
+    }
+    if (out_role) *out_role = DVBT_ROLE_NONE;
+    return 0;
 }
 
 DVBT_AUTH_FN int dvbt_auth_check_request_ex(const char* req, const char* raw_path, const char* peer_ip,

@@ -53,10 +53,13 @@ function roleCanMaia(role) {
   return !role || role === "admin" || role === "maia" || role === "operator_maia";
 }
 
-function getNavForSession(singlePort, role, hideTxPage = false) {
-  if (!singlePort) return NAV;
+function getNavForSession(singlePort, role, hideTxPage = false, maiaAvailable = true) {
+  if (!singlePort) {
+    if (maiaAvailable) return NAV;
+    return NAV.map(sec => ({ ...sec, items: sec.items.filter(([k]) => k !== "maiasdr") }));
+  }
   const canTx = roleCanTx(role);
-  const canMaia = roleCanMaia(role);
+  const canMaia = roleCanMaia(role) && maiaAvailable;
   const dvbtItems = [];
   if (canTx) dvbtItems.push(["dvbt_webcam", "DVB-T Webcam", "wave"]);
   dvbtItems.push(["dvbt_rx", "DVB-T Receiver", "play"]);
@@ -368,6 +371,7 @@ function App() {
             unreachable: false,
             remoteLocked: isRemoteLocked,
             viaCf: !!a.via_cf || !isPrivateHost,
+            maiaAvailable: a.maia_available !== false,
             username: a.username || "",
             role: isRemoteLocked ? "none" : (a.role || "admin"),
             callsign: isRemoteLocked ? "" : (a.callsign || ""),
@@ -384,7 +388,12 @@ function App() {
       });
   };
 
-  useAE(() => { refreshAuthStatus(); }, []);
+  useAE(() => {
+    refreshAuthStatus();
+    const onCore = () => refreshAuthStatus();
+    window.addEventListener("dvbt-fpga-core-changed", onCore);
+    return () => window.removeEventListener("dvbt-fpga-core-changed", onCore);
+  }, []);
 
   const handleLogout = async () => {
     await fetch(txApiBase() + "/api/auth/logout", { method: "POST", headers: dashAuthHeaders({ "Content-Type": "application/json" }), body: "{}" }).catch(() => {});
@@ -505,8 +514,9 @@ function App() {
   }, [t.accent, t.accent2, t.density]);
 
   const activeRole = auth.enabled ? auth.role : "admin";
+  const maiaAvailable = auth.maiaAvailable !== false;
   const canTx = roleCanTx(activeRole);
-  const canMaia = roleCanMaia(activeRole);
+  const canMaia = roleCanMaia(activeRole) && maiaAvailable;
   const isPrivateClient = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/i.test(location.hostname);
   const viaCf = !!window.__DVBT_VIA_CF__ || !!auth.viaCf || !isPrivateClient;
   const hideTxPage = viaCf && !isAdminSession;
@@ -517,11 +527,11 @@ function App() {
     (canMaia && r === "maiasdr");
   const effectiveRoute = singlePort
     ? (isRouteAllowedSinglePort(route) ? route : (isRouteAllowedSinglePort(startupApp) ? startupApp : (canTx ? "dvbt_webcam" : "dvbt_rx")))
-    : route;
-  const navItems = getNavForSession(singlePort, activeRole, hideTxPage);
+    : ((!maiaAvailable && route === "maiasdr") ? "dvbt_rx" : route);
+  const navItems = getNavForSession(singlePort, activeRole, hideTxPage, maiaAvailable);
 
   // When returning to DVB-T Webcam or DVB-T Receiver from an RF-altering page (e.g., Maia SDR / Spectrum),
-  // restore the shared 6.857143 MSPS clock (and the user's first saved RX preset if configured).
+  // restore the shared 6.857143 MSPS clock without overriding the user's tuned frequency.
   const prevRouteRef = React.useRef(null);
   useAE(() => {
     if (!auth.checked || !auth.authenticated) return;
@@ -532,42 +542,22 @@ function App() {
     if (effectiveRoute !== "dvbt_webcam" && effectiveRoute !== "dvbt_rx") return;
     const ac = new AbortController();
     const base = rxApiBase();
-    Promise.all([
-      fetch(base + "/api/status", { cache: "no-store", credentials: "same-origin", headers: dashAuthHeaders(), signal: ac.signal }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
-      fetch(txApiBase() + "/api/presets", { cache: "no-store", credentials: "same-origin", headers: dashAuthHeaders(), signal: ac.signal }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
-    ])
-      .then(([s, pj]) => {
+    fetch(base + "/api/status", { cache: "no-store", credentials: "same-origin", headers: dashAuthHeaders(), signal: ac.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((s) => {
         if (!s || !s.ok || ac.signal.aborted) return;
         if (!isAdminSession && s.net_lock) return;
-        const firstRx = (pj && pj.ok && Array.isArray(pj.rx) && pj.rx.length > 0) ? pj.rx[0] : null;
-        const fsOk = Math.abs(Number(s.fs_hz || 0) - 6857143) < 100;
-        if (firstRx && Number(firstRx.freq_mhz) >= 70 && Number(firstRx.freq_mhz) <= 6000) {
-          const wantHz = Math.round(Number(firstRx.freq_mhz) * 1e6);
-          const alreadySet = fsOk && Math.abs(Number(s.freq_hz || 0) - wantHz) < 5000;
-          if (alreadySet) return;
-          return fetch(base + "/api/config", {
-            method: "POST",
-            credentials: "same-origin",
-            headers: dashAuthHeaders({ "Content-Type": "application/json" }),
-            signal: ac.signal,
-            body: JSON.stringify({
-              freq_mhz: Number(firstRx.freq_mhz),
-              bw_mhz: Number(firstRx.bw_mhz) || 6,
-              fec_rate: firstRx.fec_rate || "1/2",
-              gi_sel: Number(firstRx.gi_sel || 0),
-              gain_mode: s.gain_mode || "slow_attack",
-              gain_db: Math.round(Number(s.gain_db || 50)),
-            }),
-          });
-        }
-        if (fsOk) return;
+        const alreadyDvbtClk = Math.abs(Number(s.fs_hz || 0) - 6857143) < 100;
+        if (alreadyDvbtClk) return;
+        const curMhz = Number(s.freq_hz || 0) >= 70e6 ? Number(s.freq_hz) / 1e6 : 434.0;
         return fetch(base + "/api/config", {
           method: "POST",
           credentials: "same-origin",
           headers: dashAuthHeaders({ "Content-Type": "application/json" }),
           signal: ac.signal,
           body: JSON.stringify({
-            bw_mhz: (s.fpga && s.fpga.decim3) ? 2 : 6,
+            freq_mhz: curMhz,
+            bw_mhz: Number(s.bw_hz || 0) > 0 ? Math.round(Number(s.bw_hz) / 1e6) : 6,
             fec_rate: s.fec_rate || "1/2",
             gi_sel: Number(s.gi_sel || 0),
             gain_mode: s.gain_mode || "slow_attack",
@@ -608,7 +598,7 @@ function App() {
       case "analysis": return <Analysis d={d} />;
       case "webtioune": return <Webtioune d={d} />;
       case "arch": return <Architecture d={d} />;
-      case "maiasdr": return <MaiaSdr />;
+      case "maiasdr": return maiaAvailable ? <MaiaSdr /> : <DvbtRxPage />;
       case "versions": return <Versions ver={ver} />;
       case "network": return <Network d={d} />;
       case "diagnostic": return <Diagnostic d={d} />;

@@ -1,51 +1,168 @@
 name: Build Native dvbt-cam Binaries
 
 on:
-  push:
-    branches: [ main ]
-    tags: [ 'v*' ]
-    paths:
-      - 'app/dvbt_cam_rs/**'
-      - 'web/webcam.html'
-      - 'web/mpegts.js'
-      - 'tools/obs_color_calibrate.ps1'
-      - '.github/workflows/build_dvbt_cam.yml'
+  # Disabled automatic push/tag triggers to avoid metered GitHub Actions compute; build locally or trigger manually.
   workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Target platform(s) to build'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - macos
+          - linux
+          - windows
+      linux_win_runner:
+        description: 'Runner for Linux & Windows MSVC builds (self-hosted xwin or github)'
+        required: false
+        default: 'self-hosted'
+        type: choice
+        options:
+          - self-hosted
+          - github
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
 
 jobs:
   build-linux:
-    runs-on: ubuntu-24.04
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'linux'
+    runs-on: ${{ inputs.linux_win_runner == 'self-hosted' && fromJSON('["self-hosted","linux","firmware"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Cache bundled Studio FX AI models
+        uses: actions/cache@v4
+        with:
+          path: app/dvbt_cam_rs/assets/fx_models
+          key: fx-models-v3-${{ hashFiles('scripts/fetch_fx_models.py') }}
+      - name: Fetch & verify offline Studio FX AI models
+        run: python3 scripts/fetch_fx_models.py
       - name: Build Linux x64 Rust desktop app
         working-directory: app/dvbt_cam_rs
         run: |
           make linux
           ../../build/dvbt-cam/dvbt-cam-linux-x64 --self-test
+      - name: Record Linux x64 SHA-256
+        run: |
+          echo "### Linux x64" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum build/dvbt-cam/dvbt-cam-linux-x64 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload Linux x64 artifact
         uses: actions/upload-artifact@v4
         with:
           name: dvbt-cam-linux-x64
           path: build/dvbt-cam/dvbt-cam-linux-x64
+          retention-days: 1
+      - name: Attest Linux x64 build provenance (public repos)
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: build/dvbt-cam/dvbt-cam-linux-x64
 
   build-windows:
+    if: (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows') && inputs.linux_win_runner != 'self-hosted'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Cache bundled Studio FX AI models
+        uses: actions/cache@v4
+        with:
+          path: app/dvbt_cam_rs/assets/fx_models
+          key: fx-models-v3-${{ hashFiles('scripts/fetch_fx_models.py') }}
+      - name: Fetch & verify offline Studio FX AI models
+        shell: pwsh
+        run: python scripts/fetch_fx_models.py
       - name: Pack embedded web assets
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path app/dvbt_cam_rs/assets, build/dvbt-cam | Out-Null
-          python -c "import gzip, pathlib; [pathlib.Path('app/dvbt_cam_rs/assets/' + f + '.gz').write_bytes(gzip.compress(pathlib.Path('web/' + f).read_bytes(), 9, mtime=0)) for f in ('webcam.html', 'mpegts.js')]"
-      - name: Build Windows x64 Rust desktop app (MSVC, zero external crates)
+          python -c "import gzip, pathlib; [pathlib.Path('app/dvbt_cam_rs/assets/' + f + '.gz').write_bytes(gzip.compress(pathlib.Path('web/' + f).read_bytes(), 9, mtime=0)) for f in ('webcam.html', 'mpegts.js', 'fx_worker.js')]"
+      - name: Build Windows x64 Rust desktop app (MSVC static CRT, zero external crates)
         working-directory: app/dvbt_cam_rs
         shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           cargo build --release
           Copy-Item -Force target/release/dvbt-cam-rs.exe ../../build/dvbt-cam/dvbt-cam-win-x64.exe
           Get-Item ../../build/dvbt-cam/dvbt-cam-win-x64.exe | Select-Object Name, Length
+      - name: Record Windows x64 SHA-256
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash -Algorithm SHA256 build/dvbt-cam/dvbt-cam-win-x64.exe).Hash.ToLower()
+          "### Windows x64`n$h  build/dvbt-cam/dvbt-cam-win-x64.exe" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
       - name: Upload Windows x64 artifact
         uses: actions/upload-artifact@v4
         with:
           name: dvbt-cam-win-x64
           path: build/dvbt-cam/dvbt-cam-win-x64.exe
+          retention-days: 1
+      - name: Attest Windows x64 build provenance (public repos)
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: build/dvbt-cam/dvbt-cam-win-x64.exe
+
+  build-windows-self-hosted:
+    if: github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'windows') && inputs.linux_win_runner == 'self-hosted'
+    runs-on: [self-hosted, linux, firmware]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch & verify offline Studio FX AI models
+        run: python3 scripts/fetch_fx_models.py
+      - name: Build Windows x64 Rust desktop app (native MSVC via xwin + lld-link)
+        working-directory: app/dvbt_cam_rs
+        run: |
+          make assets
+          mkdir -p ../../build/dvbt-cam
+          cargo build --release --target x86_64-pc-windows-msvc
+          cp -f target/x86_64-pc-windows-msvc/release/dvbt-cam-rs.exe ../../build/dvbt-cam/dvbt-cam-win-x64.exe
+          ls -lh ../../build/dvbt-cam/dvbt-cam-win-x64.exe
+          x86_64-w64-mingw32-objdump -p ../../build/dvbt-cam/dvbt-cam-win-x64.exe | grep "DLL Name:"
+      - name: Record Windows x64 SHA-256
+        run: |
+          echo "### Windows x64 (MSVC via xwin)" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum build/dvbt-cam/dvbt-cam-win-x64.exe | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dvbt-cam-win-x64
+          path: build/dvbt-cam/dvbt-cam-win-x64.exe
+          retention-days: 1
+
+  build-macos:
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust targets (Apple Silicon + Intel)
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build macOS Universal Rust desktop app (WKWebView + arm64/x86_64, zero external crates)
+        working-directory: app/dvbt_cam_rs
+        env:
+          DVBT_CAM_EXTERNAL_FX_MODELS: "1"
+        run: |
+          make macos-universal
+          bash macos/build_app_bundle.sh ../../build/dvbt-cam
+      - name: Record macOS Universal SHA-256
+        run: |
+          echo "### macOS Universal (.app)" >> "$GITHUB_STEP_SUMMARY"
+          shasum -a 256 build/dvbt-cam/Tezuka-DVB-T-Webcam-macOS.zip | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload self-contained macOS .app bundle zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tezuka-DVB-T-Webcam-macOS
+          path: build/dvbt-cam/Tezuka-DVB-T-Webcam-macOS.zip
+          retention-days: 1
+      - name: Attest macOS Universal build provenance (public repos)
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: build/dvbt-cam/Tezuka-DVB-T-Webcam-macOS.zip

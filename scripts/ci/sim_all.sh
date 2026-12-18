@@ -21,7 +21,8 @@ arm() { if command -v arm-linux-gnueabihf-gcc >/dev/null 2>&1; then make arm; el
 for s in $suites; do
   case $s in
     build)  run "host build (-Werror)" make host; run "ARM build (-Werror)" arm ;;
-    verify) run "make verify (py syntax, 3x TX -> RX FEC 2/3 loopback, RTL lint)" make verify ;;
+    verify) run "make verify (py syntax, pairing auth, 3x TX -> RX FEC 2/3 loopback, RTL lint)" make verify ;;
+    pair)   run "TEZUKA device pairing & auth suite" make verify-pairing ;;
     qam)    run "make verify-qam (HW TX FEC bit-exact, QPSK/16/64-QAM)" make verify-qam ;;
     rx)     run "RX RS(204,188) torture (Verilator)" rs204 ;;
     tx)     run "TX RTL verify (HW FEC on/off, 6 MHz rate matrix, decode)" bash sim/run_tx_verify.sh ;;

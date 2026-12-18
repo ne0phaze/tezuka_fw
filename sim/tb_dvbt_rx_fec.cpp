@@ -36,9 +36,11 @@ int main(int argc, char** argv) {
 
     auto* dut = new Vdvbt_rx_fec;
     dut->clk = 0; dut->rst_n = 0;
-    dut->fec_rate_23_cfg = rate23 ? 1 : 0;
-    dut->fec_auto        = fec_auto ? 1 : 0;
-    dut->in_valid = 0; dut->in_x = 0; dut->in_y = 0;
+    dut->fec_clk = 0; dut->fec_clk_ok = 1;   // FEC clock = sample clock here
+    dut->fec_code_cfg = rate23 ? 1 : 0;
+    dut->fec_auto     = fec_auto ? 1 : 0;
+    dut->constel      = 0;
+    dut->in_valid = 0; dut->in_grp = 0;
 
     std::vector<uint8_t> ts_out;
     ts_out.reserve(n_pairs / 4);
@@ -46,7 +48,8 @@ int main(int argc, char** argv) {
     uint64_t cycle = 0;
 
     auto tick = [&]() {
-        dut->clk = 1; dut->eval();
+        // 2x fec_clk per iq_clk (hardware is 7.3x: 50 MHz / 6.857 MHz) so rates 3/4..7/8 drain cleanly
+        dut->clk = 1; dut->fec_clk = 1; dut->eval();
         if (dut->out_valid) {
             ts_out.push_back(dut->out_i & 0xFF);
             ts_out.push_back((dut->out_i >> 8) & 0xFF);
@@ -54,7 +57,9 @@ int main(int argc, char** argv) {
             ts_out.push_back((dut->out_q >> 8) & 0xFF);
         }
         if (lock_cycle == 0 && dut->ts_locked) lock_cycle = cycle;
-        dut->clk = 0; dut->eval();
+        dut->fec_clk = 0; dut->eval();
+        dut->clk = 0; dut->fec_clk = 1; dut->eval();
+        dut->fec_clk = 0; dut->eval();
         cycle++;
     };
 
@@ -67,8 +72,9 @@ int main(int argc, char** argv) {
     while (idx < n_pairs) {
         for (int s = 0; s < 1512 && idx < n_pairs; ++s, ++idx) {
             dut->in_valid = 1;
-            dut->in_x = static_cast<uint8_t>(soft[2 * idx]);
-            dut->in_y = static_cast<uint8_t>(soft[2 * idx + 1]);
+            uint64_t x0 = static_cast<uint8_t>(soft[2 * idx]);
+            uint64_t x1 = static_cast<uint8_t>(soft[2 * idx + 1]);
+            dut->in_grp = x0 | (x1 << 8);
             tick();
         }
         dut->in_valid = 0;
@@ -90,7 +96,7 @@ int main(int argc, char** argv) {
     std::printf("[hw_fec] pairs=%zu shift=%d cfg_r23=%d auto=%d -> locked=%d (at cyc %llu) active_r23=%d punc_ph=%d | ok=%u bad=%u rs_fix=%u | pkts=%zu (0x47=%zu/%zu, rem=%zu)\n",
                 n_pairs, byte_shift, rate23, fec_auto,
                 dut->ts_locked, (unsigned long long)lock_cycle,
-                dut->active_fec_23, dut->active_punc_phase,
+                dut->active_fec_code == 1, dut->active_punc_phase,
                 dut->ts_ok_pkts, dut->ts_bad_pkts, dut->ts_rs_fixes,
                 n_pkts, sync_ok, n_pkts, ts_out.size() % 188);
 

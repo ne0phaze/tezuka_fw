@@ -23,6 +23,7 @@ pick_arm_bin() {
 
 RX_BIN="$(pick_arm_bin dvbt_rx_daemon_arm)"
 TX_BIN="$(pick_arm_bin dvbt_tx_daemon_arm)"
+SSDP_BIN="$(pick_arm_bin dvbt_ssdpd_arm)"
 FF_BIN="$(pick_arm_bin ffmpeg_remux_arm)"
 
 if [ -z "${RX_BIN}" ] || [ -z "${TX_BIN}" ]; then
@@ -36,6 +37,7 @@ trap 'rm -rf "${STAGE}"' EXIT
 mkdir -p "${STAGE}/web"
 cp -f "${RX_BIN}" "${STAGE}/dvbt_rx_daemon"
 cp -f "${TX_BIN}" "${STAGE}/dvbt_tx_daemon"
+if [ -n "${SSDP_BIN}" ]; then cp -f "${SSDP_BIN}" "${STAGE}/dvbt_ssdpd"; fi
 if [ -n "${FF_BIN}" ]; then cp -f "${FF_BIN}" "${STAGE}/ffmpeg_remux"; fi
 
 for f in index.html tx_standalone.html webcam_browser.html mpegts.js h264_1slice_worker.js h264_1slice.js h264_1slice.wasm mp2_enc.wasm; do
@@ -43,6 +45,12 @@ for f in index.html tx_standalone.html webcam_browser.html mpegts.js h264_1slice
 done
 if [ -f "${ROOT_DIR}/web/tezuka_index.html" ]; then cp -f "${ROOT_DIR}/web/tezuka_index.html" "${STAGE}/tezuka_index.html"; fi
 if [ -f "${ROOT_DIR}/firmware/fpga_util.json" ]; then cp -f "${ROOT_DIR}/firmware/fpga_util.json" "${STAGE}/fpga_util.json"; fi
+if [ -f "${ROOT_DIR}/firmware/system_top_v9_1_dvbt2.bin" ]; then
+    cp -f "${ROOT_DIR}/firmware/system_top_v9_1_dvbt2.bin" "${STAGE}/tezuka_dvbt2.bin"
+    if [ -f "${ROOT_DIR}/firmware/fpga_util_v9_1_dvbt2.json" ]; then
+        cp -f "${ROOT_DIR}/firmware/fpga_util_v9_1_dvbt2.json" "${STAGE}/tezuka_dvbt2_util.json"
+    fi
+fi
 if [ -n "${BITSTREAM}" ]; then
     if [ ! -f "${BITSTREAM}" ]; then
         echo "ERROR: Bitstream file not found: ${BITSTREAM}" >&2
@@ -62,29 +70,64 @@ if ! grep -q " /boot " /proc/mounts 2>/dev/null; then
     echo "ERROR: /boot microSD is not mounted!" >&2
     exit 1
 fi
-mkdir -p /root/dvbt-web /boot/dvbt/web
+mount -o remount,rw /boot 2>/dev/null || true
+mkdir -p /root/dvbt-web /boot/dvbt/web /boot/dvbt/cores
 
-# Persist on SD card
-cp -f "$ST/dvbt_rx_daemon" /boot/dvbt/dvbt_rx_daemon
-cp -f "$ST/dvbt_tx_daemon" /boot/dvbt/dvbt_tx_daemon
-if [ -f "$ST/ffmpeg_remux" ]; then cp -f "$ST/ffmpeg_remux" /boot/dvbt/ffmpeg_remux; fi
-cp -f "$ST/web/"* /boot/dvbt/web/
-if [ -f "$ST/tezuka_index.html" ]; then cp -f "$ST/tezuka_index.html" /boot/dvbt/tezuka_index.html; fi
-if [ -f "$ST/fpga_util.json" ]; then cp -f "$ST/fpga_util.json" /boot/dvbt/fpga_util.json; fi
+# Safely mute RF and stop running daemons BEFORE replacing binaries (prevents FAT32/BusyBox ETXTBSY / "File exists")
+SYS=/sys/bus/iio/devices/iio:device0
+if [ -d "$SYS" ]; then
+    [ -w "$SYS/out_voltage0_hardwaregain" ] && echo -89 > "$SYS/out_voltage0_hardwaregain" 2>/dev/null || true
+    [ -w "$SYS/out_voltage1_hardwaregain" ] && echo -89 > "$SYS/out_voltage1_hardwaregain" 2>/dev/null || true
+    [ -w "$SYS/out_altvoltage1_TX_LO_powerdown" ] && echo 1 > "$SYS/out_altvoltage1_TX_LO_powerdown" 2>/dev/null || true
+fi
+killall -q dvbt_tx_daemon ffmpeg_remux iio_writedev dvbt_rx_daemon iio_readdev dvbt_ssdpd socat iiod 2>/dev/null || true
+sleep 1
+killall -9 -q dvbt_tx_daemon ffmpeg_remux iio_writedev dvbt_rx_daemon iio_readdev dvbt_ssdpd socat iiod 2>/dev/null || true
+
+put_file() {
+    rm -f "$2.new"
+    cp "$1" "$2.new"
+    mv -f "$2.new" "$2"
+}
+
+# Persist on SD card (atomic .new -> mv avoids BusyBox FAT32 "File exists" errors)
+put_file "$ST/dvbt_rx_daemon" /boot/dvbt/dvbt_rx_daemon
+put_file "$ST/dvbt_tx_daemon" /boot/dvbt/dvbt_tx_daemon
+if [ -f "$ST/dvbt_ssdpd" ]; then put_file "$ST/dvbt_ssdpd" /boot/dvbt/dvbt_ssdpd; fi
+if [ -f "$ST/ffmpeg_remux" ]; then put_file "$ST/ffmpeg_remux" /boot/dvbt/ffmpeg_remux; fi
+for wf in "$ST/web/"*; do
+    [ -f "$wf" ] && put_file "$wf" "/boot/dvbt/web/$(basename "$wf")"
+done
+if [ -f "$ST/tezuka_index.html" ]; then put_file "$ST/tezuka_index.html" /boot/dvbt/tezuka_index.html; fi
+if [ -f "$ST/fpga_util.json" ]; then
+    # Only overwrite /boot/dvbt/fpga_util.json when live PL is not v9.1 (or util doesn't exist yet)
+    _RXCAP=$(devmem 0x43C30020 2>/dev/null || echo "")
+    case "$_RXCAP" in
+        0x000900FF|0x000900ff)
+            if [ -f "$ST/tezuka_dvbt2_util.json" ]; then put_file "$ST/tezuka_dvbt2_util.json" /boot/dvbt/fpga_util.json; fi
+            ;;
+        *)
+            put_file "$ST/fpga_util.json" /boot/dvbt/fpga_util.json
+            ;;
+    esac
+fi
 
 # Install into live ramfs (/usr/bin, /root, /root/dvbt-web, /root/DVB-T)
-cp -f /boot/dvbt/dvbt_rx_daemon /usr/bin/dvbt_rx_daemon.new && chmod 755 /usr/bin/dvbt_rx_daemon.new && mv -f /usr/bin/dvbt_rx_daemon.new /usr/bin/dvbt_rx_daemon
-cp -f /boot/dvbt/dvbt_tx_daemon /usr/bin/dvbt_tx_daemon.new && chmod 755 /usr/bin/dvbt_tx_daemon.new && mv -f /usr/bin/dvbt_tx_daemon.new /usr/bin/dvbt_tx_daemon
-if [ -f /boot/dvbt/ffmpeg_remux ]; then
-    cp -f /boot/dvbt/ffmpeg_remux /usr/bin/ffmpeg_remux.new && chmod 755 /usr/bin/ffmpeg_remux.new && mv -f /usr/bin/ffmpeg_remux.new /usr/bin/ffmpeg_remux
+put_file /boot/dvbt/dvbt_rx_daemon /usr/bin/dvbt_rx_daemon && chmod 755 /usr/bin/dvbt_rx_daemon
+put_file /boot/dvbt/dvbt_tx_daemon /usr/bin/dvbt_tx_daemon && chmod 755 /usr/bin/dvbt_tx_daemon
+if [ -f /boot/dvbt/dvbt_ssdpd ]; then
+    put_file /boot/dvbt/dvbt_ssdpd /usr/bin/dvbt_ssdpd && chmod 755 /usr/bin/dvbt_ssdpd
 fi
-cp -f /boot/dvbt/web/* /root/dvbt-web/
-cp -f /root/dvbt-web/tx_standalone.html /root/dvbt-web/tx.html 2>/dev/null || true
-cp -f /root/dvbt-web/webcam_browser.html /root/dvbt-web/webcam.html 2>/dev/null || true
-rm -rf /root/DVB-T && mkdir -p /root/DVB-T && cp -f /root/dvbt-web/* /root/DVB-T/
-if [ -f /boot/dvbt/tezuka_index.html ]; then cp -f /boot/dvbt/tezuka_index.html /root/index.html; fi
+if [ -f /boot/dvbt/ffmpeg_remux ]; then
+    put_file /boot/dvbt/ffmpeg_remux /usr/bin/ffmpeg_remux && chmod 755 /usr/bin/ffmpeg_remux
+fi
+rm -f /root/dvbt-web/* && cp /boot/dvbt/web/* /root/dvbt-web/
+put_file /root/dvbt-web/tx_standalone.html /root/dvbt-web/tx.html 2>/dev/null || true
+put_file /root/dvbt-web/webcam_browser.html /root/dvbt-web/webcam.html 2>/dev/null || true
+rm -rf /root/DVB-T && mkdir -p /root/DVB-T && cp /root/dvbt-web/* /root/DVB-T/
+if [ -f /boot/dvbt/tezuka_index.html ]; then put_file /boot/dvbt/tezuka_index.html /root/index.html; fi
 
-# Configure boot startup (use native S99dvbt on DVB-T SD images; autorun.sh on stock Tezuka)
+# Configure boot startup (use native S99dvbt on TEZUKA SD images; autorun.sh on stock Tezuka)
 if [ -x /etc/init.d/S99dvbt ]; then
     sed -i "/# BEGIN LIBRESDR-DVBT/,/# END LIBRESDR-DVBT/d" /mnt/jffs2/autorun.sh 2>/dev/null || true
 else
@@ -123,6 +166,7 @@ else
     echo 0   > "$SYS/out_voltage_filter_fir_en" 2>/dev/null || true
     echo 6857143    > "$SYS/in_voltage_sampling_frequency" 2>/dev/null || true
     echo 6500000    > "$SYS/in_voltage_rf_bandwidth" 2>/dev/null || true
+    echo 1255000000 > "$SYS/out_altvoltage0_RX_LO_frequency" 2>/dev/null || true
     echo slow_attack > "$SYS/in_voltage0_gain_control_mode" 2>/dev/null || true
   fi
   if [ -f /mnt/jffs2/maia-httpd.crt ] && [ -f /mnt/jffs2/maia-httpd.key ]; then
@@ -136,8 +180,8 @@ system_default = system_default_sect
 Ciphersuites = TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256
 CipherString = ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256
 SSLEOF
-    OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8488,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8088,nodelay >/dev/null 2>&1 </dev/null &
-    OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8489,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,nodelay >/dev/null 2>&1 </dev/null &
+    OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8488,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8088,bind=127.0.0.2,nodelay >/dev/null 2>&1 </dev/null &
+    OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8489,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay >/dev/null 2>&1 </dev/null &
   fi
   TX_MAGIC=$(devmem 0x43C40004 2>/dev/null)
   if [ "$TX_MAGIC" = "0x44565458" ] && [ -x /usr/bin/dvbt_tx_daemon ]; then
@@ -154,11 +198,33 @@ EOF
     chmod 755 /mnt/jffs2/autorun.sh
 fi
 
+if [ -f "$ST/tezuka_dvbt2.bin" ]; then
+    mkdir -p /boot/dvbt/cores
+    put_file "$ST/tezuka_dvbt2.bin" /boot/dvbt/cores/tezuka_dvbt2.bin
+    if [ -f "$ST/tezuka_dvbt2_util.json" ]; then
+        put_file "$ST/tezuka_dvbt2_util.json" /boot/dvbt/cores/tezuka_dvbt2_util.json
+    fi
+    cat > /boot/dvbt/cores/tezuka_dvbt2.json << 'T2JSON'
+{
+  "id": "tezuka_dvbt2",
+  "name": "TEZUKA Combined DVB-T + DVB-T2 (v9.1 Maia-Free)",
+  "description": "Combined 2K DVB-T + DVB-T2 (P1 detector, 256-QAM, Short LDPC, 7 GIs, full-duplex) — Maia removed",
+  "bin": "/boot/dvbt/cores/tezuka_dvbt2.bin",
+  "util": "/boot/dvbt/cores/tezuka_dvbt2_util.json",
+  "rx_modes": ["dvbt", "dvbt2", "ntsc_am", "ntsc_fm"],
+  "tx_modes": ["dvbt", "dvbt2"],
+  "maia": false,
+  "dvbt_rx_axi": true,
+  "dvbt_tx_axi": true
+}
+T2JSON
+fi
+
 if [ -f "$ST/system_top.bin" ]; then
     echo "=== Backing up /boot/system_top.bin and flashing new bitstream ==="
-    cp -n /boot/system_top.bin /boot/system_top.bin.orig 2>/dev/null || true
-    cp -f "$ST/system_top.bin" /boot/system_top.bin
-    cp -f "$ST/system_top.bin" /boot/tezuka_top.bin 2>/dev/null || true
+    [ -f /boot/system_top.bin.orig ] || cp /boot/system_top.bin /boot/system_top.bin.orig 2>/dev/null || true
+    put_file "$ST/system_top.bin" /boot/system_top.bin
+    put_file "$ST/system_top.bin" /boot/tezuka_top.bin 2>/dev/null || true
     rm -rf "$ST"
     sync
     echo "=== Rebooting LibreSDR to load new FPGA bitstream... ==="
@@ -169,18 +235,8 @@ fi
 rm -rf "$ST"
 sync
 
-# Safely mute RF and restart RX + TX daemons live
-echo "=== Restarting DVB-T RX & TX daemons live ==="
-SYS=/sys/bus/iio/devices/iio:device0
-if [ -d "$SYS" ]; then
-    [ -w "$SYS/out_voltage0_hardwaregain" ] && echo -89 > "$SYS/out_voltage0_hardwaregain" 2>/dev/null || true
-    [ -w "$SYS/out_voltage1_hardwaregain" ] && echo -89 > "$SYS/out_voltage1_hardwaregain" 2>/dev/null || true
-    [ -w "$SYS/out_altvoltage1_TX_LO_powerdown" ] && echo 1 > "$SYS/out_altvoltage1_TX_LO_powerdown" 2>/dev/null || true
-fi
-killall -q dvbt_tx_daemon ffmpeg_remux iio_writedev dvbt_rx_daemon iio_readdev socat 2>/dev/null || true
-sleep 1
-killall -9 -q dvbt_tx_daemon ffmpeg_remux iio_writedev dvbt_rx_daemon iio_readdev socat 2>/dev/null || true
-sleep 1
+# Restart RX + TX daemons live (already safely muted & stopped above)
+echo "=== Starting updated DVB-T/T2 RX & TX daemons live ==="
 
 if [ -f /mnt/jffs2/maia-httpd.crt ] && [ -f /mnt/jffs2/maia-httpd.key ]; then
     cat > /tmp/dvbt_openssl.cnf << "SSLEOF"
@@ -193,10 +249,16 @@ system_default = system_default_sect
 Ciphersuites = TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256
 CipherString = ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256
 SSLEOF
-    OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8488,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8088,nodelay >/dev/null 2>&1 </dev/null &
-    OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8489,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,nodelay >/dev/null 2>&1 </dev/null &
+    OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8488,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8088,bind=127.0.0.2,nodelay >/dev/null 2>&1 </dev/null &
+    OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8489,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay >/dev/null 2>&1 </dev/null &
 fi
 
+if [ -x /usr/sbin/iiod ]; then
+    /usr/sbin/iiod -D -n 1 >/dev/null 2>&1 </dev/null &
+fi
+if [ -x /usr/bin/dvbt_ssdpd ]; then
+    /usr/bin/dvbt_ssdpd -c /boot/dvbt >/tmp/dvbt_ssdpd.log 2>&1 </dev/null &
+fi
 TX_MAGIC=$(devmem 0x43C40004 2>/dev/null || true)
 if [ "$TX_MAGIC" = "0x44565458" ] && [ -x /usr/bin/dvbt_tx_daemon ]; then
     /usr/bin/dvbt_tx_daemon -p 8089 -f 0x43C40000 -H /root/dvbt-web/tx_standalone.html -t /boot/dvbt/test_pattern.ts >/tmp/dvbt_tx.log 2>&1 </dev/null &
@@ -208,7 +270,7 @@ if [ "$RX_MAGIC" = "0x44564254" ] && [ -x /usr/bin/dvbt_rx_daemon ]; then
 fi
 sleep 1
 echo "=== Active daemons ==="
-ps | grep -E "dvbt_rx_daemon|dvbt_tx_daemon|ffmpeg_remux" | grep -v grep || true
+ps | grep -E "dvbt_rx_daemon|dvbt_tx_daemon|dvbt_ssdpd|ffmpeg_remux" | grep -v grep || true
 echo "=== Done! Reload your browser tab (Ctrl+Shift+R) ==="
 REMOTE_SCRIPT
 chmod 755 "${STAGE}/install_remote.sh"

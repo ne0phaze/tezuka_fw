@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -8,6 +9,7 @@
 
 #include "Vdvbt_rx_axi.h"
 #include "verilated.h"
+#include "dvbt_tps.h"   // app/dvbt/src, on the include path
 
 static constexpr double FS = 48e6 / 7.0;
 static constexpr int N_FFT = 2048;
@@ -46,10 +48,19 @@ static inline int16_t sat16(double x) {
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     const char* in_path = (argc > 1) ? argv[1] : "captures/repeater_6m_qpsk.cs16";
+    // start sample in the capture (default 2.0 s into the repeater capture)
+    const unsigned long long start = (argc > 2) ? std::strtoull(argv[2], nullptr, 10) : 13714286ULL;
+    const unsigned rx_gi = (argc > 3) ? (unsigned)(std::atoi(argv[3]) & 3) : 0U;   // RX guard interval for the HW FEC run
+    // HW FEC run: code rate 0..4 (1/2 .. 7/8, set in CTRL[13:11], auto off) or -1 = auto search from 1/2
+    const int fec_sel    = (argc > 4) ? std::atoi(argv[4]) : -1;
+    const int rx_decim3  = (argc > 5) ? std::atoi(argv[5]) : 0;      // 1 = 2 MHz signal (CTRL[4])
+    const int fec_ratio  = (argc > 6) ? std::max(1, std::atoi(argv[6])) : 2;   // fec_clk cycles per iq_clk
+    const size_t n_fec   = (argc > 7) ? std::strtoull(argv[7], nullptr, 10) : 600000ULL;  // HW FEC run samples
+    const unsigned rx_const = (argc > 8) ? (unsigned)(std::atoi(argv[8]) & 3) : 0U;   // CTRL[15:14]: 0 QPSK, 1 16-QAM, 2 64-QAM
 
     FILE* fin = std::fopen(in_path, "rb");
     if (!fin) { std::perror("fopen"); return 1; }
-    std::fseek(fin, static_cast<long>(13714286ULL * 4), SEEK_SET);
+    std::fseek(fin, static_cast<long>(start * 4), SEEK_SET);
     const size_t n_samp = 150000;
     std::vector<int16_t> iq(n_samp * 2);
     if (std::fread(iq.data(), sizeof(int16_t), n_samp * 2, fin) != n_samp * 2) {
@@ -74,13 +85,18 @@ int main(int argc, char** argv) {
     bool saw_fft_cfg = false;
     uint16_t fft_cfg_word = 0;
 
+    // One iq_clk / s_axi_aclk period = fec_ratio fec_clk periods (the FEC runs faster, as in hardware)
+    dut->fec_clk_sim = 0;
     auto tick_both = [&]() {
-        dut->s_axi_aclk = 1; dut->iq_clk = 1; dut->eval();
-        if (dut->m_axis_fft_cfg_tvalid && dut->m_axis_fft_cfg_tready) {
-            saw_fft_cfg = true;
-            fft_cfg_word = dut->m_axis_fft_cfg_tdata;
+        for (int p = 0; p < 2 * fec_ratio; ++p) {
+            const int slow = (p < fec_ratio) ? 1 : 0;
+            dut->s_axi_aclk = slow; dut->iq_clk = slow; dut->fec_clk_sim = (p & 1) ? 0 : 1;
+            dut->eval();
+            if (p == 0 && dut->m_axis_fft_cfg_tvalid && dut->m_axis_fft_cfg_tready) {
+                saw_fft_cfg = true;
+                fft_cfg_word = dut->m_axis_fft_cfg_tdata;
+            }
         }
-        dut->s_axi_aclk = 0; dut->iq_clk = 0; dut->eval();
     };
 
     auto axi_read = [&](uint32_t addr) -> uint32_t {
@@ -264,18 +280,22 @@ int main(int argc, char** argv) {
     {
         axi_write(0x00, 0x00000008U); // soft_reset
         for (int i = 0; i < 16; ++i) tick_both();
-        // enable=1, gi=0(1/32), hw_fec_en=1 (bit6), fec_rate_23=0 (bit7), fec_auto=1 (bit8) -> 0x141
-        axi_write(0x00, 0x00000141U);
+        // enable=1, gi, hw_fec_en=1 (bit6), decim3 (bit4); fec_sel < 0: fec_auto=1 (bit8) from rate 1/2,
+        // else the code rate in CTRL[13:11] (CAP_VER bit 5) with auto off
+        const uint32_t ctrl_hw = 0x00000041U | (rx_gi << 1) | (rx_decim3 ? 0x10U : 0U) |
+                                 (fec_sel < 0 ? 0x100U : (static_cast<uint32_t>(fec_sel & 7) << 11)) |
+                                 (rx_const << 14);
+        axi_write(0x00, ctrl_hw);
         uint32_t ctrl_rb = axi_read(0x00);
-        std::printf("[axi][HW_FEC] CTRL readback = 0x%08X (expected 0x00000141)\n", ctrl_rb);
+        std::printf("[axi][HW_FEC] CTRL readback = 0x%08X (expected 0x%08X), fec_clk = %d x iq_clk\n",
+                    ctrl_rb, ctrl_hw, fec_ratio);
 
-        // Read 600,000 IQ samples (~87.5 ms) from real capture for full GI+EQ+Viterbi+Forney+RS+PRBS lock!
+        // Read n_fec IQ samples (default 600,000 = 87.5 ms) for full GI+EQ+Viterbi+Forney+RS+PRBS lock!
         FILE* f2 = std::fopen(in_path, "rb");
-        const size_t n_fec = 600000;
         std::vector<int16_t> iq2(n_fec * 2);
         bool rd_ok = false;
         if (f2) {
-            std::fseek(f2, static_cast<long>(13714286ULL * 4), SEEK_SET);
+            std::fseek(f2, static_cast<long>(start * 4), SEEK_SET);
             rd_ok = (std::fread(iq2.data(), sizeof(int16_t), n_fec * 2, f2) == n_fec * 2);
             std::fclose(f2);
         }
@@ -332,14 +352,45 @@ int main(int argc, char** argv) {
             uint32_t rs_f   = axi_read(0x2C);
             int ts_lck = (st >> 16) & 1;
             int act_23 = (st >> 17) & 1;
+            int act_code  = (st >> 20) & 7;
+            int act_phase = (st >> 23) & 7;
+            int fec_ovf   = (st >> 26) & 1;
+            static const char* const kRateName[8] = {"1/2", "2/3", "3/4", "5/6", "7/8", "?", "?", "?"};
             size_t np = ts_bytes.size() / 188;
             size_t s47 = 0;
             for (size_t p = 0; p < np; ++p) if (ts_bytes[p * 188] == 0x47) s47++;
             std::printf("[axi][HW_FEC] ts_locked=%d act_r23=%d ok_pkts=%u bad_pkts=%u rs_fixes=%u dwords=%u (ts_pkts=%zu, 0x47=%zu/%zu)\n",
                         ts_lck, act_23, ok_p, bad_p, rs_f, dwords, np, s47, np);
-            ok_hwfec = (ctrl_rb == 0x141U) && (ts_lck == 1) && (act_23 == 0) &&
+            std::printf("[axi][HW_FEC] rate %s punc_phase=%d fifo_overflow=%d\n",
+                        kRateName[act_code], act_phase, fec_ovf);
+            // MER telemetry through the AXI snapshot (CAP_VER bit 3): count before and after
+            uint32_t mer_c0 = axi_read(0x3C) & 0xFFFFU;
+            double mer_zz = axi_read(0x30), mer_zh = axi_read(0x34), mer_hh = axi_read(0x38);
+            uint32_t mer_c1 = axi_read(0x3C) & 0xFFFFU;
+            double mer_den = 2.0 * mer_zz * mer_hh - mer_zh * mer_zh;
+            double mer = (mer_den > 0.0 && mer_zh > 0.0) ? 10.0 * std::log10(mer_zh * mer_zh / mer_den) : -1.0;
+            bool mer_ok = ((cap >> 3) & 1U) && (mer_c0 == mer_c1) && (mer_c1 > 0) && (mer > 0.0);
+            std::printf("[axi][HW_FEC] MER readings=%u ZZ=%.0f ZH=%.0f HH=%.0f -> MER %.2f dB: %s\n",
+                        mer_c1, mer_zz, mer_zh, mer_hh, mer, mer_ok ? "PASS" : "FAIL");
+            // TPS through the AXI snapshot (CAP_VER bit 4): TPS_STAT before and after the bits
+            uint32_t tps_s0 = axi_read(0x48);
+            uint32_t tps_lo = axi_read(0x40), tps_mid = axi_read(0x44);
+            uint32_t tps_s1 = axi_read(0x48);
+            DvbtTps tps;
+            int tps_ok = ((cap >> 4) & 1U) && (tps_s0 == tps_s1) && ((tps_s1 >> 16) > 0) &&
+                         dvbt_tps_decode(tps_lo, tps_mid, tps_s1, &tps);
+            if (tps_ok)
+                std::printf("[axi][TPS] frames=%u weak=%u frame_num=%d %s rate %s GI %s %s hier=%d len=%d: PASS\n",
+                            tps_s1 >> 16, (tps_s1 >> 4) & 0x7FU, tps.frame_num, dvbt_tps_const_str(tps.constellation),
+                            dvbt_tps_rate_str(tps.rate_hp), dvbt_tps_gi_str(tps.gi), tps.mode ? "8K" : "2K",
+                            tps.hierarchy, tps.length);
+            else
+                std::printf("[axi][TPS] frames=%u cap=0x%08X stat=0x%08X/0x%08X bits=%08X%08X: FAIL\n",
+                            tps_s1 >> 16, cap, tps_s0, tps_s1, tps_mid, tps_lo);
+            ok_hwfec = (ctrl_rb == ctrl_hw) && (ts_lck == 1) && (fec_ovf == 0) &&
+                       (fec_sel < 0 ? act_23 == 0 : act_code == fec_sel) &&
                        (ok_p > 100) && (bad_p == 0) && (dwords == ok_p * 47U) &&
-                       (ts_bytes.size() == ok_p * 188U) && (s47 == np);
+                       (ts_bytes.size() == ok_p * 188U) && (s47 == np) && mer_ok;
         }
     }
 

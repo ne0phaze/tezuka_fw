@@ -83,6 +83,7 @@ jobs:
           name: bench-results
           path: ${{ runner.temp }}/bench/*.json
           if-no-files-found: ignore
+          retention-days: 1
 
   matrix:
     needs: bench
@@ -137,6 +138,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: matrix-results
+          retention-days: 1
           path: |
             ${{ runner.temp }}/matrix/*.json
             ${{ runner.temp }}/matrix/*.png

@@ -310,6 +310,7 @@
     <span id="b-netlock" class="badge warn" style="display:none;">NET LOCK (ADMIN ONLY)</span>
     <span id="b-gi" class="badge">GI SYNC: --</span>
     <span id="b-eq" class="badge">EQ LOCK: --</span>
+    <span id="b-tps" class="badge">TPS: --</span>
     <span id="b-ts" class="badge">TS LOCK: --</span>
     <span id="b-arch" class="badge">ARM-NEON</span>
     <a id="lnk-tx" href="#" style="text-decoration:none;"><span class="badge" style="border-color:color-mix(in oklab, var(--accent) 55%, transparent);color:var(--accent);cursor:pointer;">TX Control &nearr;</span></a>
@@ -333,6 +334,8 @@
     </div>
     <div class="video-wrap">
       <video id="video" controls autoplay muted playsinline style="display:none;"></video>
+      <img id="ntsc-img" alt="Analog NTSC Live" style="display:none;width:100%;height:100%;object-fit:contain;background:#000;">
+      <audio id="ntsc-aud" autoplay muted style="display:none;"></audio>
       <div id="rx-ph" class="vid-placeholder rx-nosig-bg">
         <div id="rx-testcard-wrap" class="rx-testcard-wrap"></div>
       </div>
@@ -348,21 +351,59 @@
       <div class="mono" id="player-info">Player: idle</div>
     </div>
 
+    <div class="msg" id="rx-note-bar" style="display:none;margin-top:8px;color:var(--warn);"></div>
     <div class="stats-grid">
       <div class="stat"><div class="k">TS Bitrate</div><div class="v" id="s-tsrate">-- Mbps</div></div>
-      <div class="stat"><div class="k">FEC Speed</div><div class="v" id="s-fecrate">-- Mbps</div></div>
+      <div class="stat"><div class="k">Signal MER</div><div class="v" id="s-mer">-- dB</div></div>
+      <div class="stat"><div class="k">Signal (TPS)</div><div class="v" id="s-tps">--</div></div>
       <div class="stat"><div class="k">RS OK Pkts</div><div class="v" id="s-ok">0</div></div>
       <div class="stat"><div class="k">RS Fixes / Bad</div><div class="v" id="s-err">0 / 0</div></div>
       <div class="stat"><div class="k">Total CFO</div><div class="v" id="s-cfo">-- Hz</div></div>
       <div class="stat"><div class="k">RX RSSI / Gain</div><div class="v" id="s-rf">--</div></div>
-      <div class="stat"><div class="k">FPGA AGC / Int</div><div class="v" id="s-fpga">--</div></div>
+      <div class="stat"><div class="k">FPGA AGC / Stage</div><div class="v" id="s-fpga">--</div></div>
+      <div class="stat"><div class="k">FEC Speed</div><div class="v" id="s-fecrate">-- Mbps</div></div>
       <div class="stat"><div class="k">HTTP Viewers</div><div class="v" id="s-clients">0</div></div>
     </div>
   </div>
 
-  <!-- Right Column: RF & DVB-T Parameters -->
+  <!-- Right Column: RF & DVB-T / Analog NTSC Parameters -->
   <div class="card">
     <h2>Receiver Configuration</h2>
+
+    <div class="form-row">
+      <label for="f-rx-mode"><span>Receiver Mode</span><span id="lbl-cur-codec" class="mono">--</span></label>
+      <select id="f-rx-mode">
+        <option value="auto" selected>Auto (DVB-T / DVB-T2 · H.264 / H.265)</option>
+        <option value="dvbt">DVB-T Only (H.264 / H.265 HEVC)</option>
+        <option value="dvbt2">DVB-T2 Only (2K LDPC · H.264 / H.265)</option>
+        <option value="ntsc_am">Analog NTSC (AM-VSB · 70cm / 23cm Legacy)</option>
+        <option value="ntsc_fm">Analog NTSC (FM-ATV · 23cm / 13cm Wideband)</option>
+      </select>
+    </div>
+
+    <div id="ntsc-opts-box" style="display:none;margin-bottom:12px;padding:10px;border-radius:8px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28);">
+      <div style="font-size:0.76rem;color:var(--accent);font-weight:600;margin-bottom:6px;">Analog NTSC Quick Channels &amp; Options</div>
+      <div class="presets" style="margin-bottom:8px;">
+        <button type="button" class="ntsc-preset" data-f="427.250" data-m="ntsc_am" data-a="4.5">427.25 AM</button>
+        <button type="button" class="ntsc-preset" data-f="434.000" data-m="ntsc_am" data-a="4.5">434.00 AM</button>
+        <button type="button" class="ntsc-preset" data-f="439.250" data-m="ntsc_am" data-a="4.5">439.25 AM</button>
+        <button type="button" class="ntsc-preset" data-f="1280.000" data-m="ntsc_fm" data-a="6.0">1280 FM</button>
+      </div>
+      <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:0.80rem;margin-bottom:6px;">
+        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;margin:0;"><input type="checkbox" id="f-ntsc-color" checked> Colorburst Decode</label>
+        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;margin:0;"><input type="checkbox" id="f-ntsc-invert"> Invert Video Polarity</label>
+      </div>
+      <div class="form-row" style="margin:0;">
+        <label for="f-ntsc-aud"><span>FM Sound Subcarrier</span></label>
+        <select id="f-ntsc-aud">
+          <option value="4.5" selected>4.5 MHz (Standard NTSC AM-VSB)</option>
+          <option value="5.8">5.8 MHz (FM-ATV)</option>
+          <option value="6.0">6.0 MHz (FM-ATV)</option>
+          <option value="6.5">6.5 MHz (FM-ATV)</option>
+          <option value="0">Off (Video Only)</option>
+        </select>
+      </div>
+    </div>
 
     <div class="form-row">
       <label for="f-freq"><span>Center Frequency (MHz)</span><span id="lbl-cur-freq">--</span></label>
@@ -396,6 +437,9 @@
       <select id="f-fec">
         <option value="1/2" selected>1/2</option>
         <option value="2/3">2/3</option>
+        <option value="3/4">3/4 (TPS Auto)</option>
+        <option value="5/6">5/6 (TPS Auto)</option>
+        <option value="7/8">7/8 (TPS Auto)</option>
       </select>
     </div>
 
@@ -587,7 +631,7 @@ function saveRxPrefs() {
 }
 const savedRxPrefs = loadRxPrefs();
 if (savedRxPrefs) {
-  if (savedRxPrefs.freq_mhz != null && isFinite(savedRxPrefs.freq_mhz) && Number(savedRxPrefs.freq_mhz) >= 70 && Number(savedRxPrefs.freq_mhz) <= 6000) document.getElementById('f-freq').value = Number(savedRxPrefs.freq_mhz).toFixed(3);
+  if (isFinite(savedRxPrefs.freq_mhz)) document.getElementById('f-freq').value = Number(savedRxPrefs.freq_mhz).toFixed(3);
   if (savedRxPrefs.bw_mhz != null) setSelectedBwMhz(savedRxPrefs.bw_mhz);
   if (savedRxPrefs.fec_rate) document.getElementById('f-fec').value = savedRxPrefs.fec_rate;
   if (savedRxPrefs.gi_sel != null) document.getElementById('f-gi').value = String(savedRxPrefs.gi_sel);
@@ -601,7 +645,6 @@ if (savedRxPrefs) {
   const el = document.getElementById(id);
   if (el) el.addEventListener('change', () => { if (id === 'f-bw') updateCustomBwUI(); saveRxPrefs(); });
 });
-updateCustomBwUI();
 const video = document.getElementById('video');
 const playerInfo = document.getElementById('player-info');
 let player = null;
@@ -617,8 +660,8 @@ document.getElementById('lnk-tx').href = window.location.pathname.startsWith('/D
   ? '/DVB-T/tx.html'
   : `${IS_HTTPS ? 'https' : 'http'}://${window.location.hostname}:${IS_HTTPS ? 8489 : 8089}/`;
 
-const PRESET_STORE_KEY = 'dvbt_rx_presets_v2';
-const LEGACY_PRESET_KEY = 'libresdr_dvbt_rx_presets_v1';
+const BUILTIN_PRESETS = [];
+const PRESET_STORE_KEY = 'libresdr_dvbt_rx_presets_v1';
 
 function sanitizeRxPresets(arr) {
   if (!Array.isArray(arr)) return [];
@@ -639,8 +682,7 @@ function sanitizeRxPresets(arr) {
 
 function loadCustomPresets() {
   try {
-    let raw = localStorage.getItem(PRESET_STORE_KEY);
-    if (!raw) raw = localStorage.getItem(LEGACY_PRESET_KEY);
+    const raw = localStorage.getItem(PRESET_STORE_KEY);
     if (!raw) return [];
     return sanitizeRxPresets(JSON.parse(raw));
   } catch (e) { return []; }
@@ -656,8 +698,7 @@ async function pushRxPresetsToSdr(arr) {
   const clean = saveCustomPresets(arr);
   try {
     const r = await fetch(TX_AUTH_BASE + '/api/presets', {
-      method: 'POST',
-      credentials: 'same-origin',
+      method: 'POST', credentials: 'same-origin',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ rx: clean })
     });
@@ -674,9 +715,7 @@ async function pushRxPresetsToSdr(arr) {
 async function syncRxPresetsFromSdr() {
   try {
     const r = await fetch(TX_AUTH_BASE + '/api/presets', {
-      cache: 'no-store',
-      credentials: 'same-origin',
-      headers: authHeaders()
+      cache: 'no-store', credentials: 'same-origin', headers: authHeaders()
     });
     if (!r.ok) return;
     const j = await r.json();
@@ -703,16 +742,9 @@ function applyPreset(p, autoApply) {
 function renderPresets() {
   const bar = document.getElementById('preset-bar');
   bar.innerHTML = '';
-  const presets = loadCustomPresets();
-  if (!presets.length) {
-    const hint = document.createElement('span');
-    hint.className = 'mono';
-    hint.style.cssText = 'font-size:0.75rem;color:var(--muted);';
-    hint.textContent = 'No saved presets yet — enter a frequency above and click + Add Preset.';
-    bar.appendChild(hint);
-    return;
-  }
-  presets.forEach((p, idx) => {
+  const custom = loadCustomPresets();
+  const all = [...BUILTIN_PRESETS, ...custom.map((p, idx) => ({ ...p, builtin: false, _idx: idx }))];
+  for (const p of all) {
     const chip = document.createElement('span');
     chip.className = 'preset-chip';
     const btn = document.createElement('button');
@@ -721,21 +753,23 @@ function renderPresets() {
     btn.textContent = p.label;
     btn.addEventListener('click', () => applyPreset(p, true));
     chip.appendChild(btn);
-    const del = document.createElement('button');
-    del.type = 'button';
-    del.className = 'del-btn';
-    del.title = 'Delete preset';
-    del.textContent = '×';
-    del.addEventListener('click', () => {
-      const cur = loadCustomPresets();
-      cur.splice(idx, 1);
-      saveCustomPresets(cur);
-      renderPresets();
-      pushRxPresetsToSdr(cur);
-    });
-    chip.appendChild(del);
+    if (!p.builtin) {
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'del-btn';
+      del.title = 'Delete custom preset';
+      del.textContent = '×';
+      del.addEventListener('click', () => {
+        const cur = loadCustomPresets();
+        cur.splice(p._idx, 1);
+        saveCustomPresets(cur);
+        renderPresets();
+        pushRxPresetsToSdr(cur);
+      });
+      chip.appendChild(del);
+    }
     bar.appendChild(chip);
-  });
+  }
 }
 
 document.getElementById('btn-add-preset').addEventListener('click', () => {
@@ -1190,12 +1224,53 @@ function startPlayerInternal() {
   playerInfo.textContent = 'Connecting to /stream.ts...';
 }
 
+let activeRxMode = 'dvbt';
+let ntscStreamActive = false;
+let lastVideoCodec = '';
+let lastAudioCodec = '';
+const browserSupportsHevcMse = (() => {
+  try {
+    return typeof MediaSource !== 'undefined' && typeof MediaSource.isTypeSupported === 'function' &&
+      (MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"') || MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"'));
+  } catch (e) { return false; }
+})();
+
+function startNtscStream() {
+  destroyPlayerOnly();
+  const img = document.getElementById('ntsc-img');
+  const aud = document.getElementById('ntsc-aud');
+  const ph = document.getElementById('rx-ph');
+  const pill = document.getElementById('rx-pill');
+  if (ph) ph.style.display = 'none';
+  if (pill) { pill.style.display = 'block'; pill.textContent = `ANALOG NTSC (${activeRxMode === 'ntsc_fm' ? 'FM-ATV' : 'AM-VSB'})`; }
+  video.style.display = 'none';
+  const tok = getAuthToken();
+  const qs = `?t=${Date.now()}` + (tok ? `&token=${encodeURIComponent(tok)}` : '');
+  if (img) { img.src = RX_BASE + '/ntsc.mjpg' + qs; img.style.display = 'block'; }
+  if (aud) { aud.src = RX_BASE + '/ntsc.wav' + qs; aud.muted = video.muted; aud.play().catch(() => {}); }
+  ntscStreamActive = true;
+  playerInfo.textContent = 'Analog NTSC Live (/ntsc.mjpg + /ntsc.wav)';
+}
+
+function stopNtscStream() {
+  if (!ntscStreamActive) return;
+  const img = document.getElementById('ntsc-img');
+  const aud = document.getElementById('ntsc-aud');
+  if (img) { img.removeAttribute('src'); img.style.display = 'none'; }
+  if (aud) { try { aud.pause(); aud.removeAttribute('src'); aud.load(); } catch (e) {} }
+  ntscStreamActive = false;
+}
+
 function startPlayer() {
   wantPlay = true;
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-  if (tsLockedNow) {
+  if (activeRxMode !== 'dvbt') {
+    startNtscStream();
+  } else if (tsLockedNow) {
+    stopNtscStream();
     startPlayerInternal();
   } else {
+    stopNtscStream();
     destroyPlayerOnly();
     setRxStandbyUi('waiting');
     playerInfo.textContent = 'No signal — waiting for RF lock...';
@@ -1205,6 +1280,7 @@ function startPlayer() {
 function stopPlayer() {
   wantPlay = false;
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  stopNtscStream();
   destroyPlayerOnly();
   setRxStandbyUi('stopped');
   playerInfo.textContent = 'Player: stopped';
@@ -1230,26 +1306,48 @@ document.getElementById('btn-play').addEventListener('click', startPlayer);
 document.getElementById('btn-stop').addEventListener('click', stopPlayer);
 document.getElementById('btn-mute').addEventListener('click', () => {
   video.muted = !video.muted;
+  const aud = document.getElementById('ntsc-aud');
+  if (aud) {
+    aud.muted = video.muted;
+    if (!aud.muted && ntscStreamActive) aud.play().catch(() => {});
+  }
   document.getElementById('btn-mute').textContent = video.muted ? 'Unmute' : 'Mute';
+});
+
+function syncNtscModeUi() {
+  const m = document.getElementById('f-rx-mode')?.value || 'auto';
+  const box = document.getElementById('ntsc-opts-box');
+  if (box) box.style.display = (m === 'ntsc_am' || m === 'ntsc_fm') ? 'block' : 'none';
+}
+document.getElementById('f-rx-mode')?.addEventListener('change', syncNtscModeUi);
+document.querySelectorAll('.ntsc-preset').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.getElementById('f-rx-mode').value = btn.dataset.m || 'ntsc_am';
+    document.getElementById('f-freq').value = btn.dataset.f || '434.000';
+    if (btn.dataset.a && document.getElementById('f-ntsc-aud')) document.getElementById('f-ntsc-aud').value = btn.dataset.a;
+    syncNtscModeUi();
+    applyConfig();
+  });
 });
 
 async function applyConfig() {
   const msg = document.getElementById('cfg-msg');
-  const freqVal = parseFloat(document.getElementById('f-freq').value);
-  if (!isFinite(freqVal) || freqVal < 70 || freqVal > 6000) {
-    msg.textContent = 'Enter a valid frequency (70–6000 MHz) first.';
-    return;
-  }
   msg.textContent = 'Applying configuration...';
+  const rxMode = document.getElementById('f-rx-mode')?.value || 'auto';
   const payload = {
-    freq_mhz: freqVal,
+    rx_mode: rxMode,
+    rx_standard: (rxMode === 'auto' || rxMode === 'dvbt' || rxMode === 'dvbt2') ? rxMode : undefined,
+    freq_mhz: parseFloat(document.getElementById('f-freq').value),
     bw_mhz: getSelectedBwMhz(),
     fec_rate: document.getElementById('f-fec').value,
     gi_sel: parseInt(document.getElementById('f-gi').value, 10),
     rf_port: parseInt(document.getElementById('f-rx-port')?.value, 10) || 1,
     pilot_smooth: parseInt(document.getElementById('f-pilot-smooth')?.value, 10) || 1,
     gain_mode: document.getElementById('f-gmode').value,
-    gain_db: parseInt(document.getElementById('f-gain').value, 10)
+    gain_db: parseInt(document.getElementById('f-gain').value, 10),
+    ntsc_color: !!document.getElementById('f-ntsc-color')?.checked,
+    ntsc_invert: !!document.getElementById('f-ntsc-invert')?.checked,
+    ntsc_audio_mhz: parseFloat(document.getElementById('f-ntsc-aud')?.value || '4.5')
   };
   saveRxPrefs();
   try {
@@ -1261,7 +1359,15 @@ async function applyConfig() {
     if (r.status === 401) { showAuthGate(true); msg.textContent = 'Sign in required.'; return; }
     const j = await r.json();
     const d3 = (j.fpga && j.fpga.decim3) ? ' · 3× HW FIR' : '';
-    msg.textContent = j.ok ? `Applied (${(j.freq_hz/1e6).toFixed(3)} MHz, ${(j.fs_hz/1e6).toFixed(3)} MSPS${d3}, FEC ${j.fec_rate})` : (`Error: ${j.error || 'failed'}`);
+    if (j.ok) {
+      const isNtsc = (j.rx_mode === 'ntsc_am' || j.rx_mode === 'ntsc_fm');
+      const stdLbl = j.rx_standard === 'auto' ? `Auto→${(j.rx_mode || 'dvbt').toUpperCase()}` : (j.rx_mode || 'dvbt').toUpperCase();
+      msg.textContent = isNtsc
+        ? `Applied Analog ${j.rx_mode === 'ntsc_fm' ? 'FM-ATV' : 'AM-VSB'} (${(j.freq_hz/1e6).toFixed(3)} MHz, ${(j.fs_hz/1e6).toFixed(1)} MSPS)`
+        : `Applied ${stdLbl} (${(j.freq_hz/1e6).toFixed(3)} MHz, ${(j.fs_hz/1e6).toFixed(3)} MSPS${d3}, FEC ${j.fec_rate})`;
+    } else {
+      msg.textContent = `Error: ${j.error || 'failed'}`;
+    }
   } catch (e) {
     msg.textContent = 'Request failed: ' + e.message;
   }
@@ -1315,21 +1421,67 @@ async function pollStatus() {
       if (cm) cm.textContent = '';
     }
     const s = await r.json();
+    const prevMode = activeRxMode;
+    const isNtscMode = (s.rx_mode === 'ntsc_am' || s.rx_mode === 'ntsc_fm');
+    const isT2Mode = (s.rx_mode === 'dvbt2' || !!(s.fpga && s.fpga.t2_rx));
+    activeRxMode = isNtscMode ? s.rx_mode : (isT2Mode ? 'dvbt2' : 'dvbt');
+    const uiModeVal = isNtscMode ? s.rx_mode : (s.rx_standard || activeRxMode);
+    lastVideoCodec = s.video_codec || '';
+    lastAudioCodec = s.audio_codec || '';
+    const codecLbl = document.getElementById('lbl-cur-codec');
+    if (codecLbl) {
+      if (isNtscMode) {
+        const nt = s.ntsc || {};
+        codecLbl.textContent = `${activeRxMode === 'ntsc_fm' ? 'NTSC FM' : 'NTSC AM'} · ${nt.color_lock ? 'COLOR' : (nt.hsync_lock ? 'B&W' : 'NO SYNC')}`;
+      } else {
+        const stdTag = isT2Mode ? 'DVB-T2' : 'DVB-T';
+        const cStr = lastVideoCodec ? `${lastVideoCodec}${lastAudioCodec ? '/' + lastAudioCodec : ''}` : '';
+        codecLbl.textContent = cStr ? `${stdTag} · ${cStr}` : stdTag;
+      }
+    }
+    const modeSel = document.getElementById('f-rx-mode');
+    if (modeSel) {
+      const optT2 = modeSel.querySelector('option[value="dvbt2"]');
+      if (optT2) {
+        const t2ok = (s.t2_ok !== false);
+        optT2.disabled = !t2ok;
+        optT2.textContent = t2ok ? 'DVB-T2 Only (2K LDPC · H.264 / H.265)' : 'DVB-T2 Only (Requires FPGA v9.1)';
+      }
+      if (document.activeElement !== modeSel && modeSel.value !== uiModeVal && [...modeSel.options].some(o => o.value === uiModeVal)) {
+        modeSel.value = uiModeVal;
+        syncNtscModeUi();
+      }
+    }
+
     const fpgaPresent = !!(s.fpga && s.fpga.present);
-    const carrierOn = fpgaPresent ? !!(s.fpga.gi_locked && s.ts_locked) : !!(s.ts_locked || s.sync_lock);
+    const carrierOn = isNtscMode
+      ? false
+      : (isT2Mode ? !!s.ts_locked : (fpgaPresent ? !!(s.fpga.gi_locked && s.ts_locked) : !!(s.ts_locked || s.sync_lock)));
     const wasCarrierOn = lastCarrierOn;
     lastCarrierOn = carrierOn;
     tsLockedNow = carrierOn;
     if (wantPlay) {
-      if (!carrierOn) {
-        stallTicks = 0;
-        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-        if (player) destroyPlayerOnly();
-        setRxStandbyUi('waiting');
-        playerInfo.textContent = 'No signal — waiting for RF lock...';
-      } else if ((!player && !reconnectTimer) || (!wasCarrierOn && !reconnectTimer)) {
-        stallTicks = 0;
-        startPlayerInternal();
+      if (isNtscMode) {
+        if (!ntscStreamActive || prevMode !== activeRxMode) startNtscStream();
+        const nt = s.ntsc || {};
+        const pill = document.getElementById('rx-pill');
+        if (pill) pill.textContent = `ANALOG NTSC · ${nt.hsync_lock ? 'H' : '-'}${nt.vsync_lock ? 'V' : '-'} ${nt.color_lock ? 'COLOR' : 'B&W'} ${(nt.fps || 0).toFixed(0)}fps`;
+        playerInfo.textContent = `Analog ${activeRxMode === 'ntsc_fm' ? 'FM-ATV' : 'AM-VSB'} · ${(nt.fps || 0).toFixed(1)} fps · ${nt.color_lock ? 'Color Lock' : (nt.hsync_lock ? 'Sync Lock' : 'Searching...')}`;
+      } else {
+        if (ntscStreamActive) stopNtscStream();
+        if (!carrierOn) {
+          stallTicks = 0;
+          if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+          if (player) destroyPlayerOnly();
+          setRxStandbyUi('waiting');
+          playerInfo.textContent = isT2Mode ? 'DVB-T2 active — waiting for L1 / TS lock...' : 'No signal — waiting for RF lock...';
+        } else if ((!player && !reconnectTimer) || (!wasCarrierOn && !reconnectTimer)) {
+          stallTicks = 0;
+          startPlayerInternal();
+        }
+        if (carrierOn && lastVideoCodec === 'H.265' && !browserSupportsHevcMse) {
+          playerInfo.textContent = 'HEVC / H.265 stream detected — browser lacks native HEVC MSE (use Tezuka Desktop App or VLC)';
+        }
       }
     }
     const nlBadge = document.getElementById('b-netlock');
@@ -1340,21 +1492,70 @@ async function pollStatus() {
       applyBtn.disabled = nlLockedForUser;
       applyBtn.title = nlLockedForUser ? 'RX frequency changes are restricted to admins during net times.' : '';
     }
-    setBadge('b-ts', s.ts_locked ? 'TS LOCKED' : 'TS UNLOCKED', s.ts_locked ? 'ok' : 'err');
-    document.getElementById('b-arch').textContent = s.arch || 'FEC';
+    setBadge('b-ts', s.ts_locked ? (isT2Mode ? 'T2 TS LOCK' : 'TS LOCKED') : (isT2Mode ? 'T2 UNLOCKED' : 'TS UNLOCKED'), s.ts_locked ? 'ok' : 'err');
+    document.getElementById('b-arch').textContent = isT2Mode ? 'DVB-T2 2K' : (s.arch || 'FEC');
 
-    if (s.fpga && s.fpga.present) {
+    const t2 = s.dvbt2 || {};
+    if (isT2Mode) {
+      setBadge('b-gi', t2.p1_det ? 'P1 LOCKED' : 'P1 SEARCH', t2.p1_det ? 'ok' : 'warn');
+      setBadge('b-eq', t2.l1_locked ? 'L1 LOCKED' : 'L1 SEARCH', t2.l1_locked ? 'ok' : 'warn');
+      const totalCfo = (typeof s.cfo_hz === 'number' && isFinite(s.cfo_hz)) ? s.cfo_hz : 0;
+      document.getElementById('s-cfo').textContent = `${totalCfo >= 0 ? '+' : ''}${(totalCfo/1000).toFixed(2)} kHz`;
+      document.getElementById('s-fpga').textContent = `T2 P1#${t2.p1_cnt || 0} · LDPC ${Number(t2.ldpc_iter || 0).toFixed(1)}it${s.fpga && s.fpga.decim3 ? ' / 3x' : ''}`;
+    } else if (s.fpga && s.fpga.present) {
       setBadge('b-gi', s.fpga.gi_locked ? 'GI LOCKED' : 'GI SEARCH', s.fpga.gi_locked ? 'ok' : 'warn');
       setBadge('b-eq', s.fpga.eq_locked ? 'EQ LOCKED' : 'EQ SEARCH', s.fpga.eq_locked ? 'ok' : 'warn');
       const effFs = s.fpga.decim3 ? (s.fs_hz / 3.0) : s.fs_hz;
-      const totalCfo = s.fpga.icfo_bins * (effFs / 2048.0) + s.fpga.fcfo_hz;
+      const totalCfo = (typeof s.cfo_hz === 'number' && isFinite(s.cfo_hz) && s.fpga.eq_locked)
+        ? s.cfo_hz : (s.fpga.icfo_bins * (effFs / 2048.0) + s.fpga.fcfo_hz);
       document.getElementById('s-cfo').textContent = `${totalCfo >= 0 ? '+' : ''}${(totalCfo/1000).toFixed(2)} kHz`;
-      document.getElementById('s-fpga').textContent = `sh=${s.fpga.agc_shift} / ${s.fpga.icfo_bins >= 0 ? '+' : ''}${s.fpga.icfo_bins}b${s.fpga.decim3 ? ' / 3x' : ''}`;
+      const stg = (s.locks && s.locks.stage) ? ` · ${s.locks.stage.toUpperCase()}` : '';
+      document.getElementById('s-fpga').textContent = `sh=${s.fpga.agc_shift} / ${s.fpga.icfo_bins >= 0 ? '+' : ''}${s.fpga.icfo_bins}b${s.fpga.decim3 ? ' / 3x' : ''}${stg}`;
     } else {
       setBadge('b-gi', 'GI: OFFLINE/FILE', 'warn');
       setBadge('b-eq', 'EQ: OFFLINE/FILE', 'warn');
       document.getElementById('s-cfo').textContent = 'n/a';
       document.getElementById('s-fpga').textContent = 'no /dev/mem';
+    }
+
+    const merEl = document.getElementById('s-mer');
+    if (merEl) {
+      if (typeof s.mer_db === 'number' && s.mer_db >= 0) {
+        merEl.textContent = `${s.mer_db.toFixed(1)} dB`;
+      } else if (typeof s.snr_est_db === 'number' && s.snr_est_db > -50) {
+        merEl.textContent = `~${s.snr_est_db.toFixed(1)} dB`;
+      } else {
+        merEl.textContent = '-- dB';
+      }
+    }
+    const tpsEl = document.getElementById('s-tps');
+    if (isT2Mode) {
+      if (t2.l1_locked) {
+        setBadge('b-tps', `T2: ${t2.modulation} ${t2.code_rate}`, 'ok');
+        if (tpsEl) tpsEl.textContent = `${t2.modulation} ${t2.code_rate} GI ${t2.guard_interval} · ${t2.pp}`;
+      } else {
+        setBadge('b-tps', t2.p1_det ? 'T2: L1 SEARCH' : 'T2: P1 SEARCH', 'warn');
+        if (tpsEl) tpsEl.textContent = t2.p1_det ? `P1 #${t2.p1_cnt || 0} (decoding L1...)` : 'searching P1...';
+      }
+    } else if (s.tps && s.tps.available) {
+      if (s.tps.valid) {
+        const mod = s.tps.modulation || s.tps.constellation || 'QPSK';
+        const cr = s.tps.code_rate || '--';
+        const gi = s.tps.guard_interval || '--';
+        setBadge('b-tps', `TPS: ${mod} ${cr}`, s.tps.supported === false ? 'err' : 'ok');
+        if (tpsEl) tpsEl.textContent = `${mod} ${cr} GI ${gi}`;
+      } else {
+        setBadge('b-tps', 'TPS: SEARCH', 'warn');
+        if (tpsEl) tpsEl.textContent = (s.decoder && s.ts_locked) ? `${s.decoder.modulation} ${s.decoder.code_rate}` : 'searching...';
+      }
+    } else {
+      setBadge('b-tps', 'TPS: N/A', 'warn');
+      if (tpsEl) tpsEl.textContent = (s.decoder && s.ts_locked) ? `${s.decoder.modulation} ${s.decoder.code_rate}` : '--';
+    }
+    const noteEl = document.getElementById('rx-note-bar');
+    if (noteEl) {
+      if (s.rx_note) { noteEl.textContent = s.rx_note; noteEl.style.display = 'block'; }
+      else { noteEl.textContent = ''; noteEl.style.display = 'none'; }
     }
 
     document.getElementById('s-tsrate').textContent = `${s.ts_mbps.toFixed(2)} Mbps`;

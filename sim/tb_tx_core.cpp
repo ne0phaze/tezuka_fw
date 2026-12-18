@@ -8,7 +8,7 @@
 
 #include "Vdvbt_tx_core.h"
 #include "verilated.h"
-#include "../sw/dvbt_tx_fec.h"
+#include "dvbt_tx_fec.h"   // app/dvbt/src, on the include path
 
 static constexpr int N_FFT = 2048;
 
@@ -57,19 +57,27 @@ int main(int argc, char** argv) {
     const int stress     = (argc > 5) ? std::atoi(argv[5]) : 0;
     const int win_sel    = (argc > 6) ? std::atoi(argv[6]) : 0;
     const int tx_gain    = (argc > 7) ? std::atoi(argv[7]) : 4096;
+    const int gi_sel     = (argc > 8) ? std::atoi(argv[8]) : 0;   // 0..3 = GI 1/32, 1/16, 1/8, 1/4
+    const int mod_code   = (argc > 9) ? std::atoi(argv[9]) : 0;   // 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM
+    // usage: tb out.cs16 [interp3 rate packets stress win gain gi mod]
+    // argv[3] is the TPS code rate: 0 = 1/2, 1 = 2/3, 2 = 3/4, 3 = 5/6, 4 = 7/8
+    static const char* const kRate[5] = {"1/2", "2/3", "3/4", "5/6", "7/8"};
+    static const char* const kMod[3]  = {"QPSK", "16-QAM", "64-QAM"};
+    if (mod_code < 0 || mod_code > 2) { std::fprintf(stderr, "[tx_tb] bad modulation %d\n", mod_code); return 2; }
+    const size_t sym_words = static_cast<size_t>(dvbt_tx_fec_sym_words(mod_code));
 
-    // 1. Generate deterministic 188-byte MPEG-TS packets & encode with sw/dvbt_tx_fec.h
+    // 1. Generate deterministic 188-byte MPEG-TS packets & encode with app/dvbt/src/dvbt_tx_fec.h
     DvbtTxFec fec;
-    dvbt_tx_fec_init(&fec, fec23);
+    dvbt_tx_fec_init_ex(&fec, fec23, mod_code);
     std::vector<uint32_t> dma_words;
-    dma_words.reserve(n_ts_pkts * 120);
+    dma_words.reserve(static_cast<size_t>(n_ts_pkts) * 120 * (mod_code + 1));
     if (stress) {
         // Inject 3 misaligned garbage DMA words to exercise header resync (0xD7BF/0xD7B7)
         dma_words.push_back(0x12345678U);
         dma_words.push_back(0xDEADBEEFU);
         dma_words.push_back(0x0000CAFEU);
     }
-    uint32_t sym_tmp[2 * DVBT_TX_SYM_WORDS];
+    uint32_t sym_tmp[2 * DVBT_TX_MAX_SYM_WORDS];
 
     for (int p = 0; p < n_ts_pkts; ++p) {
         uint8_t pkt[188];
@@ -83,23 +91,24 @@ int main(int argc, char** argv) {
         int ns = dvbt_tx_fec_feed_ts(&fec, pkt, sym_tmp);
         for (int s = 0; s < ns; ++s) {
             dma_words.insert(dma_words.end(),
-                             sym_tmp + s * DVBT_TX_SYM_WORDS,
-                             sym_tmp + (s + 1) * DVBT_TX_SYM_WORDS);
+                             sym_tmp + s * sym_words,
+                             sym_tmp + (s + 1) * sym_words);
         }
     }
-    size_t total_syms = dma_words.size() / DVBT_TX_SYM_WORDS;
-    std::printf("[tx_tb] Encoded %d TS pkts -> %zu OFDM symbols (%zu DMA words, interp3=%d, fec=%s)\n",
-                n_ts_pkts, total_syms, dma_words.size(), interp3, fec23 ? "2/3" : "1/2");
+    size_t total_syms = dma_words.size() / sym_words;
+    std::printf("[tx_tb] Encoded %d TS pkts -> %zu OFDM symbols (%zu DMA words, interp3=%d, %s, fec=%s)\n",
+                n_ts_pkts, total_syms, dma_words.size(), interp3, kMod[mod_code],
+                kRate[(fec23 >= 0 && fec23 <= 4) ? fec23 : 1]);
 
     // 2. Drive rtl/dvbt_tx_core.v + behavioral Xilinx 2K IFFT
     Vdvbt_tx_core dut;
     dut.clk               = 0;
     dut.rst_n             = 0;
     dut.enable            = 1;
-    dut.gi_sel            = 0; // GI 1/32
+    dut.gi_sel            = static_cast<uint8_t>(gi_sel & 3);
     dut.interp3_en        = interp3 ? 1 : 0;
-    dut.fec_code          = fec23 ? 1 : 0; // 001=2/3, 000=1/2
-    dut.mod_sel           = 0;             // QPSK
+    dut.fec_code          = static_cast<uint8_t>((fec23 >= 0 && fec23 <= 4) ? fec23 : 1);
+    dut.mod_sel           = static_cast<uint8_t>(mod_code);
     dut.hw_fec_en         = 0;             // SW FEC symbol stream
     dut.win_sel           = static_cast<uint8_t>(win_sel & 3);
     dut.tx_gain           = static_cast<uint16_t>(tx_gain & 0xFFFF);
@@ -132,7 +141,8 @@ int main(int argc, char** argv) {
     double sum_sq = 0.0;
     int max_abs = 0;
 
-    size_t max_cycles = total_syms * (interp3 ? 6336 : 2112) * (stress ? 5 : 1) + 40000;
+    const size_t sym_len = 2048U + (64U << (gi_sel & 3));   // samples per symbol with the guard interval
+    size_t max_cycles = total_syms * (interp3 ? 3 * sym_len : sym_len) * (stress ? 5 : 1) + 40000;
     for (size_t cyc = 0; cyc < max_cycles; ++cyc) {
         // Model util_ad9361_dac_upack 1-cycle read latency
         if (prev_upack_req && rd_idx < dma_words.size()) {

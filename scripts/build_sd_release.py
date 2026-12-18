@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Build a drop-onto-SD-card Tezuka-style release archive (`tezuka-libre-dvbt-v1.11.zip`)
+Build a drop-onto-SD-card Tezuka-style release archive (`tezuka-libre-dvbt-v1.0.zip`)
 matching F5OEO/tezuka_fw's exact directory structure (bom/, flash/, sdimg/, LICENSE, README.md).
 
 How it works (lossless, no root required):
   1. Reads upstream `sdimg/uramdisk.image.xz` (64-byte U-Boot legacy header + XZ CRC32 CPIO).
   2. Losslessly parses the `newc` CPIO entries in Python (preserving every original uid/gid,
      mode, symlink, setuid bit, and /dev/* device node bit-for-bit).
-  3. Replaces `/root/index.html` with the Tezuka DVB-T Dashboard, disables unused DVB-S2
+  3. Replaces `/root/index.html` with our Tezuka DVB-T Dashboard, disables unused DVB-S2
      background scripts (`S96plutostream`, `S97datv`), and injects:
        - /usr/bin/dvbt_rx_daemon   (hardened static ARM NEON RX daemon)
        - /usr/bin/dvbt_tx_daemon   (hardened static ARM TX daemon)
@@ -103,6 +103,7 @@ start() {
       echo 0   > "$SYS/out_voltage_filter_fir_en" 2>/dev/null || true
       echo 6857143    > "$SYS/in_voltage_sampling_frequency" 2>/dev/null || true
       echo 6500000    > "$SYS/in_voltage_rf_bandwidth" 2>/dev/null || true
+      echo 1255000000 > "$SYS/out_altvoltage0_RX_LO_frequency" 2>/dev/null || true
       echo slow_attack > "$SYS/in_voltage0_gain_control_mode" 2>/dev/null || true
     fi
 
@@ -119,8 +120,8 @@ system_default = system_default_sect
 Ciphersuites = TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256
 CipherString = ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256
 SSLEOF
-      OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8488,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8088,nodelay >/dev/null 2>&1 </dev/null &
-      OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8489,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,nodelay >/dev/null 2>&1 </dev/null &
+      OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8488,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8088,bind=127.0.0.2,nodelay >/dev/null 2>&1 </dev/null &
+      OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8489,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay >/dev/null 2>&1 </dev/null &
     fi
 
     if [ -x /usr/bin/dvbt_ssdpd ] && ! pidof dvbt_ssdpd >/dev/null 2>&1; then
@@ -317,7 +318,7 @@ def patch_uramdisk(src_uramdisk: str, dst_uramdisk: str, overlay_files: list) ->
     if rem:
         new_cpio += b"\x00" * (512 - rem)
 
-    print(f"      Added {added} DVB-T entries; new CPIO size: {len(new_cpio)/1024/1024:.2f} MiB")
+    print(f"      Added {added} Tezuka DVB-T entries; new CPIO size: {len(new_cpio)/1024/1024:.2f} MiB")
     print("[3/4] Compressing new rootfs with xz --check=crc32 (Linux kernel compatible) ...")
     p2 = subprocess.run(["xz", "-T0", "--check=crc32", "-6", "-c"], input=new_cpio, capture_output=True, check=True)
     new_xz = p2.stdout
@@ -385,7 +386,6 @@ def main() -> int:
             print(f"Usage: {sys.argv[0]} --ramdisk <src uramdisk.image.xz> <dst uramdisk.image.xz>", file=sys.stderr)
             return 1
         return ramdisk_only(os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]))
-
     board = "libre"
     presets_file = None
     argv = sys.argv[1:]
@@ -411,8 +411,8 @@ def main() -> int:
     out_zip = os.path.abspath(argv[1]) if len(argv) >= 2 else os.path.join(root_dir, default_zip)
     rel_dir = os.path.join(root_dir, "firmware")
 
-    bitstream_name = "system_top_v8_plutoskyr2.bin" if board == "plutoskyr2" else "system_top_v8.bin"
-    fpga_util_name = "fpga_util_plutoskyr2.json" if board == "plutoskyr2" else "fpga_util.json"
+    bitstream_name = "system_top_v9_1_plutoskyr2.bin" if board == "plutoskyr2" else "system_top_v9_1.bin"
+    fpga_util_name = "fpga_util_v9_1_plutoskyr2.json" if board == "plutoskyr2" else "fpga_util_v9_1.json"
 
     for req in [
         os.path.join(upstream_dir, "sdimg", "uramdisk.image.xz"),
@@ -435,7 +435,7 @@ def main() -> int:
 
 
 def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, stage: str,
-                  bitstream_name: str = "system_top_v8.bin", fpga_util_name: str = "fpga_util.json",
+                  bitstream_name: str = "system_top_v9_1.bin", fpga_util_name: str = "fpga_util_v9_1.json",
                   presets_file: str = None) -> int:
     pkg_name = os.path.splitext(os.path.basename(out_zip))[0]
     pkg_root = os.path.join(stage, pkg_name)
@@ -470,7 +470,7 @@ def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, 
 
     # Add SD test cards and FPGA utilization metadata under sdimg/dvbt/ (mounted at /boot/dvbt/ at runtime).
     # Intentionally omit operator.json / tx_callsign.txt / tx_rf.json so first boot triggers
-    # the Initial Station Setup wizard and generates a unique random CSPRNG OBS RTMP stream key.
+    # the Initial Station Setup wizard asking for the club member's callsign and generates a unique random CSPRNG OBS RTMP stream key!
     sd_dvbt = os.path.join(pkg_root, "sdimg", "dvbt")
     os.makedirs(sd_dvbt, exist_ok=True)
     for tc in ("test_pattern.ts", "test_smpte.ts", "test_motion.ts"):

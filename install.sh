@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # ============================================================================
-# Interactive One-Command Installer for ne0phaze/tezuka_fw (DVB-T, FPGA v8)
+# Interactive One-Command Installer for tezuka_fw (FPGA v9.1)
 # ============================================================================
 # Prompts for LibreSDR IP, SSH credentials, optional callsign, and installs
-# the prebuilt FPGA v8 bitstream (4-bit HW RX FEC, circular cp_backoff,
-# 20-DSP TX FIR, 1x full-rate 64-QAM 7/8), fpga_util.json, hardened ARM
-# daemons, Web UI (/DVB-T/ + Tezuka Dashboard + Local 1-Slice WASM), SD test
-# cards, and boot startup.
+# the prebuilt FPGA v9.1 bitstream (HW RX+TX FEC, 4-bit Viterbi, 16/64-QAM RX,
+# adaptive zero-slope circular CP wrap, MER/TPS, 50 MHz 5-rate FEC, RX pilot
+# smoothing, 6 MHz TX), fpga_util_v9_1.json,
+# hardened ARM daemons, Web UI (/DVB-T/ + Tezuka Dashboard + Local 1-Slice WASM),
+# SD test cards, and boot startup.
 #
 # Usage:
 #   ./install.sh
@@ -15,15 +16,15 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REL_DIR="${ROOT_DIR}/firmware"
-BITSTREAM="${REL_DIR}/system_top_v8.bin"
+BITSTREAM="${REL_DIR}/system_top_v9_1.bin"
 
 if [ ! -d "${REL_DIR}" ] || [ ! -f "${BITSTREAM}" ]; then
-    echo "Error: Release directory or system_top_v8.bin not found in ${REL_DIR}" >&2
+    echo "Error: Release directory or system_top_v9_1.bin not found in ${REL_DIR}" >&2
     exit 1
 fi
 
 echo "============================================================"
-echo "  Tezuka FW — DVB-T Installer (FPGA v8)"
+echo "  Tezuka FW — Tezuka DVB-T Installer (FPGA v9.1)"
 echo "============================================================"
 echo ""
 echo "Prerequisite: LibreSDR booted from microSD (/boot mounted) with SSH."
@@ -114,15 +115,15 @@ TX_CAP="$(echo "${BOARD_INFO}"   | awk '{print $5}')"
 HAS_S99="$(echo "${BOARD_INFO}"  | awk '{print $6}')"
 BOARD="$(echo "${BOARD_INFO}"    | awk '{print $7}')"
 
-# Both LibreSDR and PlutoSky R2 use FPGA v8 bitstreams (RX=0x0008000F, TX=0x0008007F).
-FPGA_UTIL="${REL_DIR}/fpga_util.json"
-EXP_RX_CAP="0x0008000F"
-EXP_TX_CAP="0x0008007F"
-FPGA_VER_LBL="v8"
+# Both LibreSDR and PlutoSky R2 use FPGA v9.1 bitstreams (RX=0x000900FF, TX=0x000900DF).
+FPGA_UTIL="${REL_DIR}/fpga_util_v9_1.json"
+EXP_RX_CAP="0x000900FF"
+EXP_TX_CAP="0x000900DF"
+FPGA_VER_LBL="v9.1"
 if [ "${BOARD}" = "plutoskyr2" ]; then
-    BITSTREAM="${REL_DIR}/system_top_v8_plutoskyr2.bin"
-    FPGA_UTIL="${REL_DIR}/fpga_util_plutoskyr2.json"
-    echo "Detected PlutoSky R2: installing its FPGA v8 bitstream ($(basename "${BITSTREAM}"))."
+    BITSTREAM="${REL_DIR}/system_top_v9_1_plutoskyr2.bin"
+    FPGA_UTIL="${REL_DIR}/fpga_util_v9_1_plutoskyr2.json"
+    echo "Detected PlutoSky R2: installing its FPGA v9.1 bitstream ($(basename "${BITSTREAM}"))."
     echo "NOTE: on boards with the always-on PA, bench-test into a dummy load or attenuator."
     [ -f "${BITSTREAM}" ] || { echo "Error: ${BITSTREAM} not found" >&2; exit 1; }
 fi
@@ -155,7 +156,7 @@ else
 fi
 
 echo ""
-echo "=== 3/4 Staging & uploading ARM binaries, Web UI, test cards$([ "${FLASH_FPGA}" -eq 1 ] && echo ", and FPGA ${FPGA_VER_LBL}") ==="
+echo "=== 3/4 Staging & uploading ARM binaries, Web UI, test cards$([ "${FLASH_FPGA}" -eq 1 ] && echo ', and FPGA v7') ==="
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/.tezuka_stage.XXXXXX")"
 mkdir -p "${STAGE}/web" "${STAGE}/test_cards"
 cp -f "${REL_DIR}/bin/dvbt_rx_daemon_arm" "${STAGE}/dvbt_rx_daemon"
@@ -290,6 +291,7 @@ if grep -q " /boot " /proc/mounts 2>/dev/null && [ -d /boot/dvbt ]; then
       echo 0   > "$SYS/out_voltage_filter_fir_en" 2>/dev/null || true
       echo 6857143    > "$SYS/in_voltage_sampling_frequency" 2>/dev/null || true
       echo 6500000    > "$SYS/in_voltage_rf_bandwidth" 2>/dev/null || true
+      echo 1255000000 > "$SYS/out_altvoltage0_RX_LO_frequency" 2>/dev/null || true
       echo slow_attack > "$SYS/in_voltage0_gain_control_mode" 2>/dev/null || true
     fi
 

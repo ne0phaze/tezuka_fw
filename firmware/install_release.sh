@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command installer for ne0phaze/tezuka_fw (DVB-T) onto a LibreSDR running F5OEO/tezuka_fw.
+# One-command installer for tezuka_fw v1.0 onto a LibreSDR running F5OEO/tezuka_fw.
 # Usage: ./install_release.sh <sdr-ip> [--no-fpga]
 set -euo pipefail
 
@@ -19,13 +19,13 @@ cp -f "${REL_DIR}/bin/ffmpeg_remux_arm"   "${ROOT_DIR}/sw/ffmpeg_remux_arm"
 
 ssh ${SSH_OPTS} "root@${HOST}" "mkdir -p /boot/dvbt"
 scp -O ${SSH_OPTS} "${REL_DIR}/test_cards/"test_*.ts "root@${HOST}:/boot/dvbt/"
-if [ -f "${REL_DIR}/fpga_util.json" ]; then
-    scp -O ${SSH_OPTS} "${REL_DIR}/fpga_util.json" "root@${HOST}:/boot/dvbt/fpga_util.json"
+if [ -f "${REL_DIR}/fpga_util_v9_1.json" ]; then
+    scp -O ${SSH_OPTS} "${REL_DIR}/fpga_util_v9_1.json" "root@${HOST}:/boot/dvbt/fpga_util.json"
 fi
 
 if [ "${OPT}" = "--no-fpga" ]; then
     "${ROOT_DIR}/sw/deploy_to_libresdr.sh" "${HOST}"
     echo "=== Software & Web UI updated and daemons restarted live! ==="
 else
-    "${ROOT_DIR}/sw/deploy_to_libresdr.sh" "${HOST}" "${REL_DIR}/system_top_v8.bin"
+    "${ROOT_DIR}/sw/deploy_to_libresdr.sh" "${HOST}" "${REL_DIR}/system_top_v9_1.bin"
 fi
