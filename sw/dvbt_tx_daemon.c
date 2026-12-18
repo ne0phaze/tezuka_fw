@@ -3843,6 +3843,15 @@ static void fpga_cores_reconcile_hw(const TxFpga* f) {
         g_fpga_has_rx_axi = is_pluto_board() ? 0 : 1;
         g_fpga_has_allstar_axi = 0;
         snprintf(g_active_fpga_mode, sizeof(g_active_fpga_mode), "dvbt");
+        FpgaCoreInfo cores[FPGA_CORES_MAX];
+        int n = fpga_cores_scan(cores, FPGA_CORES_MAX);
+        for (int i = 0; i < n; ++i) {
+            if (cores[i].dvbt_tx_axi) {
+                snprintf(g_active_fpga_core_id, sizeof(g_active_fpga_core_id), "%.47s", cores[i].id);
+                g_fpga_has_maia = cores[i].maia;
+                break;
+            }
+        }
     }
 }
 
@@ -4767,6 +4776,25 @@ int main(int argc, char** argv) {
     g_tx.maia_port    = maia_port;
     g_tx.allstar_port = allstar_port;
     g_tx.rtmp_pid     = -1;
+
+    // Auto-restore the last active FPGA core across cold reboot (e.g. if user left
+    // AllStar Hotspot active before rebooting while /boot/system_top.bin is still DVB-T).
+    if (!g_sim_mode_forced && fpga_cores_mgr_available()) {
+        char saved_core[48] = "";
+        if (fpga_core_read_text(FPGA_ACTIVE_FILE, saved_core, sizeof(saved_core)) == 0 &&
+            saved_core[0] && strcmp(saved_core, g_active_fpga_core_id) != 0) {
+            char boot_err[256] = "";
+            fprintf(stderr, "[fpga] Boot auto-restore: switching from '%s' -> saved active core '%s'\n",
+                    g_active_fpga_core_id, saved_core);
+            // Allow S99dvbt init script to finish spawning sibling daemons before hot-swap kills them cleanly
+            usleep(1500000);
+            int brc = admin_hotswap_fpga_core(&g_tx, saved_core, 0, boot_err, sizeof(boot_err));
+            if (brc != 0) {
+                fprintf(stderr, "[fpga] Boot auto-restore '%s' failed (%d): %s\n", saved_core, brc, boot_err);
+            }
+        }
+    }
+
     if (g_fpga_has_allstar_axi) {
         g_tx.sdr_disarmed = 1;
         g_tx.want_run = 0;

@@ -52,11 +52,23 @@ sw/dvbt_tx_daemon_arm: sw/dvbt_tx_daemon.c sw/dvbt_tx_fec.h sw/dvbt_auth.h sw/dv
 	$(ARM_CC) $(ARM_CFLAGS) $< -lm -pthread -o $@
 
 # Standalone AllStar / EchoLink Hotspot daemon (drives FPGA 0x43C50000 ASLF)
-sim/allstar_daemon: sw/allstar_daemon.c sw/allstar_config.h sw/allstar_fpga.h sw/allstar_audio_dsp.h sw/allstar_net.h sw/dvbt_auth.h
-	$(CC) $(HOST_CFLAGS) $< -lm -pthread -o $@
+GSM_SRCS := $(wildcard sw/third_party/gsm/src/*.c)
+GSM_HOST_OBJS := $(patsubst sw/third_party/gsm/src/%.c,build/gsm_host/%.o,$(GSM_SRCS))
+GSM_ARM_OBJS  := $(patsubst sw/third_party/gsm/src/%.c,build/gsm_arm/%.o,$(GSM_SRCS))
 
-sw/allstar_daemon_arm: sw/allstar_daemon.c sw/allstar_config.h sw/allstar_fpga.h sw/allstar_audio_dsp.h sw/allstar_net.h sw/dvbt_auth.h
-	$(ARM_CC) $(ARM_CFLAGS) $< -lm -pthread -o $@
+build/gsm_host/%.o: sw/third_party/gsm/src/%.c
+	@mkdir -p build/gsm_host
+	$(CC) -O3 -w -DSASR -DNeedFunctionPrototypes=1 -Isw/third_party/gsm/inc -c $< -o $@
+
+build/gsm_arm/%.o: sw/third_party/gsm/src/%.c
+	@mkdir -p build/gsm_arm
+	$(ARM_CC) -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -w -DSASR -DNeedFunctionPrototypes=1 -Isw/third_party/gsm/inc -c $< -o $@
+
+sim/allstar_daemon: sw/allstar_daemon.c sw/allstar_config.h sw/allstar_fpga.h sw/allstar_audio_dsp.h sw/allstar_codecs.h sw/allstar_net.h sw/dvbt_auth.h $(GSM_HOST_OBJS)
+	$(CC) $(HOST_CFLAGS) -Isw/third_party/gsm/inc $< $(GSM_HOST_OBJS) -lm -pthread -o $@
+
+sw/allstar_daemon_arm: sw/allstar_daemon.c sw/allstar_config.h sw/allstar_fpga.h sw/allstar_audio_dsp.h sw/allstar_codecs.h sw/allstar_net.h sw/dvbt_auth.h $(GSM_ARM_OBJS)
+	$(ARM_CC) $(ARM_CFLAGS) -Isw/third_party/gsm/inc $< $(GSM_ARM_OBJS) -lm -pthread -o $@
 
 # SSDP / DNS-SD discovery daemon (installed with scripts/install_ssdp.sh)
 sim/dvbt_ssdpd: sw/dvbt_ssdpd.c

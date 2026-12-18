@@ -110,7 +110,7 @@ module allstar_fm_axi (
 );
 
     localparam [31:0] MAGIC_VAL   = 32'h41534C46; // "ASLF"
-    localparam [31:0] VERSION_VAL = 32'h00010000; // v1.0
+    localparam [31:0] VERSION_VAL = 32'h00010100; // v1.1 (+192 kHz Fs/8 Low-IF RX/TX)
 
     // ------------------------------------------------------------------------
     // Configuration registers (AXI clock domain, static/slowly changing -> synced to iq_clk)
@@ -244,6 +244,7 @@ module allstar_fm_axi (
     wire tx_port_sel_iq  = ctrl_iq[16];
     wire loopback_en_iq  = ctrl_iq[17];
     wire [1:0] cor_mode_iq = ctrl_iq[19:18];
+    wire low_if_en_iq    = ctrl_iq[20];
 
     wire beep_trig_iq  = beep_tog_s[2]     ^ beep_tog_s[1];
     wire cw_trig_iq    = cw_trig_tog_s[2]  ^ cw_trig_tog_s[1];
@@ -279,6 +280,7 @@ module allstar_fm_axi (
         .rst_n     (iq_rst_n),
         .en        (core_en_iq),
         .bw_narrow (bw_narrow_iq),
+        .low_if_en (low_if_en_iq),
         .re_in     (rx_sel_i),
         .im_in     (rx_sel_q),
         .strobe_in (rx_sel_v),
@@ -409,6 +411,7 @@ module allstar_fm_axi (
         .ptt_active       (ptt_active_iq),
         .ptt_voice_en     (ptt_req_iq),
         .preemph_en       (preemph_en_iq),
+        .low_if_en        (low_if_en_iq),
         .dev_gain         (reg_rx_gain_dev[31:16]),
         .tx_iq_scale      (reg_tx_iq_scale[15:0]),
         .dac_rd_req       (dac_rd_req),

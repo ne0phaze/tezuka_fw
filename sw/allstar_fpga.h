@@ -60,6 +60,7 @@ typedef struct {
     int                sim_cor;
     int                sim_ctcss_lock;
     int                sim_cw_busy;
+    int                rx_lo_pd_active;
 } AllstarFpga;
 
 typedef struct {
@@ -157,6 +158,59 @@ static int asl_safe_read32(volatile uint32_t* addr, uint32_t* out) {
     return 0;
 }
 
+// Ensure LibreSDR's vctcxo_lock IP (0x43C00000) is not stuck at its uncalibrated
+// post-reset DAC default (0x2800 = 10240 -> ~-16 ppm / -7.2 kHz off on 70 cm!)
+// after cold boot or FPGA bitstream hot-swap when no external 10 MHz GPSDO is attached.
+static void asl_vctcxo_ensure_centered(void) {
+    if (access("/sys/firmware/devicetree/base/amba_pl@0/vcxoctrl@43c00000", F_OK) != 0) return;
+    int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+    if (fd < 0) return;
+    void* map = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)0x43C00000U);
+    close(fd);
+    if (map == MAP_FAILED) return;
+    volatile uint32_t* vcxo = (volatile uint32_t*)map;
+    uint32_t st = 0, dac = 0, ctrl = 0;
+    if (asl_safe_read32(&vcxo[0x10 / 4], &st) == 0 &&
+        asl_safe_read32(&vcxo[0x08 / 4], &dac) == 0 &&
+        asl_safe_read32(&vcxo[0x00 / 4], &ctrl) == 0) {
+        int ref_present = (int)((st >> 1) & 1U);
+        int locked      = (int)(st & 1U);
+        uint32_t live   = dac & 0xFFFFU;
+        if (!ref_present && !locked) {
+            uint32_t target = live;
+            if (live <= 16384U) {
+                target = 35570U; // Tezuka LibreSDR VCTCXO nominal center code
+                const char* confs[2] = {"/boot/gpsdo/gpsdo.conf", "/etc/default/gpsdo"};
+                for (int i = 0; i < 2; ++i) {
+                    FILE* f = fopen(confs[i], "r");
+                    if (!f) continue;
+                    char line[160];
+                    while (fgets(line, sizeof(line), f)) {
+                        const char* p = strstr(line, "CENTER_DEFAULT=");
+                        if (p && (p == line || p[-1] == ' ' || p[-1] == '\t')) {
+                            unsigned long v = strtoul(p + 15, NULL, 10);
+                            if (v >= 18000UL && v <= 55000UL) target = (uint32_t)v;
+                        }
+                    }
+                    fclose(f);
+                    if (target != 35570U) break;
+                }
+            }
+            // Snap to clean 12-bit DAC step and set BOTH bit0 (dac_mode=1 manual hold) AND
+            // bit1 (dac_dither_dis=1) to disable 24.4 kHz first-order delta-sigma DAC dithering
+            // which otherwise FM-modulates the 40 MHz VCTCXO at ~1.4/2.2 kHz on both RX and TX!
+            target &= ~0xFU;
+            if (live <= 16384U || (ctrl & 3U) != 3U || target != live) {
+                vcxo[0x04 / 4] = (target << 16) | target;
+                vcxo[0x00 / 4] = 0x0001F1F3U; // Manual hold + dac_dither_dis=1 (zero Vtune FM spurs!)
+                fprintf(stderr, "allstar: LibreSDR VCTCXO centered & dither-muted (was DAC=%u ctrl=0x%08X -> DAC=%u)\n",
+                        (unsigned)live, (unsigned)ctrl, (unsigned)target);
+            }
+        }
+    }
+    munmap(map, 0x1000);
+}
+
 // Switch ADI axi_ad9361 DAC channels (0x79024000) from default DDS (0) to DMA/FIFO (2)
 // so allstar_fm_0's NBFM I/Q modulator stream actually drives TX1/TX2 DACs!
 static void asl_ad9361_enable_dac_fifo(void) {
@@ -216,8 +270,10 @@ static int allstar_fpga_open(AllstarFpga* f, uint32_t base, int force_sim) {
     f->version = regs[ASL_REG_VERSION];
     f->sim_mode = 0;
 
-    // Boot safely muted, with axi_ad9361 DAC mux routed to FIFO/allstar_fm_0!
+    // Boot safely muted, center LibreSDR VCTCXO if uncalibrated after hot-swap,
+    // and route axi_ad9361 DAC mux to FIFO/allstar_fm_0!
     allstar_rf_mute();
+    asl_vctcxo_ensure_centered();
     asl_ad9361_enable_dac_fifo();
     regs[ASL_REG_CTRL] = 0;
     return 0;
@@ -272,20 +328,46 @@ static void asl_ad9361_ensure_1536k(void) {
     (void)asl_sysfs_write("out_voltage_sampling_frequency", "1536000");
 }
 
+static int asl_sysfs_read_ll(const char* attr, long long* out) {
+    char path[192], buf[64];
+    snprintf(path, sizeof(path), "/sys/bus/iio/devices/iio:device0/%s", attr);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    char* end = NULL;
+    long long v = strtoll(buf, &end, 10);
+    if (end == buf) return -1;
+    *out = v;
+    return 0;
+}
+
 static void allstar_fpga_apply_config(AllstarFpga* f, const AllstarConfig* c) {
     if (!f || !c) return;
 
     // 1. Configure AD9363A clocks, LO frequencies, bandwidth, and RX gain (when on hardware)
+    //    FPGA v1.1+ (version >= 0x00010100) runs +/-192 kHz (Fs/8) Low-IF on both RX and TX:
+    //    RX_LO = f_rx - 192 kHz places AD9363A RX DC offset / BBDC notch / 1/f noise into an
+    //    exact 3rd-order CIC infinite null (-67 dB buzz elimination!), and TX_LO = f_tx - 192 kHz
+    //    places AD9363A TX LO leakage 192 kHz outside the HT's FM passband!
+    int use_low_if = (!f->sim_mode && f->version >= 0x00010100U && c->low_if_en) ? 1 : 0;
     if (!f->sim_mode) {
         char buf[64];
         asl_ad9361_ensure_1536k();
-        (void)asl_sysfs_write("in_voltage_rf_bandwidth", "200000");
-        (void)asl_sysfs_write("out_voltage_rf_bandwidth", "200000");
-        (void)asl_sysfs_write("out_altvoltage0_RX_LO_powerdown", "0");
+        const char* rf_bw = use_low_if ? "600000" : "200000";
+        (void)asl_sysfs_write("in_voltage_rf_bandwidth", rf_bw);
+        (void)asl_sysfs_write("out_voltage_rf_bandwidth", rf_bw);
+        if (!f->ptt_state) {
+            (void)asl_sysfs_write("out_altvoltage0_RX_LO_powerdown", "0");
+            f->rx_lo_pd_active = 0;
+        }
 
         double trim = 1.0 + (c->ppm_trim * 1e-6);
-        long long rx_hz = llround(c->rx_freq_mhz * 1e6 * trim);
-        long long tx_hz = llround(c->tx_freq_mhz * 1e6 * trim);
+        long long if_off_hz = use_low_if ? 192000LL : 0LL;
+        long long rx_hz = llround(c->rx_freq_mhz * 1e6 * trim) - if_off_hz;
+        long long tx_hz = llround(c->tx_freq_mhz * 1e6 * trim) - if_off_hz;
         snprintf(buf, sizeof(buf), "%lld", rx_hz);
         (void)asl_sysfs_write("out_altvoltage0_RX_LO_frequency", buf);
         snprintf(buf, sizeof(buf), "%lld", tx_hz);
@@ -328,6 +410,7 @@ static void allstar_fpga_apply_config(AllstarFpga* f, const AllstarConfig* c) {
     if (c->rx_port == 2) ctrl |= (1U << 15);
     if (c->tx_port == 2) ctrl |= (1U << 16);
     ctrl |= (cor_mode << 18);
+    if (use_low_if)      ctrl |= (1U << 20); // +/-192 kHz (Fs/8) Low-IF RX/TX mode!
     f->ctrl_shadow = ctrl;
 
     if (!f->regs) return;
@@ -339,7 +422,7 @@ static void allstar_fpga_apply_config(AllstarFpga* f, const AllstarConfig* c) {
     f->regs[ASL_REG_SQL_TH]       = (((uint32_t)c->rssi_close_th & 0xFFFFU) << 16) | ((uint32_t)c->rssi_open_th & 0xFFFFU);
     f->regs[ASL_REG_NOISE_TH]     = (((uint32_t)c->noise_close_th & 0xFFFFU) << 16) | ((uint32_t)c->noise_open_th & 0xFFFFU);
     f->regs[ASL_REG_RX_GAIN_DEV]  = (dev_gain << 16) | (rx_g_q8 & 0xFFFFU);
-    f->regs[ASL_REG_TX_IQ_SCALE]  = (pl_amp << 16) | 16384U;
+    f->regs[ASL_REG_TX_IQ_SCALE]  = (pl_amp << 16) | 24576U; // -2.5 dBFS TX IQ (+3.5 dB better carrier-to-LO-leak ratio!)
     f->regs[ASL_REG_CTCSS_COEFF]  = asl_ctcss_coeff_q15(c->rx_ctcss_hz > 50.0 ? c->rx_ctcss_hz : 100.0);
     f->regs[ASL_REG_CTCSS_TH]     = 5000U;
     f->regs[ASL_REG_TX_CTCSS_INC] = asl_dds_inc_48k(c->tx_ctcss_hz > 50.0 ? c->tx_ctcss_hz : 100.0);
@@ -350,6 +433,31 @@ static void allstar_fpga_apply_config(AllstarFpga* f, const AllstarConfig* c) {
     f->regs[ASL_REG_BEEP_INC]     = asl_dds_inc_48k((double)(c->courtesy_hz > 200 ? c->courtesy_hz : 880));
     f->regs[ASL_REG_CW_INC]       = asl_dds_inc_48k((double)(c->cw_hz > 200 ? c->cw_hz : 800));
     f->regs[ASL_REG_CTRL]         = ctrl;
+}
+
+// Self-healing AD9361 watchdog: if Maia SDR or an external IIO client retunes AD9361
+// sample rate or LO away from AllStar's 1.536 MSPS Low-IF config, restore automatically!
+static int allstar_fpga_check_and_heal(AllstarFpga* f, const AllstarConfig* c) {
+    if (!f || !c || f->sim_mode || f->ptt_state) return 0;
+    long long cur_fs = 0, cur_rx = 0, cur_tx = 0;
+    if (asl_sysfs_read_ll("in_voltage_sampling_frequency", &cur_fs) != 0) return 0;
+    int use_low_if = (f->version >= 0x00010100U && c->low_if_en) ? 1 : 0;
+    double trim = 1.0 + (c->ppm_trim * 1e-6);
+    long long if_off_hz = use_low_if ? 192000LL : 0LL;
+    long long exp_rx = llround(c->rx_freq_mhz * 1e6 * trim) - if_off_hz;
+    long long exp_tx = llround(c->tx_freq_mhz * 1e6 * trim) - if_off_hz;
+    int ok_rx = (asl_sysfs_read_ll("out_altvoltage0_RX_LO_frequency", &cur_rx) == 0);
+    int ok_tx = (asl_sysfs_read_ll("out_altvoltage1_TX_LO_frequency", &cur_tx) == 0);
+    int bad_fs = (llabs(cur_fs - 1536000LL) > 1000LL);
+    int bad_rx = (ok_rx && llabs(cur_rx - exp_rx) > 2000LL);
+    int bad_tx = (ok_tx && llabs(cur_tx - exp_tx) > 2000LL);
+    if (!bad_fs && !bad_rx && !bad_tx) return 0;
+    fprintf(stderr, "allstar: AD9361 retuned externally (fs=%lld rx=%lld tx=%lld) -> restoring AllStar RF config\n",
+            cur_fs, cur_rx, cur_tx);
+    asl_vctcxo_ensure_centered();
+    asl_ad9361_enable_dac_fifo();
+    allstar_fpga_apply_config(f, c);
+    return 1;
 }
 
 static void allstar_fpga_set_ptt(AllstarFpga* f, const AllstarConfig* c, int ptt_on) {
@@ -367,9 +475,8 @@ static void allstar_fpga_set_ptt(AllstarFpga* f, const AllstarConfig* c, int ptt
             if (db < -89.75) db = -89.75;
             if (db > 0.0)    db = 0.0;
             snprintf(att, sizeof(att), "%.2f", db);
-            // Wake TX LO & set RF attenuation BEFORE asserting FPGA PTT so TX FIFO
-            // never drains or underruns during AD9363A SPI / PLL lock settling!
-            (void)asl_sysfs_write("out_altvoltage1_TX_LO_powerdown", "0");
+            // Mute unused TX port & set attenuation BEFORE waking TX LO so there is zero
+            // transient RF blip on TX1/TX2, then wait 12 ms for PLL lock settling!
             if (c->tx_port == 2) {
                 (void)asl_sysfs_write("out_voltage0_hardwaregain", "-89.75");
                 (void)asl_sysfs_write("out_voltage1_hardwaregain", att);
@@ -377,6 +484,13 @@ static void allstar_fpga_set_ptt(AllstarFpga* f, const AllstarConfig* c, int ptt
                 (void)asl_sysfs_write("out_voltage1_hardwaregain", "-89.75");
                 (void)asl_sysfs_write("out_voltage0_hardwaregain", att);
             }
+            // On simplex / narrow-split channels (<500 kHz), power down RX_LO before waking TX_LO
+            // so the two AD9363A 7 GHz VCOs cannot injection-pull each other on the same die!
+            if (c->simplex_rx_lo_pd && fabs(c->rx_freq_mhz - c->tx_freq_mhz) < 0.5) {
+                (void)asl_sysfs_write("out_altvoltage0_RX_LO_powerdown", "1");
+                f->rx_lo_pd_active = 1;
+            }
+            (void)asl_sysfs_write("out_altvoltage1_TX_LO_powerdown", "0");
             usleep(12000); // 12 ms PLL lock settling before carrier/audio starts
         }
         f->ctrl_shadow |= (1U << 1);
@@ -390,6 +504,11 @@ static void allstar_fpga_set_ptt(AllstarFpga* f, const AllstarConfig* c, int ptt
                 usleep(165000);
             }
             allstar_rf_mute();
+            if (f->rx_lo_pd_active) {
+                (void)asl_sysfs_write("out_altvoltage0_RX_LO_powerdown", "0");
+                f->rx_lo_pd_active = 0;
+                usleep(8000); // 8 ms RX PLL relock settling
+            }
         }
     }
 }

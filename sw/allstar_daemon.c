@@ -76,13 +76,67 @@ typedef struct {
     uint32_t        last_tx_audio_ms;
     time_t          last_cw_id_ts;
     int             prev_cor;
+    int             prev_sql;
+    uint32_t        sql_open_since_ms;
     int             courtesy_pending;
     uint32_t        courtesy_due_ms;
+    int             beep_fire_pending;
+    uint32_t        beep_fire_due_ms;
+    int             cw_fire_pending;
+    uint32_t        cw_fire_due_ms;
+    char            cw_fire_text[32];
     uint32_t        parrot_due_ms;
     uint32_t        tx_hold_until_ms;
     uint32_t        rx_blank_until_ms;
+    uint32_t        net_jbuf_first_ms;
+    int             test_carrier_active;
+    time_t          test_carrier_start_ts;
+    time_t          last_rf_heal_check_ts;
+    // Live RX->NET audio telemetry accumulator per keyup
+    int             net_tx_frames;
+    double          net_tx_sum_sq;
+    int             net_tx_peak;
+    double          net_tx_max_dev;
+    // Live AllStar audio VU meter envelopes (0.0..1.0 normalized amplitude)
+    double          net_rx_vu_env;
+    uint32_t        net_rx_vu_ms;
+    double          net_tx_vu_env;
+    uint32_t        net_tx_vu_ms;
     char            status_msg[128];
 } AllstarDaemon;
+
+static void asl_vu_update(double* env, uint32_t* last_ms, const int16_t* pcm, int n, uint32_t now_ms) {
+    if (!env || !pcm || n <= 0) return;
+    double sum_sq = 0.0;
+    int pk = 0;
+    for (int i = 0; i < n; ++i) {
+        int v = pcm[i];
+        int av = v < 0 ? -v : v;
+        if (av > pk) pk = av;
+        sum_sq += (double)v * (double)v;
+    }
+    double rms = sqrt(sum_sq / (double)n) / 32768.0;
+    double pkn = (double)pk / 32768.0;
+    double lvl = rms * 0.70 + pkn * 0.30;
+    if (lvl > 1.0) lvl = 1.0;
+    if (lvl > *env) *env = lvl;
+    else *env = (*env) * 0.75 + lvl * 0.25;
+    if (last_ms) *last_ms = now_ms;
+}
+
+static double asl_vu_to_dbfs(double env, uint32_t last_ms, uint32_t now_ms) {
+    uint32_t age = now_ms - last_ms;
+    if (age >= 600U || env <= 0.001) return -60.0;
+    if (age > 120U) {
+        double decay = 1.0 - (double)(age - 120U) / 480.0;
+        if (decay <= 0.0) return -60.0;
+        env *= decay;
+    }
+    double db = 20.0 * log10(env > 1e-6 ? env : 1e-6);
+    if (db < -60.0) db = -60.0;
+    if (db > 0.0) db = 0.0;
+    return db;
+}
 
 static volatile sig_atomic_t g_stop = 0;
 static AllstarDaemon g_asl;
@@ -365,8 +419,22 @@ static void* allstar_dsp_thread(void* arg) {
 
         // 1. Poll FPGA telemetry & network sockets
         allstar_fpga_read_status(&d->fpga, &d->hw_st);
+        if (d->hw_st.sql_open && !d->prev_sql) {
+            d->sql_open_since_ms = now_ms;
+        }
+        d->prev_sql = d->hw_st.sql_open;
         allstar_net_try_register(&d->net, &d->cfg);
         allstar_net_poll(&d->net, &d->cfg);
+
+        // 1b. Every 2 s when idle, verify AD9361 wasn't retuned externally (e.g. Maia SDR)
+        if (!d->fpga.sim_mode && !d->fpga.ptt_state && (now - d->last_rf_heal_check_ts) >= 2) {
+            d->last_rf_heal_check_ts = now;
+            if (allstar_fpga_check_and_heal(&d->fpga, &d->cfg)) {
+                snprintf(d->status_msg, sizeof(d->status_msg),
+                         "Auto-restored AD9361 RF config (%.4f MHz) after external retune",
+                         d->cfg.rx_freq_mhz);
+            }
+        }
 
         // Half-duplex simplex RX blanking: while we are transmitting (plus 300 ms post-PTT
         // decay), ignore our own TX->RX RF leakage so we never echo our own TX to AllStar,
@@ -407,26 +475,39 @@ static void* allstar_dsp_thread(void* arg) {
 
         // 3. Drain FPGA RX Audio FIFO -> precision 8 kSPS biquad DSP -> AllStar/EchoLink or Parrot
         int got = allstar_fpga_pop_rx_audio(&d->fpga, rx_pcm + rx_accum, 160 - rx_accum);
-        if (eff_cor && got > 0) {
-            allstar_audio_dsp_rx(&d->adsp, rx_pcm + rx_accum, got, d->cfg.hpf_en, d->cfg.deemph_en);
-            if (d->parrot_armed) {
-                d->parrot_armed = 0;
-                d->parrot_recording = 1;
-                d->parrot_len = 0;
+        if (eff_cor) {
+            if ((uint32_t)(now_ms - d->sql_open_since_ms) >= 350U && d->hw_st.peak_dev_khz > d->net_tx_max_dev) {
+                d->net_tx_max_dev = d->hw_st.peak_dev_khz;
             }
-            if (d->parrot_recording && d->parrot_buf) {
-                int space = ASL_PARROT_MAX_SMP - d->parrot_len;
-                int cp = (got < space) ? got : space;
-                if (cp > 0) {
-                    memcpy(d->parrot_buf + d->parrot_len, rx_pcm + rx_accum, (size_t)cp * sizeof(int16_t));
-                    d->parrot_len += cp;
+            if (got > 0) {
+                allstar_audio_dsp_rx(&d->adsp, rx_pcm + rx_accum, got, d->cfg.hpf_en, d->cfg.deemph_en, d->cfg.rx_ctcss_hz);
+                if (d->parrot_armed) {
+                    d->parrot_armed = 0;
+                    d->parrot_recording = 1;
+                    d->parrot_len = 0;
                 }
-            } else {
-                rx_accum += got;
-                if (rx_accum >= 160) {
-                    asl_append_raw_pcm("ALLSTAR_DUMP_NET_TX", rx_pcm, 160);
-                    allstar_net_send_audio(&d->net, rx_pcm, 160);
-                    rx_accum = 0;
+                if (d->parrot_recording && d->parrot_buf) {
+                    int space = ASL_PARROT_MAX_SMP - d->parrot_len;
+                    int cp = (got < space) ? got : space;
+                    if (cp > 0) {
+                        memcpy(d->parrot_buf + d->parrot_len, rx_pcm + rx_accum, (size_t)cp * sizeof(int16_t));
+                        d->parrot_len += cp;
+                    }
+                } else {
+                    rx_accum += got;
+                    if (rx_accum >= 160) {
+                        for (int k = 0; k < 160; ++k) {
+                            int v = rx_pcm[k];
+                            int av = v < 0 ? -v : v;
+                            if (av > d->net_tx_peak) d->net_tx_peak = av;
+                            d->net_tx_sum_sq += (double)v * (double)v;
+                        }
+                        d->net_tx_frames++;
+                        asl_vu_update(&d->net_tx_vu_env, &d->net_tx_vu_ms, rx_pcm, 160, now_ms);
+                        asl_append_raw_pcm("ALLSTAR_DUMP_NET_TX", rx_pcm, 160);
+                        allstar_net_send_audio(&d->net, rx_pcm, 160);
+                        rx_accum = 0;
+                    }
                 }
             }
         } else {
@@ -437,6 +518,19 @@ static void* allstar_dsp_thread(void* arg) {
         // Detect HT unkey (COR falling edge, never triggered by our own TX!)
         if (!eff_cor && d->prev_cor) {
             allstar_net_set_local_key(&d->net, 0);
+            if (d->net_tx_frames > 0) {
+                double n_smp = (double)d->net_tx_frames * 160.0;
+                double rms = sqrt(d->net_tx_sum_sq / n_smp);
+                double rms_db = 20.0 * log10((rms + 1e-6) / 32768.0);
+                double pk_db  = 20.0 * log10(((double)d->net_tx_peak + 1e-6) / 32768.0);
+                fprintf(stderr, "allstar: RX->NET summary: %.2fs (%d frames) | RMS=%.1f dBFS Peak=%.1f dBFS | MaxDev=%.2f kHz\n",
+                        n_smp / 8000.0, d->net_tx_frames, rms_db, pk_db, d->net_tx_max_dev);
+                fflush(stderr);
+            }
+            d->net_tx_frames = 0;
+            d->net_tx_sum_sq = 0.0;
+            d->net_tx_peak   = 0;
+            d->net_tx_max_dev = 0.0;
         }
         if (!rx_blanked && d->prev_cor && !eff_cor) {
             if (d->parrot_recording && d->parrot_len > 1200) {
@@ -516,22 +610,45 @@ static void* allstar_dsp_thread(void* arg) {
             }
         } else if (!eff_cor) {
             // Simplex priority: only transmit remote network audio when local HT is not transmitting!
-            int got_tx = (tx_fill_room > 0) ? allstar_net_mix_rx_audio(&d->net, tx_pcm, tx_fill_room) : 0;
-            if (got_tx > 0) {
-                asl_append_raw_pcm("ALLSTAR_DUMP_NET_RX", tx_pcm, got_tx);
-                if (!d->fpga.ptt_state) {
-                    // Key TX LO first + 20 ms clean carrier lead-in so HT CTCSS opens cleanly!
-                    static const int16_t net_lead[160] = {0};
-                    allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
-                    allstar_fpga_push_tx_audio(&d->fpga, net_lead, 160, 1.0);
+            // Pre-buffer 60 ms (480 samples = 3 IAX2 packets) before keying PTT from idle so WAN
+            // packet jitter never underruns the FPGA TX FIFO mid-speech (fallback after 90 ms for short beeps).
+            int net_avail = allstar_net_rx_avail(&d->net);
+            int net_ready = 0;
+            if (d->fpga.ptt_state) {
+                net_ready = (net_avail > 0);
+                if (net_avail == 0) d->net_jbuf_first_ms = 0;
+            } else if (net_avail > 0) {
+                if (d->net_jbuf_first_ms == 0) d->net_jbuf_first_ms = now_ms;
+                if (net_avail >= 480 || (int32_t)(now_ms - d->net_jbuf_first_ms) >= 90) {
+                    net_ready = 1;
+                    d->net_jbuf_first_ms = 0;
                 }
-                int16_t tx_proc[384];
-                allstar_audio_dsp_tx(&d->adsp, tx_pcm, tx_proc, got_tx,
-                                     d->cfg.tx_audio_gain, d->cfg.hpf_en, d->cfg.preemph_en);
-                allstar_fpga_push_tx_audio(&d->fpga, tx_proc, got_tx, 1.0);
+            } else {
+                d->net_jbuf_first_ms = 0;
+            }
+
+            if (net_ready && tx_fill_room > 0) {
+                int lead = 0;
+                if (!d->fpga.ptt_state) {
+                    // Key TX LO first + up to 20 ms clean carrier lead-in (clamped so FIFO never overflows!)
+                    static const int16_t net_lead[160] = {0};
+                    lead = (tx_fill_room > 160) ? 160 : tx_fill_room;
+                    allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
+                    if (lead > 0) allstar_fpga_push_tx_audio(&d->fpga, net_lead, lead, 1.0);
+                }
+                int room_after = tx_fill_room - lead;
+                int got_tx = (room_after > 0) ? allstar_net_mix_rx_audio(&d->net, tx_pcm, room_after) : 0;
+                if (got_tx > 0) {
+                    asl_vu_update(&d->net_rx_vu_env, &d->net_rx_vu_ms, tx_pcm, got_tx, now_ms);
+                    asl_append_raw_pcm("ALLSTAR_DUMP_NET_RX", tx_pcm, got_tx);
+                    int16_t tx_proc[384];
+                    allstar_audio_dsp_tx(&d->adsp, tx_pcm, tx_proc, got_tx,
+                                         d->cfg.tx_audio_gain, d->cfg.hpf_en, d->cfg.preemph_en);
+                    allstar_fpga_push_tx_audio(&d->fpga, tx_proc, got_tx, 1.0);
+                }
                 want_tx = 1;
                 d->last_tx_audio_ms = now_ms;
-            } else if (d->fpga.ptt_state && d->hw_st.tx_fifo_lvl > 0) {
+            } else if (d->fpga.ptt_state && (d->hw_st.tx_fifo_lvl > 0 || net_avail > 0)) {
                 want_tx = 1;
                 d->last_tx_audio_ms = now_ms;
             } else if (!d->fpga.ptt_state) {
@@ -539,25 +656,72 @@ static void* allstar_dsp_thread(void* arg) {
             }
         }
 
-        // Courtesy tone trigger
+        // Courtesy tone trigger (with 240 ms pre-key lead-in from standby so HT squelch opens first!)
         if (d->courtesy_pending && !eff_cor && (int32_t)(now_ms - d->courtesy_due_ms) >= 0) {
+            int was_ptt = d->fpga.ptt_state;
             d->courtesy_pending = 0;
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
-            allstar_fpga_trigger_beep(&d->fpga, &d->cfg);
-            d->last_tx_audio_ms = now_ms;
-            d->tx_hold_until_ms = now_ms + 200;
+            uint32_t lead_ms = was_ptt ? 40U : 240U;
+            uint32_t bms = (uint32_t)(d->cfg.courtesy_ms >= 20 && d->cfg.courtesy_ms <= 1000 ? d->cfg.courtesy_ms : 90);
+            d->beep_fire_pending = 1;
+            d->beep_fire_due_ms  = now_ms + lead_ms;
+            d->last_tx_audio_ms  = now_ms;
+            d->tx_hold_until_ms  = now_ms + lead_ms + bms + 180U;
             want_tx = 1;
         }
+        if (d->beep_fire_pending) {
+            want_tx = 1;
+            d->last_tx_audio_ms = now_ms;
+            if ((int32_t)(now_ms - d->beep_fire_due_ms) >= 0) {
+                d->beep_fire_pending = 0;
+                allstar_fpga_trigger_beep(&d->fpga, &d->cfg);
+                uint32_t bms = (uint32_t)(d->cfg.courtesy_ms >= 20 && d->cfg.courtesy_ms <= 1000 ? d->cfg.courtesy_ms : 90);
+                if ((int32_t)(d->tx_hold_until_ms - (now_ms + bms + 160U)) < 0) {
+                    d->tx_hold_until_ms = now_ms + bms + 160U;
+                }
+            }
+        }
 
-        // Periodic FCC Part 97.119 CW Station ID
+        // Periodic FCC Part 97.119 CW Station ID (with 240 ms pre-key lead-in from standby)
         if (d->cfg.cw_id_en && d->cfg.cw_id_interval_sec >= 60 && !eff_cor &&
             (now - d->last_cw_id_ts) >= d->cfg.cw_id_interval_sec) {
+            int was_ptt = d->fpga.ptt_state;
             d->last_cw_id_ts = now;
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
-            allstar_fpga_trigger_cw(&d->fpga, &d->cfg, d->cfg.cw_id_text);
+            uint32_t lead_ms = was_ptt ? 40U : 240U;
+            d->cw_fire_pending = 1;
+            d->cw_fire_due_ms  = now_ms + lead_ms;
+            snprintf(d->cw_fire_text, sizeof(d->cw_fire_text), "%.31s", d->cfg.cw_id_text);
             d->last_tx_audio_ms = now_ms;
-            d->tx_hold_until_ms = now_ms + 250;
+            d->tx_hold_until_ms = now_ms + lead_ms + 300U;
             want_tx = 1;
+        }
+        if (d->cw_fire_pending) {
+            want_tx = 1;
+            d->last_tx_audio_ms = now_ms;
+            if ((int32_t)(now_ms - d->cw_fire_due_ms) >= 0) {
+                d->cw_fire_pending = 0;
+                allstar_fpga_trigger_cw(&d->fpga, &d->cfg, d->cw_fire_text);
+                if ((int32_t)(d->tx_hold_until_ms - (now_ms + 250U)) < 0) {
+                    d->tx_hold_until_ms = now_ms + 250U;
+                }
+            }
+        }
+
+        // Continuous Key-Up (Dead-Carrier bench/tuning mode) with hard 3-min (180s) TOT
+        if (d->test_carrier_active) {
+            int cap_tot = (d->cfg.tot_sec > 0 && d->cfg.tot_sec < 180) ? d->cfg.tot_sec : 180;
+            if (d->cfg.tx_inhibit) {
+                d->test_carrier_active = 0;
+                snprintf(d->status_msg, sizeof(d->status_msg), "Continuous Carrier stopped (TX Inhibited)");
+            } else if (d->test_carrier_start_ts > 0 && (now - d->test_carrier_start_ts) >= cap_tot) {
+                d->test_carrier_active = 0;
+                d->tot_tripped = 1;
+                snprintf(d->status_msg, sizeof(d->status_msg), "Continuous Carrier TOT (%ds) reached — unkeyed!", cap_tot);
+            } else {
+                want_tx = 1;
+                d->last_tx_audio_ms = now_ms;
+            }
         }
 
         // Keep PTT up while CW/beep busy, within initial CDC hold window, or within hang time
@@ -576,6 +740,7 @@ static void* allstar_dsp_thread(void* arg) {
             if (!d->fpga.ptt_state || d->tx_start_ts == 0) d->tx_start_ts = now;
             if (d->cfg.tot_sec > 0 && (now - d->tx_start_ts) >= d->cfg.tot_sec) {
                 d->tot_tripped = 1;
+                d->test_carrier_active = 0;
                 allstar_fpga_set_ptt(&d->fpga, &d->cfg, 0);
                 snprintf(d->status_msg, sizeof(d->status_msg), "TX Time-Out Timer (%ds) tripped — unkeyed!", d->cfg.tot_sec);
             } else {
@@ -685,16 +850,72 @@ static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
     allstar_json_esc(d->cfg.allstar_callsign, e_cs, sizeof(e_cs));
     allstar_json_esc(d->cfg.echolink_callsign, e_elcs, sizeof(e_elcs));
 
+    time_t now_st = time(NULL);
+    long tx_el = (d->fpga.ptt_state && d->tx_start_ts > 0 && now_st >= d->tx_start_ts) ? (long)(now_st - d->tx_start_ts) : 0L;
+    int eff_tot = (d->cfg.tot_sec > 0 && d->cfg.tot_sec < 180) ? d->cfg.tot_sec : 180;
+    // Determine active codec summary, network keying states & live AllStar audio VU levels
+    uint32_t active_fmt = 0;
+    int any_link = 0;
+    int any_established = 0;
+    int net_rx_keyed = 0;
+    int net_tx_keyed = 0;
+    char codec_warn_buf[160] = "";
+    for (int i = 0; i < ASL_MAX_PEERS; ++i) {
+        const AllstarPeer* p = &d->net.peers[i];
+        if (!p->active) continue;
+        any_link = 1;
+        if (p->established) any_established = 1;
+        if (p->remote_ptt || p->keyed) net_rx_keyed = 1;
+        if (p->local_keyed) net_tx_keyed = 1;
+        if (!active_fmt && asl_codec_is_supported(p->codec_fmt)) active_fmt = p->codec_fmt;
+        if (p->codec_warn[0] && !codec_warn_buf[0]) {
+            snprintf(codec_warn_buf, sizeof(codec_warn_buf), "%s", p->codec_warn);
+        }
+    }
+    if (!codec_warn_buf[0] && d->net.last_codec_warn[0]) {
+        snprintf(codec_warn_buf, sizeof(codec_warn_buf), "%s", d->net.last_codec_warn);
+    }
+    uint32_t now_ms_st = asl_now_ms();
+    double net_rx_dbfs = asl_vu_to_dbfs(d->net_rx_vu_env, d->net_rx_vu_ms, now_ms_st);
+    double net_tx_dbfs = asl_vu_to_dbfs(d->net_tx_vu_env, d->net_tx_vu_ms, now_ms_st);
+    double asl_audio_dbfs = -60.0;
+    const char* asl_audio_dir = "idle";
+    if (net_rx_dbfs > -58.0 && (net_rx_dbfs >= net_tx_dbfs || !d->hw_st.cor_active)) {
+        asl_audio_dbfs = net_rx_dbfs;
+        asl_audio_dir = "rx";
+    } else if (net_tx_dbfs > -58.0) {
+        asl_audio_dbfs = net_tx_dbfs;
+        asl_audio_dir = "tx";
+    }
+    const char* node_tx_src = "Idle";
+    if (d->hw_st.ptt_active) {
+        if (d->test_carrier_active) node_tx_src = "Test Carrier";
+        else if (d->parrot_playing) node_tx_src = "Parrot";
+        else if (d->hw_st.cw_busy || d->cw_fire_pending) node_tx_src = "CW ID";
+        else if (d->hw_st.beep_busy || d->beep_fire_pending) node_tx_src = "Roger Beep";
+        else if (net_rx_keyed || net_rx_dbfs > -58.0) node_tx_src = "AllStar Audio";
+        else node_tx_src = "Hang Tail";
+    }
+    char e_cwarn[256], e_lalert[320];
+    allstar_json_esc(codec_warn_buf, e_cwarn, sizeof(e_cwarn));
+    allstar_json_esc(d->net.last_link_alert, e_lalert, sizeof(e_lalert));
+    const char* active_codec_str = active_fmt ? asl_codec_name(active_fmt) : (any_established ? "UNDETECTED" : (any_link ? "CONNECTING" : "IDLE"));
     size_t pos = 0;
     pos += (size_t)snprintf(out + pos, (pos < sz) ? (sz - pos) : 0,
         "{\"ok\":true,\"sim_mode\":%s,\"fpga_version\":\"0x%08X\","
         "\"rx_freq_mhz\":%.6f,\"tx_freq_mhz\":%.6f,\"bw_khz\":%.1f,"
         "\"tx_port\":%d,\"rx_port\":%d,\"tx_inhibit\":%s,"
-        "\"ptt_active\":%s,\"cor_active\":%s,\"sql_open\":%s,"
+        "\"ptt_active\":%s,\"node_tx_keyed\":%s,\"node_tx_source\":\"%s\","
+        "\"net_rx_keyed\":%s,\"net_tx_keyed\":%s,"
+        "\"allstar_rx_dbfs\":%.1f,\"allstar_tx_dbfs\":%.1f,"
+        "\"allstar_audio_dbfs\":%.1f,\"allstar_audio_dir\":\"%s\","
+        "\"cor_active\":%s,\"sql_open\":%s,"
         "\"ctcss_lock\":%s,\"dcs_lock\":%s,\"dtmf_active\":%s,"
         "\"cw_busy\":%s,\"beep_busy\":%s,\"tot_tripped\":%s,\"parrot_armed\":%s,"
+        "\"test_carrier_active\":%s,\"tx_elapsed_s\":%ld,\"tot_sec\":%d,"
         "\"rssi_raw\":%u,\"rssi_dbm\":%.1f,\"noise_raw\":%u,\"peak_dev_khz\":%.2f,"
         "\"rx_fifo\":%d,\"tx_fifo\":%d,\"tx_underruns\":%u,"
+        "\"active_codec\":\"%s\",\"active_codec_kbps\":%d,\"codec_warning\":\"%s\",\"link_alert\":\"%s\","
         "\"allstar_enabled\":%s,\"allstar_node\":\"%s\",\"allstar_callsign\":\"%s\","
         "\"allstar_registered\":%s,\"allstar_reg_status\":\"%s\","
         "\"echolink_enabled\":%s,\"echolink_callsign\":\"%s\","
@@ -703,14 +924,21 @@ static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
         d->fpga.sim_mode ? "true" : "false", d->fpga.version,
         d->cfg.rx_freq_mhz, d->cfg.tx_freq_mhz, d->cfg.bw_narrow ? 12.5 : 25.0,
         d->cfg.tx_port, d->cfg.rx_port, d->cfg.tx_inhibit ? "true" : "false",
-        d->hw_st.ptt_active ? "true" : "false", d->hw_st.cor_active ? "true" : "false",
+        d->hw_st.ptt_active ? "true" : "false", d->hw_st.ptt_active ? "true" : "false", node_tx_src,
+        net_rx_keyed ? "true" : "false", net_tx_keyed ? "true" : "false",
+        net_rx_dbfs, net_tx_dbfs,
+        asl_audio_dbfs, asl_audio_dir,
+        d->hw_st.cor_active ? "true" : "false",
         d->hw_st.sql_open ? "true" : "false", d->hw_st.ctcss_lock ? "true" : "false",
         d->hw_st.dcs_lock ? "true" : "false", d->hw_st.dtmf_active ? "true" : "false",
         d->hw_st.cw_busy ? "true" : "false", d->hw_st.beep_busy ? "true" : "false",
         d->tot_tripped ? "true" : "false", (d->parrot_armed || d->parrot_recording) ? "true" : "false",
+        d->test_carrier_active ? "true" : "false", tx_el, eff_tot,
         d->hw_st.rssi_raw, d->hw_st.rssi_dbm, d->hw_st.noise_raw,
-        (d->hw_st.sql_open || d->hw_st.ptt_active) ? d->hw_st.peak_dev_khz : 0.0,
+        (d->hw_st.sql_open && (!d->hw_st.ptt_active || fabs(d->cfg.rx_freq_mhz - d->cfg.tx_freq_mhz) >= 0.5) &&
+         (uint32_t)(now_ms_st - d->sql_open_since_ms) >= 350U) ? d->hw_st.peak_dev_khz : 0.0,
         d->hw_st.rx_fifo_lvl, d->hw_st.tx_fifo_lvl, d->hw_st.tx_underruns,
+        active_codec_str, asl_codec_kbps(active_fmt), e_cwarn, e_lalert,
         d->cfg.allstar_enabled ? "true" : "false", e_node, e_cs,
         d->net.iax_registered ? "true" : "false", e_iax,
         d->cfg.echolink_enabled ? "true" : "false", e_elcs,
@@ -722,16 +950,24 @@ static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
     for (int i = 0; i < ASL_MAX_PEERS; ++i) {
         const AllstarPeer* p = &d->net.peers[i];
         if (!p->active) continue;
-        char ln[48], ll[96];
+        char ln[48], ll[96], lw[192];
         allstar_json_esc(p->node, ln, sizeof(ln));
         allstar_json_esc(p->label, ll, sizeof(ll));
+        allstar_json_esc(p->codec_warn, lw, sizeof(lw));
+        int cok = asl_codec_is_supported(p->codec_fmt);
+        const char* cname = cok ? asl_codec_name(p->codec_fmt)
+                                : (!p->established ? "CONNECTING"
+                                   : (p->codec_mismatch ? "UNSUPPORTED" : "DETECTING"));
         pos += (size_t)snprintf(out + pos, (pos < sz) ? (sz - pos) : 0,
             "%s{\"network\":\"%s\",\"node\":\"%s\",\"label\":\"%s\","
-            "\"mode\":\"%s\",\"keyed\":%s,\"elapsed_s\":%ld}",
+            "\"mode\":\"%s\",\"established\":%s,\"keyed\":%s,\"elapsed_s\":%ld,"
+            "\"codec\":\"%s\",\"codec_kbps\":%d,\"codec_ok\":%s,\"codec_warn\":\"%s\"}",
             lcnt++ ? "," : "",
             p->network == PEER_NET_ECHOLINK ? "echolink" : "allstar",
             ln, ll, p->monitor_only ? "monitor" : "transceive",
-            p->keyed ? "true" : "false", (long)(now - p->connected_at));
+            p->established ? "true" : "false",
+            p->keyed ? "true" : "false", (long)(now - p->connected_at),
+            cname, asl_codec_kbps(p->codec_fmt), cok ? "true" : "false", lw);
     }
 
     pos += (size_t)snprintf(out + pos, (pos < sz) ? (sz - pos) : 0, "],\"dtmf_log\":[");
@@ -828,6 +1064,8 @@ static void handle_http_client(int cfd) {
         (void)asl_jstr(body, "rx_gain_mode", next.rx_gain_mode, sizeof(next.rx_gain_mode));
         (void)asl_jint(body, "rx_gain_db", &next.rx_gain_db);
         (void)asl_jdouble(body, "ppm_trim", &next.ppm_trim);
+        (void)asl_jbool(body, "low_if_en", &next.low_if_en);
+        (void)asl_jbool(body, "simplex_rx_lo_pd", &next.simplex_rx_lo_pd);
         (void)asl_jbool(body, "tx_inhibit", &next.tx_inhibit);
         (void)asl_jbool(body, "bench_allow_oob", &next.bench_allow_oob);
         (void)asl_jstr(body, "sql_mode", next.sql_mode, sizeof(next.sql_mode));
@@ -858,6 +1096,7 @@ static void handle_http_client(int cfd) {
         (void)asl_jint(body, "cw_hz", &next.cw_hz);
 
         (void)asl_jbool(body, "allstar_enabled", &next.allstar_enabled);
+        (void)asl_jbool(body, "allstar_allow_inbound", &next.allstar_allow_inbound);
         (void)asl_jstr(body, "allstar_node", next.allstar_node, sizeof(next.allstar_node));
         (void)asl_jstr(body, "allstar_callsign", next.allstar_callsign, sizeof(next.allstar_callsign));
         (void)asl_jint(body, "allstar_iax_port", &next.allstar_iax_port);
@@ -966,20 +1205,71 @@ static void handle_http_client(int cfd) {
         if (j) { build_status_json(&g_asl, j, 16384); send_http_json(cfd, 200, "OK", j); free(j); }
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/cw_id") == 0) {
         pthread_mutex_lock(&g_asl.lock);
+        uint32_t now_ms = asl_now_ms();
+        int was_ptt = g_asl.fpga.ptt_state;
+        uint32_t lead_ms = was_ptt ? 40U : 240U;
         allstar_fpga_set_ptt(&g_asl.fpga, &g_asl.cfg, 1);
-        allstar_fpga_trigger_cw(&g_asl.fpga, &g_asl.cfg, g_asl.cfg.cw_id_text);
-        g_asl.last_tx_audio_ms = asl_now_ms();
+        g_asl.cw_fire_pending = 1;
+        g_asl.cw_fire_due_ms  = now_ms + lead_ms;
+        snprintf(g_asl.cw_fire_text, sizeof(g_asl.cw_fire_text), "%.31s", g_asl.cfg.cw_id_text);
+        g_asl.last_tx_audio_ms = now_ms;
+        g_asl.tx_hold_until_ms = now_ms + lead_ms + 300U;
         snprintf(g_asl.status_msg, sizeof(g_asl.status_msg), "Sent Hardware CW ID: %s", g_asl.cfg.cw_id_text);
         pthread_mutex_unlock(&g_asl.lock);
         send_http_json(cfd, 200, "OK", "{\"ok\":true}");
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/test_tone") == 0) {
         pthread_mutex_lock(&g_asl.lock);
+        uint32_t now_ms = asl_now_ms();
+        int was_ptt = g_asl.fpga.ptt_state;
+        uint32_t lead_ms = was_ptt ? 40U : 240U;
+        uint32_t bms = (uint32_t)(g_asl.cfg.courtesy_ms >= 20 && g_asl.cfg.courtesy_ms <= 1000 ? g_asl.cfg.courtesy_ms : 90);
         allstar_fpga_set_ptt(&g_asl.fpga, &g_asl.cfg, 1);
-        allstar_fpga_trigger_beep(&g_asl.fpga, &g_asl.cfg);
-        g_asl.last_tx_audio_ms = asl_now_ms();
+        g_asl.beep_fire_pending = 1;
+        g_asl.beep_fire_due_ms  = now_ms + lead_ms;
+        g_asl.last_tx_audio_ms  = now_ms;
+        g_asl.tx_hold_until_ms  = now_ms + lead_ms + bms + 180U;
         snprintf(g_asl.status_msg, sizeof(g_asl.status_msg), "Sent Courtesy Test Tone (%d Hz)", g_asl.cfg.courtesy_hz);
         pthread_mutex_unlock(&g_asl.lock);
         send_http_json(cfd, 200, "OK", "{\"ok\":true}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/test_carrier") == 0) {
+        int want = -1;
+        (void)asl_jbool(body, "active", &want);
+        char err[128] = "";
+        pthread_mutex_lock(&g_asl.lock);
+        if (want < 0) want = g_asl.test_carrier_active ? 0 : 1;
+        if (want) {
+            if (g_asl.cfg.tx_inhibit) {
+                snprintf(err, sizeof(err), "TX is currently inhibited");
+            } else if (!g_asl.cfg.bench_allow_oob && !allstar_freq_is_amateur_tx(g_asl.cfg.tx_freq_mhz)) {
+                snprintf(err, sizeof(err), "TX frequency %.4f MHz is outside amateur bands", g_asl.cfg.tx_freq_mhz);
+            } else {
+                g_asl.tot_tripped = 0;
+                g_asl.test_carrier_active = 1;
+                g_asl.test_carrier_start_ts = time(NULL);
+                g_asl.tx_start_ts = g_asl.test_carrier_start_ts;
+                g_asl.last_tx_audio_ms = asl_now_ms();
+                int cap_tot = (g_asl.cfg.tot_sec > 0 && g_asl.cfg.tot_sec < 180) ? g_asl.cfg.tot_sec : 180;
+                allstar_fpga_set_ptt(&g_asl.fpga, &g_asl.cfg, 1);
+                snprintf(g_asl.status_msg, sizeof(g_asl.status_msg),
+                         "Continuous Carrier TX ON (TX%d · %ds TOT)", g_asl.cfg.tx_port, cap_tot);
+            }
+        } else {
+            g_asl.test_carrier_active = 0;
+            g_asl.test_carrier_start_ts = 0;
+            g_asl.last_tx_audio_ms = 0;
+            allstar_fpga_set_ptt(&g_asl.fpga, &g_asl.cfg, 0);
+            snprintf(g_asl.status_msg, sizeof(g_asl.status_msg), "Continuous Carrier unkeyed");
+        }
+        pthread_mutex_unlock(&g_asl.lock);
+        if (err[0]) {
+            char e[192], resp[256];
+            allstar_json_esc(err, e, sizeof(e));
+            snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", e);
+            send_http_json(cfd, 400, "Bad Request", resp);
+        } else {
+            char* j = (char*)malloc(16384);
+            if (j) { build_status_json(&g_asl, j, 16384); send_http_json(cfd, 200, "OK", j); free(j); }
+        }
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/allstar/wifi") == 0) {
         char j[512];
         build_wifi_json(j, sizeof(j));

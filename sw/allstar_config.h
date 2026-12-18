@@ -69,6 +69,8 @@ typedef struct {
     char   rx_gain_mode[24];   // "slow_attack" or "manual"
     int    rx_gain_db;         // 0..71 dB (manual mode)
     double ppm_trim;           // -25..+25 ppm fine trim
+    int    low_if_en;          // 1 = +/-192 kHz (Fs/8) Low-IF on FPGA v1.1+, 0 = Zero-IF
+    int    simplex_rx_lo_pd;   // 1 = power down RX_LO during simplex TX (kills AD9363A dual-VCO pulling!)
     int    tx_inhibit;         // Safety RF TX inhibit switch
     int    bench_allow_oob;    // 0 = strict amateur band TX lockout
 
@@ -102,6 +104,7 @@ typedef struct {
 
     // AllStarLink Node Identity & Credentials (password encrypted on disk!)
     int    allstar_enabled;
+    int    allstar_allow_inbound; // 1 = accept inbound IAX2 NEW calls from remote AllStar nodes
     char   allstar_node[24];
     char   allstar_callsign[24];
     char   allstar_password[128];
@@ -354,8 +357,8 @@ static int asl_jbool(const char* src, const char* key, int* out) {
 
 static void allstar_config_defaults(AllstarConfig* c) {
     memset(c, 0, sizeof(*c));
-    c->rx_freq_mhz        = 446.100;   // Clean 70cm SHARI simplex default
-    c->tx_freq_mhz        = 446.100;
+    c->rx_freq_mhz        = 430.4125;  // WWARA 70cm low-power simplex hotspot default
+    c->tx_freq_mhz        = 430.4125;
     c->bw_narrow          = 0;         // 25 kHz standard amateur FM (+/-5 kHz)
     c->tx_port            = 1;
     c->rx_port            = 1;
@@ -363,6 +366,8 @@ static void allstar_config_defaults(AllstarConfig* c) {
     snprintf(c->rx_gain_mode, sizeof(c->rx_gain_mode), "slow_attack");
     c->rx_gain_db         = 40;
     c->ppm_trim           = 0.0;
+    c->low_if_en          = 1;         // +/-192 kHz Low-IF default on FPGA v1.1+
+    c->simplex_rx_lo_pd   = 1;         // Power down RX_LO during simplex TX (eliminates VCO pulling!)
     c->tx_inhibit         = 0;
     c->bench_allow_oob    = 0;
 
@@ -393,8 +398,9 @@ static void allstar_config_defaults(AllstarConfig* c) {
     c->cw_wpm             = 20;
     c->cw_hz              = 800;
 
-    c->allstar_enabled    = 0;
-    c->allstar_iax_port   = 4569;
+    c->allstar_enabled       = 0;
+    c->allstar_allow_inbound = 1;
+    c->allstar_iax_port      = 4569;
     snprintf(c->allstar_reg_server, sizeof(c->allstar_reg_server), "register.allstarlink.org");
 
     c->echolink_enabled   = 0;
@@ -428,35 +434,40 @@ static void allstar_config_defaults(AllstarConfig* c) {
     c->macros[2].enabled = 1;
 
     snprintf(c->macros[3].code, sizeof(c->macros[3].code), "*54");
-    snprintf(c->macros[3].label, sizeof(c->macros[3].label), "Switch to 2m Simplex Preset");
+    snprintf(c->macros[3].label, sizeof(c->macros[3].label), "Switch to WWARA 1.25m SNP 1");
     snprintf(c->macros[3].action, sizeof(c->macros[3].action), "switch_preset");
     snprintf(c->macros[3].target, sizeof(c->macros[3].target), "1");
     c->macros[3].enabled = 1;
 
-    // Seed 2m + 70cm SHARI simplex presets
+    // Seed official WWARA 2m & 1.25m SNP frequency pairs (calling & voice simplex omitted)
     c->preset_cnt = 2;
-    snprintf(c->presets[0].label, sizeof(c->presets[0].label), "70cm Simplex (446.100 PL 100)");
-    c->presets[0].rx_freq_mhz = 446.100;
-    c->presets[0].tx_freq_mhz = 446.100;
+    snprintf(c->presets[0].label, sizeof(c->presets[0].label), "WWARA 2m SNP (144.690/145.290)");
+    c->presets[0].rx_freq_mhz = 144.690;
+    c->presets[0].tx_freq_mhz = 145.290;
     c->presets[0].rx_ctcss_hz = 100.0;
     c->presets[0].tx_ctcss_hz = 100.0;
     c->presets[0].bw_narrow   = 0;
     snprintf(c->presets[0].sql_mode, sizeof(c->presets[0].sql_mode), "ctcss");
 
-    snprintf(c->presets[1].label, sizeof(c->presets[1].label), "2m Simplex (146.580 PL 100)");
-    c->presets[1].rx_freq_mhz = 146.580;
-    c->presets[1].tx_freq_mhz = 146.580;
+    snprintf(c->presets[1].label, sizeof(c->presets[1].label), "WWARA 1.25m SNP 1 (222.400/224.000)");
+    c->presets[1].rx_freq_mhz = 222.400;
+    c->presets[1].tx_freq_mhz = 224.000;
     c->presets[1].rx_ctcss_hz = 100.0;
     c->presets[1].tx_ctcss_hz = 100.0;
     c->presets[1].bw_narrow   = 0;
     snprintf(c->presets[1].sql_mode, sizeof(c->presets[1].sql_mode), "ctcss");
 
-    // Seed EchoLink test server (*9999) + AllStar Parrot example favorite
-    c->fav_cnt = 1;
-    snprintf(c->favorites[0].label, sizeof(c->favorites[0].label), "EchoLink *ECHOTEST*");
-    snprintf(c->favorites[0].network, sizeof(c->favorites[0].network), "echolink");
-    snprintf(c->favorites[0].node, sizeof(c->favorites[0].node), "9999");
+    // Seed AllStar Parrot (55553) as Favorite #1 + EchoLink *ECHOTEST* (*9999)
+    c->fav_cnt = 2;
+    snprintf(c->favorites[0].label, sizeof(c->favorites[0].label), "AllStar Parrot (55553)");
+    snprintf(c->favorites[0].network, sizeof(c->favorites[0].network), "allstar");
+    snprintf(c->favorites[0].node, sizeof(c->favorites[0].node), "55553");
     snprintf(c->favorites[0].mode, sizeof(c->favorites[0].mode), "transceive");
+
+    snprintf(c->favorites[1].label, sizeof(c->favorites[1].label), "EchoLink *ECHOTEST*");
+    snprintf(c->favorites[1].network, sizeof(c->favorites[1].network), "echolink");
+    snprintf(c->favorites[1].node, sizeof(c->favorites[1].node), "9999");
+    snprintf(c->favorites[1].mode, sizeof(c->favorites[1].mode), "transceive");
 }
 
 static int allstar_config_save(const AllstarConfig* c) {
@@ -502,6 +513,8 @@ static int allstar_config_save(const AllstarConfig* c) {
         "  \"rx_gain_mode\": \"%s\",\n"
         "  \"rx_gain_db\": %d,\n"
         "  \"ppm_trim\": %.2f,\n"
+        "  \"low_if_en\": %s,\n"
+        "  \"simplex_rx_lo_pd\": %s,\n"
         "  \"tx_inhibit\": %s,\n"
         "  \"bench_allow_oob\": %s,\n"
         "  \"sql_mode\": \"%s\",\n"
@@ -531,6 +544,7 @@ static int allstar_config_save(const AllstarConfig* c) {
         "  \"cw_wpm\": %d,\n"
         "  \"cw_hz\": %d,\n"
         "  \"allstar_enabled\": %s,\n"
+        "  \"allstar_allow_inbound\": %s,\n"
         "  \"allstar_node\": \"%s\",\n"
         "  \"allstar_callsign\": \"%s\",\n"
         "  \"allstar_password_enc\": \"%s\",\n"
@@ -553,6 +567,7 @@ static int allstar_config_save(const AllstarConfig* c) {
         "  \"dtmf_pin_enc\": \"%s\",\n",
         c->rx_freq_mhz, c->tx_freq_mhz, c->bw_narrow ? "true" : "false",
         c->tx_port, c->rx_port, c->tx_atten_db, e1, c->rx_gain_db, c->ppm_trim,
+        c->low_if_en ? "true" : "false", c->simplex_rx_lo_pd ? "true" : "false",
         c->tx_inhibit ? "true" : "false", c->bench_allow_oob ? "true" : "false",
         e2, c->rssi_open_th, c->rssi_close_th, c->noise_open_th, c->noise_close_th,
         c->rx_ctcss_hz, c->tx_ctcss_hz, c->rx_dcs_code, c->tx_dcs_code,
@@ -561,7 +576,7 @@ static int allstar_config_save(const AllstarConfig* c) {
         c->rx_audio_gain, c->tx_audio_gain, c->tot_sec, c->hang_ms,
         c->courtesy_en ? "true" : "false", c->courtesy_hz, c->courtesy_ms,
         c->cw_id_en ? "true" : "false", e3, c->cw_id_interval_sec, c->cw_wpm, c->cw_hz,
-        c->allstar_enabled ? "true" : "false", e4, e5, asl_pw_enc, c->allstar_iax_port, e6,
+        c->allstar_enabled ? "true" : "false", c->allstar_allow_inbound ? "true" : "false", e4, e5, asl_pw_enc, c->allstar_iax_port, e6,
         c->echolink_enabled ? "true" : "false", e7, e8, el_pw_enc, e9, e10, c->echolink_max_stns,
         c->dtmf_en ? "true" : "false", c->dtmf_mute_audio ? "true" : "false",
         c->dtmf_allow_connect ? "true" : "false", c->dtmf_allow_disconnect ? "true" : "false",
@@ -737,6 +752,8 @@ static void allstar_config_load(AllstarConfig* c) {
     (void)asl_jstr(buf, "rx_gain_mode", c->rx_gain_mode, sizeof(c->rx_gain_mode));
     (void)asl_jint(buf, "rx_gain_db", &c->rx_gain_db);
     (void)asl_jdouble(buf, "ppm_trim", &c->ppm_trim);
+    (void)asl_jbool(buf, "low_if_en", &c->low_if_en);
+    (void)asl_jbool(buf, "simplex_rx_lo_pd", &c->simplex_rx_lo_pd);
     (void)asl_jbool(buf, "tx_inhibit", &c->tx_inhibit);
     (void)asl_jbool(buf, "bench_allow_oob", &c->bench_allow_oob);
     (void)asl_jstr(buf, "sql_mode", c->sql_mode, sizeof(c->sql_mode));
@@ -767,6 +784,7 @@ static void allstar_config_load(AllstarConfig* c) {
     (void)asl_jint(buf, "cw_hz", &c->cw_hz);
 
     (void)asl_jbool(buf, "allstar_enabled", &c->allstar_enabled);
+    (void)asl_jbool(buf, "allstar_allow_inbound", &c->allstar_allow_inbound);
     (void)asl_jstr(buf, "allstar_node", c->allstar_node, sizeof(c->allstar_node));
     (void)asl_jstr(buf, "allstar_callsign", c->allstar_callsign, sizeof(c->allstar_callsign));
     (void)asl_jint(buf, "allstar_iax_port", &c->allstar_iax_port);
@@ -825,6 +843,7 @@ static void allstar_config_to_safe_json(const AllstarConfig* c, char* out, size_
         "\"rx_freq_mhz\":%.6f,\"tx_freq_mhz\":%.6f,\"bw_narrow\":%s,"
         "\"tx_port\":%d,\"rx_port\":%d,\"tx_atten_db\":%.2f,"
         "\"rx_gain_mode\":\"%s\",\"rx_gain_db\":%d,\"ppm_trim\":%.2f,"
+        "\"low_if_en\":%s,\"simplex_rx_lo_pd\":%s,"
         "\"tx_inhibit\":%s,\"bench_allow_oob\":%s,"
         "\"sql_mode\":\"%s\",\"rssi_open_th\":%d,\"rssi_close_th\":%d,"
         "\"noise_open_th\":%d,\"noise_close_th\":%d,"
@@ -833,7 +852,7 @@ static void allstar_config_to_safe_json(const AllstarConfig* c, char* out, size_
         "\"rx_audio_gain\":%.2f,\"tx_audio_gain\":%.2f,"
         "\"tot_sec\":%d,\"hang_ms\":%d,\"courtesy_en\":%s,\"courtesy_hz\":%d,\"courtesy_ms\":%d,"
         "\"cw_id_en\":%s,\"cw_id_text\":\"%s\",\"cw_id_interval_sec\":%d,\"cw_wpm\":%d,\"cw_hz\":%d,"
-        "\"allstar_enabled\":%s,\"allstar_node\":\"%s\",\"allstar_callsign\":\"%s\","
+        "\"allstar_enabled\":%s,\"allstar_allow_inbound\":%s,\"allstar_node\":\"%s\",\"allstar_callsign\":\"%s\","
         "\"has_allstar_password\":%s,\"allstar_iax_port\":%d,\"allstar_reg_server\":\"%s\","
         "\"echolink_enabled\":%s,\"echolink_callsign\":\"%s\",\"echolink_node\":\"%s\","
         "\"has_echolink_password\":%s,\"echolink_server\":\"%s\",\"echolink_location\":\"%s\",\"echolink_max_stns\":%d,"
@@ -842,6 +861,7 @@ static void allstar_config_to_safe_json(const AllstarConfig* c, char* out, size_
         "\"macros\":[",
         c->rx_freq_mhz, c->tx_freq_mhz, c->bw_narrow ? "true" : "false",
         c->tx_port, c->rx_port, c->tx_atten_db, e1, c->rx_gain_db, c->ppm_trim,
+        c->low_if_en ? "true" : "false", c->simplex_rx_lo_pd ? "true" : "false",
         c->tx_inhibit ? "true" : "false", c->bench_allow_oob ? "true" : "false",
         e2, c->rssi_open_th, c->rssi_close_th, c->noise_open_th, c->noise_close_th,
         c->rx_ctcss_hz, c->tx_ctcss_hz, c->rx_dcs_code, c->tx_dcs_code,
@@ -850,7 +870,7 @@ static void allstar_config_to_safe_json(const AllstarConfig* c, char* out, size_
         c->rx_audio_gain, c->tx_audio_gain,
         c->tot_sec, c->hang_ms, c->courtesy_en ? "true" : "false", c->courtesy_hz, c->courtesy_ms,
         c->cw_id_en ? "true" : "false", e3, c->cw_id_interval_sec, c->cw_wpm, c->cw_hz,
-        c->allstar_enabled ? "true" : "false", e4, e5,
+        c->allstar_enabled ? "true" : "false", c->allstar_allow_inbound ? "true" : "false", e4, e5,
         c->allstar_password[0] ? "true" : "false", c->allstar_iax_port, e6,
         c->echolink_enabled ? "true" : "false", e7, e8,
         c->echolink_password[0] ? "true" : "false", e9, e10, c->echolink_max_stns,

@@ -20,6 +20,7 @@ module allstar_fm_mod (
     input  wire        ptt_active,     // High while transmitting (including reverse-burst tail)
     input  wire        ptt_voice_en,   // High during voice/aux TX; low during reverse-burst mute
     input  wire        preemph_en,     // 1 = enable 750 us FM pre-emphasis
+    input  wire        low_if_en,      // 1 = shift TX FM carrier up by +Fs/8 (+192 kHz) away from AD9363A TX LO leak!
     input  wire [15:0] dev_gain,       // Phase inc scale: phase_step = (audio_sum * dev_gain)
                                        // At 48 kSPS: 1 Hz = 89478.5 phase counts;
                                        // For +/-5 kHz at audio=16384: dev_gain = 27307 -> 16384*27307 = 447.4M = 5000 Hz!
@@ -137,7 +138,9 @@ module allstar_fm_mod (
                     reg signed [25:0] s_interp, c_interp;
                     /* verilator lint_on UNUSEDSIGNAL */
 
-                    next_ph  = fm_phase + fm_step_per_dac;
+                    // Add +Fs/8 (+192 kHz = 2^32/8 = 0x20000000) when low_if_en=1 so AD9363A TX LO
+                    // leakage sits 192 kHz outside the HT's FM channel (zero 67 Hz Bessel LO buzz!).
+                    next_ph  = fm_phase + fm_step_per_dac + (low_if_en ? 32'h2000_0000 : 32'd0);
                     fm_phase <= next_ph;
 
                     s_idx = next_ph[31:24];

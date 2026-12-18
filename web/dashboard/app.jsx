@@ -65,7 +65,6 @@ function getNavForSession(singlePort, role, hideTxPage = false, activeMode = "dv
       ["allstar_links", "AllStar & EchoLink", "network"],
       ["allstar_dtmf",  "DTMF Controls",      "sliders"],
     ];
-    if (canMaia) aslItems.push(["maiasdr", "Maia SDR", "spectrum"]);
     if (singlePort) {
       return [
         { group: "AllStar Hotspot", items: aslItems },
@@ -96,64 +95,78 @@ function getNavForSession(singlePort, role, hideTxPage = false, activeMode = "dv
   ];
 }
 
-function Sidebar({ route, setRoute, collapsed, labels, operator, authEnabled, pendingCount, onLogout, navItems, activeMode = "dvbt" }) {
+function Sidebar({ route, setRoute, collapsed, mobileOpen, onCloseMobile, labels, operator, authEnabled, pendingCount, onLogout, navItems, activeMode = "dvbt" }) {
   const isAllstar = activeMode === "allstar";
+  const pickRoute = (r) => {
+    setRoute(r);
+    if (onCloseMobile) onCloseMobile();
+  };
   return (
-    <aside className={`sidebar ${collapsed ? "collapsed" : ""}`}>
-      <a className="brand" href="https://github.com/ne0phaze/tezuka_fw" target="_blank" rel="noopener noreferrer">
-        <div className="brand-mark"><Icon name={isAllstar ? "headphone" : "wave"} size={20} /></div>
-        {!collapsed && <div className="brand-text">Tezuka<span>{isAllstar ? "AllStar Hotspot" : "DVB-T Control"}</span></div>}
-      </a>
-      <nav className="nav">
-        {(navItems || NAV).map((sec, i) => (
-          <div key={i} className="nav-sec">
-            {sec.group && !collapsed && <div className="nav-group">{sec.group}</div>}
-            {sec.items.map((item) => {
-              const [key, label, icon, children, disabled] = item;
-              const childActive = children && children.some(([ck]) => ck === route);
-              const open = children && !collapsed && (route === key || childActive);
-              return (
-                <React.Fragment key={key}>
-                  <button className={`nav-item ${route === key ? "active" : ""}${disabled ? " nav-disabled" : ""}`} onClick={disabled ? undefined : () => setRoute(key)} title={label}>
-                    <Icon name={icon} size={20} />
-                    {!collapsed && labels && <span>{label}</span>}
-                    {!collapsed && labels && children && <span className={`nav-caret ${open ? "open" : ""}`}><Icon name="chevron" size={14} /></span>}
-                    {route === key && <i className="nav-bar" />}
-                  </button>
-                  {open && (
-                    <div className="nav-children">
-                      {children.map(([ck, cl, ci, cDisabled]) => (
-                        <button key={ck} className={`nav-item nav-child ${route === ck ? "active" : ""}${cDisabled ? " nav-disabled" : ""}`} onClick={cDisabled ? undefined : () => setRoute(ck)} title={cl}>
-                          <Icon name={ci} size={18} />
-                          {labels && <span>{cl}</span>}
-                          {route === ck && <i className="nav-bar" />}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </React.Fragment>
-              );
-            })}
-          </div>
-        ))}
-      </nav>
-      <div className="sb-user">
-        <button className={`sb-userbtn ${route === "operator" ? "active" : ""}`} onClick={() => setRoute("operator")} title="Operator profile & login security">
-          <div className="sb-avatar"><Icon name="user" size={18} /></div>
-          {!collapsed && (
-            <div className="sb-uinfo">
-              <b>{operator.name || "Operator"}{pendingCount > 0 ? ` · ${pendingCount} pending` : ""}</b>
-              <span className="mono">{operator.callsign || "SWL-Anonymous"}</span>
-            </div>
+    <>
+      {mobileOpen && <div className="sb-backdrop" onClick={onCloseMobile} />}
+      <aside className={`sidebar ${collapsed ? "collapsed" : ""} ${mobileOpen ? "mobile-open" : ""}`}>
+        <div className="brand-row">
+          <a className="brand" href="https://github.com/ne0phaze/tezuka_fw" target="_blank" rel="noopener noreferrer">
+            <div className="brand-mark"><Icon name={isAllstar ? "headphone" : "wave"} size={20} /></div>
+            {(!collapsed || mobileOpen) && <div className="brand-text">Tezuka<span>{isAllstar ? "AllStar Hotspot" : "DVB-T Control"}</span></div>}
+          </a>
+          {mobileOpen && (
+            <button type="button" className="icon-btn sb-mobile-close" onClick={onCloseMobile} aria-label="Close navigation">
+              <span style={{ fontSize: 20, lineHeight: 1 }}>×</span>
+            </button>
           )}
-        </button>
-        {!collapsed && (
-          <button className="sb-logout" onClick={authEnabled ? onLogout : () => setRoute("operator")} title={authEnabled ? "Sign out" : "Configure login password"}>
-            <Icon name="power" size={16} />
+        </div>
+        <nav className="nav">
+          {(navItems || NAV).map((sec, i) => (
+            <div key={i} className="nav-sec">
+              {sec.group && (!collapsed || mobileOpen) && <div className="nav-group">{sec.group}</div>}
+              {sec.items.map((item) => {
+                const [key, label, icon, children, disabled] = item;
+                const childActive = children && children.some(([ck]) => ck === route);
+                const open = children && (!collapsed || mobileOpen) && (route === key || childActive);
+                return (
+                  <React.Fragment key={key}>
+                    <button className={`nav-item ${route === key ? "active" : ""}${disabled ? " nav-disabled" : ""}`} onClick={disabled ? undefined : () => pickRoute(key)} title={label}>
+                      <Icon name={icon} size={20} />
+                      {(!collapsed || mobileOpen) && labels && <span>{label}</span>}
+                      {(!collapsed || mobileOpen) && labels && children && <span className={`nav-caret ${open ? "open" : ""}`}><Icon name="chevron" size={14} /></span>}
+                      {route === key && <i className="nav-bar" />}
+                    </button>
+                    {open && (
+                      <div className="nav-children">
+                        {children.map(([ck, cl, ci, cDisabled]) => (
+                          <button key={ck} className={`nav-item nav-child ${route === ck ? "active" : ""}${cDisabled ? " nav-disabled" : ""}`} onClick={cDisabled ? undefined : () => pickRoute(ck)} title={cl}>
+                            <Icon name={ci} size={18} />
+                            {labels && <span>{cl}</span>}
+                            {route === ck && <i className="nav-bar" />}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          ))}
+        </nav>
+        <div className="sb-user">
+          <button className={`sb-userbtn ${route === "operator" ? "active" : ""}`} onClick={() => pickRoute("operator")} title="Operator profile & login security">
+            <div className="sb-avatar"><Icon name="user" size={18} /></div>
+            {(!collapsed || mobileOpen) && (
+              <div className="sb-uinfo">
+                <b>{operator.name || "Operator"}{pendingCount > 0 ? ` · ${pendingCount} pending` : ""}</b>
+                <span className="mono">{operator.callsign || "SWL-Anonymous"}</span>
+              </div>
+            )}
           </button>
-        )}
-      </div>
-    </aside>
+          {(!collapsed || mobileOpen) && (
+            <button className="sb-logout" onClick={authEnabled ? () => { if (onCloseMobile) onCloseMobile(); onLogout(); } : () => pickRoute("operator")} title={authEnabled ? "Sign out" : "Configure login password"}>
+              <Icon name="power" size={16} />
+            </button>
+          )}
+        </div>
+      </aside>
+    </>
   );
 }
 
@@ -163,19 +176,21 @@ function Topbar({ onMenu, route, mqtt, ver, singlePort, auth, activeMode = "dvbt
   const isAllstar = activeMode === "allstar";
   return (
     <header className="topbar">
-      <button className="icon-btn" onClick={onMenu}><Icon name="menu" size={20} /></button>
-      <div className="crumb"><span className="dim">{isAllstar ? "AllStar" : "Tezuka"}</span><span className="sep">/</span><b>{TITLES[route] || (isAllstar ? "AllStar Node" : "DVB-T")}</b></div>
+      <button className="icon-btn" onClick={onMenu} aria-label="Toggle menu"><Icon name="menu" size={20} /></button>
+      <div className="crumb"><span className="dim crumb-root">{isAllstar ? "AllStar" : "Tezuka"}</span><span className="sep crumb-root">/</span><b>{TITLES[route] || (isAllstar ? "AllStar Node" : "DVB-T")}</b></div>
       <div className="topbar-title">Tezuka<span className="topbar-sub">{isAllstar ? "LibreSDR FPGA AllStar / EchoLink Node" : ver.model}</span></div>
       <div className="top-actions">
-        <span className="mqtt-chip up" style={isAllstar ? { borderColor: "#38bdf8", color: "#38bdf8", background: "rgba(56,189,248,0.12)" } : undefined}>
-          <i style={isAllstar ? { background: "#38bdf8" } : undefined} />{isAllstar ? "ALLSTAR MODE" : "DVB-T MODE"}
+        <span className="mqtt-chip up mode-chip" style={isAllstar ? { borderColor: "#38bdf8", color: "#38bdf8", background: "rgba(56,189,248,0.12)" } : undefined}>
+          <i style={isAllstar ? { background: "#38bdf8" } : undefined} />
+          <span className="chip-full">{isAllstar ? "ALLSTAR MODE" : "DVB-T MODE"}</span>
+          <span className="chip-short">{isAllstar ? "ALLSTAR" : "DVB-T"}</span>
         </span>
         {singlePort ? (
           auth && auth.enabled ? (
-            <span className="mqtt-chip up"><i />{auth.username || "user"} · {auth.role || "viewer"}</span>
+            <span className="mqtt-chip up mobile-hide"><i />{auth.username || "user"} · {auth.role || "viewer"}</span>
           ) : null
         ) : (
-          <span className={`mqtt-chip ${mqtt ? "up" : ""}`}><i />MQTT</span>
+          <span className={`mqtt-chip mobile-hide ${mqtt ? "up" : ""}`}><i />MQTT</span>
         )}
       </div>
     </header>
@@ -363,6 +378,26 @@ function App() {
     setStartupAppState(nextApp);
   };
   const [collapsed, setCollapsed] = useA(false);
+  const [mobileNavOpen, setMobileNavOpen] = useA(false);
+  const [isMobile, setIsMobile] = useA(() => (typeof window !== "undefined" ? window.innerWidth <= 820 : false));
+
+  useAE(() => {
+    const mq = window.matchMedia("(max-width: 820px)");
+    const sync = () => {
+      setIsMobile(mq.matches);
+      if (!mq.matches) setMobileNavOpen(false);
+    };
+    sync();
+    if (mq.addEventListener) mq.addEventListener("change", sync);
+    else mq.addListener(sync);
+    const onKey = (e) => { if (e.key === "Escape") setMobileNavOpen(false); };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      if (mq.removeEventListener) mq.removeEventListener("change", sync);
+      else mq.removeListener(sync);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, []);
   const [auth, setAuth] = useA({ checked: false, enabled: false, allowRegister: true, authenticated: false, unreachable: false, remoteLocked: false, viaCf: false, username: "", role: "admin", callsign: "", pendingCallsign: "", pendingCount: 0 });
   const [devOp, setDevOp] = useA({ loaded: false, configured: true, name: "", callsign: "", locator: "" });
   const [weakKeyModal, setWeakKeyModal] = useA({ open: false, reason: "", code: "", key: "", generated: false, busy: false, copied: false, err: "" });
@@ -555,7 +590,7 @@ function App() {
   const viaCf = !!window.__DVBT_VIA_CF__ || !!auth.viaCf || !isPrivateClient;
   const hideTxPage = viaCf && !isAdminSession;
   const isAllstarRoute = (r) => ["allstar_node", "allstar_rf", "allstar_links", "allstar_dtmf"].includes(r);
-  const isDvbtRoute = (r) => ["dvbt_rx", "dvbt_tx", "dvbt_webcam", "webtioune"].includes(r);
+  const isSystemRoute = (r) => ["versions", "network", "diagnostic", "calibrate", "kalibrate", "performance", "gpio", "persistent", "gps", "clkref", "midi", "reboot"].includes(r);
   const isRouteAllowedSinglePort = (r) => {
     if (isAllstarMode) {
       return isAllstarRoute(r) || ["docs", "operator"].includes(r) || (canMaia && r === "maiasdr");
@@ -565,9 +600,11 @@ function App() {
       (canTx && !hideTxPage && r === "dvbt_tx") ||
       (canMaia && r === "maiasdr");
   };
+  const isRouteAllowedAllstarFull = (r) =>
+    isAllstarRoute(r) || isSystemRoute(r) || ["docs", "operator"].includes(r) || (canMaia && r === "maiasdr");
   const effectiveRoute = singlePort
     ? (isRouteAllowedSinglePort(route) ? route : (isAllstarMode ? "allstar_node" : (isRouteAllowedSinglePort(startupApp) ? startupApp : (canTx ? "dvbt_webcam" : "dvbt_rx"))))
-    : (isAllstarMode && isDvbtRoute(route) ? "allstar_node" : (!isAllstarMode && isAllstarRoute(route) ? "dashboard" : route));
+    : (isAllstarMode ? (isRouteAllowedAllstarFull(route) ? route : "allstar_node") : (isAllstarRoute(route) ? "dashboard" : route));
   const navItems = getNavForSession(singlePort, activeRole, hideTxPage, activeMode, maiaAvailable);
 
   // When returning to DVB-T Webcam or DVB-T Receiver from an RF-altering page (e.g., Maia SDR / Spectrum),
@@ -637,13 +674,33 @@ function App() {
         case "allstar_rf":    return <AllstarRfPage isAdmin={isAdminSession} />;
         case "allstar_links": return <AllstarLinksPage isAdmin={isAdminSession} />;
         case "allstar_dtmf":  return <AllstarDtmfPage isAdmin={isAdminSession} />;
-        case "maiasdr":       return canMaia ? <MaiaSdr /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        case "maiasdr":       return (
+          <div className="page">
+            <Card title="Maia SDR Unavailable in AllStar Mode" className="span-12">
+              <p className="dim" style={{ margin: "0 0 12px", lineHeight: 1.55 }}>
+                Maia SDR shares the AD9361 transceiver and would retune the radio away from your AllStar Hotspot frequency.
+                Switch to a DVB-T / Maia FPGA core in <b>Operator → FPGA Core Selector</b> whenever you want to use Maia SDR.
+              </p>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button type="button" className="btn primary" onClick={() => setRoute("allstar_node")}>Back to AllStar Node</button>
+                <button type="button" className="btn ghost" onClick={() => setRoute("operator")}>Open FPGA Core Selector</button>
+              </div>
+            </Card>
+          </div>
+        );
         case "operator":      return <Operator d={d} operator={op} firstRun={false} apiBase={txApiBase()} auth={auth} hideTxPage={hideTxPage} startupApp={startupApp} onStartupAppChange={handleStartupAppChange} onAuthChanged={handleAuthChanged} onSaved={handleOperatorSaved} />;
         case "docs":          return <Documentation singlePort={singlePort} isAdmin={isAdminSession} />;
         case "versions":      return !singlePort ? <Versions ver={ver} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
         case "network":       return !singlePort ? <Network d={d} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
         case "diagnostic":    return !singlePort ? <Diagnostic d={d} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        case "calibrate":     return !singlePort ? <Calibrate d={d} navigate={setRoute} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        case "kalibrate":     return !singlePort ? <Kalibrate d={d} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
         case "performance":   return !singlePort ? <Performance d={d} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        case "gpio":          return !singlePort ? <GPIO d={d} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        case "persistent":    return !singlePort ? <Persistent d={d} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        case "gps":           return !singlePort ? <GpsPage d={d} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        case "clkref":        return !singlePort ? <ClockRef d={d} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
+        case "midi":          return !singlePort ? <MidiPage d={d} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
         case "reboot":        return !singlePort ? <Reboot d={d} ver={ver} /> : <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
         default:              return <AllstarNodePage isAdmin={isAdminSession} canOperate={canTx} />;
       }
@@ -746,9 +803,30 @@ function App() {
 
   return (
     <div className="app" data-density={t.density}>
-      <Sidebar route={effectiveRoute} setRoute={(r) => setRoute(r)} collapsed={collapsed} labels={t.labels} operator={sidebarOp} authEnabled={auth.enabled} pendingCount={auth.pendingCount} onLogout={handleLogout} navItems={navItems} activeMode={activeMode} />
+      <Sidebar
+        route={effectiveRoute}
+        setRoute={(r) => setRoute(r)}
+        collapsed={isMobile ? false : collapsed}
+        mobileOpen={isMobile && mobileNavOpen}
+        onCloseMobile={() => setMobileNavOpen(false)}
+        labels={t.labels}
+        operator={sidebarOp}
+        authEnabled={auth.enabled}
+        pendingCount={auth.pendingCount}
+        onLogout={handleLogout}
+        navItems={navItems}
+        activeMode={activeMode}
+      />
       <div className="main">
-        <Topbar onMenu={() => setCollapsed((c) => !c)} route={effectiveRoute} mqtt={d.mqtt} ver={ver} singlePort={singlePort} auth={auth} activeMode={activeMode} />
+        <Topbar
+          onMenu={() => (isMobile ? setMobileNavOpen((o) => !o) : setCollapsed((c) => !c))}
+          route={effectiveRoute}
+          mqtt={d.mqtt}
+          ver={ver}
+          singlePort={singlePort}
+          auth={auth}
+          activeMode={activeMode}
+        />
         <div className="scroll" key={effectiveRoute}>{page()}</div>
       </div>
 

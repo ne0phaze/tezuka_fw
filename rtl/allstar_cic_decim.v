@@ -16,6 +16,7 @@ module allstar_cic_decim (
     input  wire        rst_n,
     input  wire        en,
     input  wire        bw_narrow,     // 0 = 25 kHz wide FM, 1 = 12.5 kHz narrow FM
+    input  wire        low_if_en,     // 1 = shift incoming +Fs/8 (+192 kHz) Low-IF down to 0 Hz!
     input  wire signed [15:0] re_in,
     input  wire signed [15:0] im_in,
     input  wire        strobe_in,
@@ -32,15 +33,43 @@ module allstar_cic_decim (
     reg signed [31:0] comb_i1_d, comb_i2_d, comb_i3_d;
     reg signed [31:0] comb_q1_d, comb_q2_d, comb_q3_d;
 
-    // Decimation counter (0..31)
+    // Decimation counter (0..31) & 8-state Low-IF (-Fs/8 = -192 kHz) NCO mixer
+    // Putting RX_LO at f_rx - 192 kHz moves AD9363A RX DC offset, BBDC/RFDC notch, and
+    // 1/f noise to -192 kHz = -4 * 48 kHz (an exact 3rd-order CIC infinite null!).
     reg [4:0] dec_cnt;
+    reg [2:0] lif_ph;
+    reg signed [15:0] mix_i, mix_q;
+    reg               mix_valid;
+
+    // Exact 0-DSP48 shift-add multiplication by 1/sqrt(2) ~= 23170/32768 (-97 dB image!)
+    function automatic signed [15:0] mul_inv_sqrt2;
+        input signed [16:0] v;
+        reg signed [31:0] ext;
+        /* verilator lint_off UNUSEDSIGNAL */
+        reg signed [31:0] prod;
+        /* verilator lint_on UNUSEDSIGNAL */
+        reg signed [16:0] scaled;
+        begin
+            ext    = {{15{v[16]}}, v};
+            prod   = (ext <<< 14) + (ext <<< 12) + (ext <<< 11) + (ext <<< 9) + (ext <<< 7) + (ext <<< 1);
+            scaled = prod[31:15];
+            if (scaled > 17'sd32767)       mul_inv_sqrt2 = 16'sd32767;
+            else if (scaled < -17'sd32768) mul_inv_sqrt2 = -16'sd32768;
+            else                           mul_inv_sqrt2 = scaled[15:0];
+        end
+    endfunction
+
+    wire signed [16:0] rq_sum  = {re_in[15], re_in} + {im_in[15], im_in};
+    wire signed [16:0] rq_diff = {re_in[15], re_in} - {im_in[15], im_in};
+    wire signed [15:0] sum_s2  = mul_inv_sqrt2(rq_sum);
+    wire signed [15:0] diff_s2 = mul_inv_sqrt2(rq_diff);
 
     // 2-pole IIR channel LPF state (Q15 + guard bits)
     reg signed [23:0] lpf_i1, lpf_i2;
     reg signed [23:0] lpf_q1, lpf_q2;
 
-    wire signed [31:0] re_ext = {{16{re_in[15]}}, re_in};
-    wire signed [31:0] im_ext = {{16{im_in[15]}}, im_in};
+    wire signed [31:0] re_ext = {{16{mix_i[15]}}, mix_i};
+    wire signed [31:0] im_ext = {{16{mix_q[15]}}, mix_q};
 
     // Combinational next-comb wires when dec_cnt == 5'd31
     wire signed [31:0] ni1 = int_i1 + re_ext;
@@ -107,12 +136,40 @@ module allstar_cic_decim (
             lpf_q1    <= 24'sd0;
             lpf_q2    <= 24'sd0;
             dec_cnt   <= 5'd0;
+            lif_ph    <= 3'd0;
+            mix_i     <= 16'sd0;
+            mix_q     <= 16'sd0;
+            mix_valid <= 1'b0;
             i_out     <= 16'sd0;
             q_out     <= 16'sd0;
             valid_out <= 1'b0;
         end else begin
             valid_out <= 1'b0;
+            mix_valid <= strobe_in;
+
+            // Stage 0: Optional -Fs/8 (-192 kHz) Low-IF down-conversion mixer (registered)
             if (strobe_in) begin
+                if (!low_if_en) begin
+                    mix_i  <= re_in;
+                    mix_q  <= im_in;
+                    lif_ph <= 3'd0;
+                end else begin
+                    case (lif_ph)
+                        3'd0: begin mix_i <=  re_in;   mix_q <=  im_in;   end
+                        3'd1: begin mix_i <=  sum_s2;  mix_q <= -diff_s2; end
+                        3'd2: begin mix_i <=  im_in;   mix_q <= -re_in;   end
+                        3'd3: begin mix_i <= -diff_s2; mix_q <= -sum_s2;  end
+                        3'd4: begin mix_i <= -re_in;   mix_q <= -im_in;   end
+                        3'd5: begin mix_i <= -sum_s2;  mix_q <=  diff_s2; end
+                        3'd6: begin mix_i <= -im_in;   mix_q <=  re_in;   end
+                        3'd7: begin mix_i <=  diff_s2; mix_q <=  sum_s2;  end
+                    endcase
+                    lif_ph <= lif_ph + 3'd1;
+                end
+            end
+
+            // Stage 1: 3-Stage CIC Decimator (R=32) + 2-Pole Channel Selectivity LPF
+            if (mix_valid) begin
                 int_i1 <= ni1;
                 int_i2 <= ni2;
                 int_i3 <= ni3;

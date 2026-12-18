@@ -25,13 +25,42 @@ const ALLSTAR_DCS_CODES = [
   654, 662, 664, 703, 712, 723, 731, 732, 734, 743, 754
 ];
 
-const ALLSTAR_BAND_QUICK = [
-  { label: "70cm Simplex", rx: 446.100, tx: 446.100, desc: "446.100 MHz" },
-  { label: "70cm Calling", rx: 446.000, tx: 446.000, desc: "446.000 MHz" },
-  { label: "2m Simplex",   rx: 146.580, tx: 146.580, desc: "146.580 MHz" },
-  { label: "2m Calling",   rx: 146.520, tx: 146.520, desc: "146.520 MHz" },
-  { label: "1.25m Simplex",rx: 223.500, tx: 223.500, desc: "223.500 MHz" },
-  { label: "33cm Simplex", rx: 927.500, tx: 927.500, desc: "927.500 MHz" },
+// Official WWARA (Western Washington Amateur Relay Association) Shared Non-Protected (SNP)
+// pairs (2m & 1.25m) and uncoordinated 70cm low-power hotspot allocations (20-50 mW;
+// calling & general voice simplex channels intentionally omitted).
+const ALLSTAR_WWARA_2M_SNP = [
+  { label: "2m SNP", rx: 144.690, tx: 145.290, desc: "144.690 / 145.290" },
+];
+
+const ALLSTAR_WWARA_2M_SIMPLEX = [
+  { label: "146.540", rx: 146.540, tx: 146.540 },
+  { label: "146.560", rx: 146.560, tx: 146.560 },
+  { label: "146.580", rx: 146.580, tx: 146.580 },
+  { label: "147.520", rx: 147.520, tx: 147.520 },
+  { label: "147.540", rx: 147.540, tx: 147.540 },
+  { label: "147.560", rx: 147.560, tx: 147.560 },
+  { label: "147.580", rx: 147.580, tx: 147.580 },
+  { label: "147.600", rx: 147.600, tx: 147.600 },
+];
+
+const ALLSTAR_WWARA_125M_SNP = [
+  { label: "1.25m SNP 1", rx: 222.400, tx: 224.000, desc: "222.400 / 224.000" },
+  { label: "1.25m SNP 2", rx: 223.120, tx: 224.720, desc: "223.120 / 224.720" },
+  { label: "1.25m SNP 3", rx: 223.240, tx: 224.840, desc: "223.240 / 224.840" },
+];
+
+const ALLSTAR_WWARA_SIMPLEX = [
+  { label: "430.4125", rx: 430.4125, tx: 430.4125 },
+  { label: "430.4250", rx: 430.4250, tx: 430.4250 },
+  { label: "439.4125", rx: 439.4125, tx: 439.4125 },
+  { label: "439.4250", rx: 439.4250, tx: 439.4250 },
+];
+
+const ALLSTAR_WWARA_DUPLEX = [
+  { label: "Pair 1", rx: 430.4375, tx: 439.4375, desc: "430.4375 / 439.4375" },
+  { label: "Pair 2", rx: 430.4500, tx: 439.4500, desc: "430.4500 / 439.4500" },
+  { label: "Pair 3", rx: 430.4625, tx: 439.4625, desc: "430.4625 / 439.4625" },
+  { label: "Pair 4", rx: 430.4750, tx: 439.4750, desc: "430.4750 / 439.4750" },
 ];
 
 const ALLSTAR_MACRO_ACTIONS = [
@@ -59,6 +88,23 @@ function aslAuthHeaders(json = true) {
 function fmtDcs(code) {
   if (!code || code <= 0) return "Off";
   return "D" + String(code).padStart(3, "0") + "N";
+}
+
+function codecPillTone(codec) {
+  if (!codec || codec === "IDLE") return "muted";
+  if (codec === "SLIN" || codec === "ULAW" || codec === "ALAW" || codec === "G726" || codec === "G726-AAL2" || codec === "ADPCM") return "ok";
+  if (codec === "GSM" || codec === "CONNECTING" || codec === "DETECTING") return "warn";
+  if (codec === "UNDETECTED" || codec === "UNSUPPORTED" || codec === "NONE") return "bad";
+  return "muted";
+}
+
+function fmtCodecBadge(codec, kbps) {
+  if (!codec || codec === "IDLE") return "Codec: Idle";
+  if (codec === "CONNECTING") return "Connecting...";
+  if (codec === "DETECTING") return "Detecting codec...";
+  if (codec === "UNDETECTED") return "No Codec Detected";
+  if (codec === "UNSUPPORTED") return "Unsupported Codec";
+  return kbps > 0 ? `${codec} · ${kbps}k` : codec;
 }
 
 function fmtElapsed(sec) {
@@ -115,7 +161,7 @@ function useAllstarState(pollMs = 1000) {
 // 1. AllStar Hotspot Dashboard (Live RF Telemetry, Active Links & DTMF Keypad)
 // ============================================================================
 function AllstarNodePage({ isAdmin, canOperate }) {
-  const { status, setStatus, cfg, err, loadConfig, loadStatus } = useAllstarState(900);
+  const { status, setStatus, cfg, err, loadConfig, loadStatus } = useAllstarState(350);
   const [dialNode, setDialNode] = useAslS("");
   const [dialNet, setDialNet] = useAslS("allstar");
   const [dialMode, setDialMode] = useAslS("transceive");
@@ -133,6 +179,15 @@ function AllstarNodePage({ isAdmin, canOperate }) {
 
   const rxPlEnabled = !!(cfg && Number(cfg.rx_ctcss_hz || 0) > 50);
   const txPlEnabled = !!(cfg && Number(cfg.tx_ctcss_hz || 0) > 50);
+  const inboundAllowed = !!(cfg && cfg.allstar_allow_inbound !== false);
+
+  const toggleInbound = async () => {
+    if (!isAdmin || !cfg) return;
+    const next = !inboundAllowed;
+    await doPost("/api/allstar/config", { allstar_allow_inbound: next },
+      next ? "Incoming AllStar node connections ALLOWED" : "Incoming AllStar node connections BLOCKED (outbound only)");
+    loadConfig();
+  };
 
   const toggleRxPl = async () => {
     if (!isAdmin || !cfg) return;
@@ -209,6 +264,13 @@ function AllstarNodePage({ isAdmin, canOperate }) {
   const rssiPct = Math.max(0, Math.min(100, ((rssiDbm + 120) / 90) * 100));
   const devKhz  = status ? Number(status.peak_dev_khz ?? 0) : 0;
   const devPct  = Math.max(0, Math.min(100, (devKhz / 5.5) * 100));
+  const aslAudioDb  = status ? Number(status.allstar_audio_dbfs ?? -60) : -60;
+  const aslAudioPct = Math.max(0, Math.min(100, ((aslAudioDb + 60) / 60) * 100));
+  const aslAudioDir = (status && status.allstar_audio_dir) || "idle";
+  const nodeTxKeyed = !!(status && (status.node_tx_keyed || status.ptt_active));
+  const nodeTxSrc   = (status && status.node_tx_source) || (nodeTxKeyed ? "TX Active" : "Standby");
+  const netRxKeyed  = !!(status && status.net_rx_keyed);
+  const netTxKeyed  = !!(status && status.net_tx_keyed);
   const links   = (status && Array.isArray(status.links)) ? status.links : [];
   const dtmfLog = (status && Array.isArray(status.dtmf_log)) ? status.dtmf_log : [];
   const presets = (cfg && Array.isArray(cfg.presets)) ? cfg.presets : [];
@@ -235,13 +297,18 @@ function AllstarNodePage({ isAdmin, canOperate }) {
               <Pill tone={status && status.ptt_active ? "bad" : (status && status.cor_active ? "ok" : "muted")} dot>
                 {status && status.ptt_active ? "TX ON AIR" : (status && status.cor_active ? "RX COR ACTIVE" : "STANDBY")}
               </Pill>
+              {status && status.active_codec && status.active_codec !== "IDLE" && (
+                <Pill tone={codecPillTone(status.active_codec)} dot>
+                  Audio: {fmtCodecBadge(status.active_codec, status.active_codec_kbps)}
+                </Pill>
+              )}
               {status && status.tx_inhibit && <Pill tone="warn" dot>TX INHIBITED</Pill>}
               {status && status.tot_tripped && <Pill tone="bad" dot>TOT TRIPPED</Pill>}
               {status && status.parrot_armed && <Pill tone="ok" dot>PARROT ARMED</Pill>}
             </div>
           }
         >
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14, marginBottom: 14 }}>
+          <div className="asl-meter-grid">
             <div style={{ padding: 12, borderRadius: 10, background: "var(--surface-2, rgba(255,255,255,0.03))", border: "1px solid var(--border)" }}>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.78rem", marginBottom: 6 }}>
                 <span className="dim">RF Carrier S-Meter</span>
@@ -272,71 +339,113 @@ function AllstarNodePage({ isAdmin, canOperate }) {
               </div>
             </div>
 
+            <div style={{ padding: 12, borderRadius: 10, background: nodeTxKeyed ? "rgba(239,68,68,0.08)" : "var(--surface-2, rgba(255,255,255,0.03))", border: nodeTxKeyed ? "1px solid rgba(239,68,68,0.45)" : "1px solid var(--border)", transition: "border-color 150ms, background 150ms" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, fontSize: "0.78rem", marginBottom: 6 }}>
+                <span className="dim">AllStar Audio Meter</span>
+                <b className="mono">{aslAudioDb <= -59.5 ? "— dBFS" : `${aslAudioDb.toFixed(1)} dBFS`}</b>
+              </div>
+              <div style={{ height: 10, borderRadius: 6, background: "rgba(255,255,255,0.08)", overflow: "hidden" }}>
+                <div style={{ width: `${aslAudioPct}%`, height: "100%", background: aslAudioDb > -6 ? "#ef4444" : (aslAudioDb > -14 ? "#f59e0b" : "#22c55e"), transition: "width 90ms" }} />
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
+                <Pill tone={nodeTxKeyed ? "bad" : "muted"} dot>
+                  {nodeTxKeyed ? `NODE TX: KEYED (${nodeTxSrc})` : "NODE TX: IDLE"}
+                </Pill>
+                {(() => {
+                  const dirTone = (aslAudioDir === "rx" || netRxKeyed) ? "ok" : ((aslAudioDir === "tx" || netTxKeyed) ? "warn" : "muted");
+                  const dirLbl  = (aslAudioDir === "rx" || netRxKeyed) ? "AUDIO: LINK → RF" : ((aslAudioDir === "tx" || netTxKeyed) ? "AUDIO: RF → LINK" : "AUDIO: IDLE");
+                  return <Pill tone={dirTone} dot>{dirLbl}</Pill>;
+                })()}
+              </div>
+            </div>
+
             <div style={{ padding: 12, borderRadius: 10, background: "var(--surface-2, rgba(255,255,255,0.03))", border: "1px solid var(--border)" }}>
               <div style={{ fontSize: "0.78rem", marginBottom: 6 }} className="dim">Network Registration</div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <Pill tone={status && status.allstar_registered ? "ok" : (status && status.allstar_enabled ? "warn" : "muted")} dot>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-start" }}>
+                <span className={`pill pill-wrap pill-${status && status.allstar_registered ? "ok" : (status && status.allstar_enabled ? "warn" : "neutral")}`}>
+                  <span className="pill-dot" />
                   AllStar {status && status.allstar_node ? `#${status.allstar_node}` : "(Unset)"}: {status ? status.allstar_reg_status : "—"}
-                </Pill>
-                <Pill tone={status && status.echolink_registered ? "ok" : (status && status.echolink_enabled ? "warn" : "muted")} dot>
+                </span>
+                <span className={`pill pill-wrap pill-${status && status.echolink_registered ? "ok" : (status && status.echolink_enabled ? "warn" : "neutral")}`}>
+                  <span className="pill-dot" />
                   EchoLink {status && status.echolink_callsign ? status.echolink_callsign : "(Unset)"}: {status ? status.echolink_reg_status : "—"}
-                </Pill>
+                </span>
               </div>
             </div>
           </div>
 
-          {presets.length > 0 && (
+          {canOperate && (
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", paddingTop: 10, borderTop: "1px solid var(--border)" }}>
-              <span className="dim" style={{ fontSize: "0.8rem" }}>RF Presets:</span>
-              {presets.map((pr, idx) => {
-                const active = status && Math.abs(status.rx_freq_mhz - pr.rx_freq_mhz) < 0.0005;
+              {isAdmin && cfg && (
+                <>
+                  <button
+                    type="button"
+                    className={`btn sm ${rxPlEnabled ? "primary" : "ghost"}`}
+                    disabled={busy}
+                    onClick={toggleRxPl}
+                    title="Gate HT transmissions into the node with RX CTCSS PL tone (Off = Carrier Squelch)"
+                  >
+                    {rxPlEnabled ? `RX PL: ${Number(cfg.rx_ctcss_hz).toFixed(1)} Hz` : "RX PL: OFF"}
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn sm ${txPlEnabled ? "primary" : "ghost"}`}
+                    disabled={busy}
+                    onClick={toggleTxPl}
+                    title="Encode TX CTCSS PL tone from the node to your handheld (usually Off)"
+                  >
+                    {txPlEnabled ? `TX PL: ${Number(cfg.tx_ctcss_hz).toFixed(1)} Hz` : "TX PL: OFF"}
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn sm ${inboundAllowed ? "primary" : "ghost"}`}
+                    disabled={busy}
+                    onClick={toggleInbound}
+                    title="Allow or reject incoming IAX2 connections initiated by remote AllStarLink nodes (requires UDP 4569 port forward on WAN)"
+                  >
+                    {inboundAllowed ? "Inbound: ON" : "Inbound: OFF"}
+                  </button>
+                </>
+              )}
+              <button type="button" className="btn ghost sm" disabled={busy} onClick={() => doPost("/api/allstar/cw_id", {}, "Triggered Hardware CW ID")}>
+                Send CW ID
+              </button>
+              <button type="button" className="btn ghost sm" disabled={busy} onClick={() => doPost("/api/allstar/dtmf", { digits: "*55" }, "RF Parrot armed (*55)")}>
+                Parrot (*55)
+              </button>
+              <button type="button" className="btn ghost sm" disabled={busy} onClick={() => doPost("/api/allstar/test_tone", {}, "Sent Courtesy Test Beep")}>
+                Test Beep
+              </button>
+              {(() => {
+                const carrierOn = !!(status && status.test_carrier_active);
+                const el = status ? Number(status.tx_elapsed_s || 0) : 0;
+                const tot = status ? Number(status.tot_sec || 180) : 180;
+                const fmt = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
                 return (
                   <button
-                    key={idx}
                     type="button"
-                    className={`btn sm ${active ? "primary" : "ghost"}`}
-                    disabled={!isAdmin || busy}
-                    onClick={() => applyPreset(pr)}
+                    className={`btn sm ${carrierOn ? "danger" : "ghost"}`}
+                    style={carrierOn ? { background: "#dc2626", color: "#fff", borderColor: "#ef4444" } : undefined}
+                    disabled={busy || (status && status.tx_inhibit && !carrierOn)}
+                    onClick={() => doPost("/api/allstar/test_carrier", { active: !carrierOn }, carrierOn ? "Continuous Carrier unkeyed" : "Continuous Carrier TX ON (3m TOT)")}
+                    title="Key a continuous unmodulated carrier for RF/audio bench testing (auto-unkeys at 3-minute TOT)"
                   >
-                    {pr.label}
+                    {carrierOn ? `Unkey Carrier (${fmt(el)} / ${fmt(tot)})` : "Key Carrier (3m TOT)"}
                   </button>
                 );
-              })}
-              {canOperate && (
-                <div style={{ marginLeft: "auto", display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  {isAdmin && cfg && (
-                    <>
-                      <button
-                        type="button"
-                        className={`btn sm ${rxPlEnabled ? "primary" : "ghost"}`}
-                        disabled={busy}
-                        onClick={toggleRxPl}
-                        title="Gate HT transmissions into the node with RX CTCSS PL tone (Off = Carrier Squelch)"
-                      >
-                        {rxPlEnabled ? `RX PL: ${Number(cfg.rx_ctcss_hz).toFixed(1)} Hz` : "RX PL: OFF"}
-                      </button>
-                      <button
-                        type="button"
-                        className={`btn sm ${txPlEnabled ? "primary" : "ghost"}`}
-                        disabled={busy}
-                        onClick={toggleTxPl}
-                        title="Encode TX CTCSS PL tone from the node to your handheld (usually Off)"
-                      >
-                        {txPlEnabled ? `TX PL: ${Number(cfg.tx_ctcss_hz).toFixed(1)} Hz` : "TX PL: OFF"}
-                      </button>
-                    </>
-                  )}
-                  <button type="button" className="btn ghost sm" disabled={busy} onClick={() => doPost("/api/allstar/cw_id", {}, "Triggered Hardware CW ID")}>
-                    Send CW ID
-                  </button>
-                  <button type="button" className="btn ghost sm" disabled={busy} onClick={() => doPost("/api/allstar/dtmf", { digits: "*55" }, "RF Parrot armed (*55)")}>
-                    Parrot (*55)
-                  </button>
-                  <button type="button" className="btn ghost sm" disabled={busy} onClick={() => doPost("/api/allstar/test_tone", {}, "Sent Courtesy Test Beep")}>
-                    Test Beep
-                  </button>
-                </div>
-              )}
+              })()}
+            </div>
+          )}
+          {status && status.codec_warning && (
+            <div style={{ marginTop: 10, padding: "8px 12px", borderRadius: 8, background: "rgba(239,68,68,0.14)", border: "1px solid rgba(239,68,68,0.45)", color: "#fca5a5", fontSize: "0.82rem", display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+              <Pill tone="bad" dot>CODEC ALERT</Pill>
+              <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{status.codec_warning}</span>
+            </div>
+          )}
+          {status && status.link_alert && (
+            <div style={{ marginTop: 10, padding: "8px 12px", borderRadius: 8, background: "rgba(245,158,11,0.14)", border: "1px solid rgba(245,158,11,0.45)", color: "#fcd34d", fontSize: "0.82rem", display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+              <Pill tone="warn" dot>LINK ALERT</Pill>
+              <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{status.link_alert}</span>
             </div>
           )}
           {status && status.status_msg && (
@@ -349,7 +458,7 @@ function AllstarNodePage({ isAdmin, canOperate }) {
         {/* Active Connections & Quick Connect */}
         <Card title="Active Links &amp; Quick Connect" sub="Connect AllStarLink (IAX2) or EchoLink nodes over your local handheld RF link" className="span-7">
           {canOperate && (
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
+            <div className="asl-connect-row">
               <select className="inp" style={{ width: 120 }} value={dialNet} onChange={(e) => setDialNet(e.target.value)}>
                 <option value="allstar">AllStar</option>
                 <option value="echolink">EchoLink</option>
@@ -410,22 +519,27 @@ function AllstarNodePage({ isAdmin, canOperate }) {
               No remote AllStar or EchoLink nodes connected. Dial via your handheld DTMF (<span className="mono">*3&lt;node&gt;</span>) or click Connect above.
             </div>
           ) : (
-            <div style={{ overflowX: "auto" }}>
-              <table className="tbl" style={{ width: "100%", fontSize: "0.84rem" }}>
+            <div className="asl-table-wrap">
+              <table className="tbl asl-links-tbl" style={{ width: "100%", fontSize: "0.84rem" }}>
                 <thead>
                   <tr>
-                    <th>Network</th><th>Node</th><th>Mode</th><th>State</th><th>Connected</th><th></th>
+                    <th className="col-hide-sm">Network</th><th>Node</th><th className="col-hide-sm">Mode</th><th>Codec</th><th>State</th><th className="col-hide-sm">Connected</th><th></th>
                   </tr>
                 </thead>
                 <tbody>
                   {links.map((lk, idx) => (
                     <tr key={idx}>
-                      <td><Pill tone={lk.network === "echolink" ? "warn" : "ok"}>{lk.network === "echolink" ? "EchoLink" : "AllStar"}</Pill></td>
-                      <td className="mono"><b>{lk.node}</b> {lk.label && lk.label !== lk.node ? <span className="dim">({lk.label})</span> : null}</td>
-                      <td>{lk.mode}</td>
-                      <td><Pill tone={lk.keyed ? "ok" : "muted"} dot>{lk.keyed ? "RX Audio" : "Idle"}</Pill></td>
-                      <td className="mono dim">{fmtElapsed(lk.elapsed_s)}</td>
-                      <td style={{ textAlign: "right" }}>
+                      <td className="col-hide-sm"><Pill tone={lk.network === "echolink" ? "warn" : "ok"}>{lk.network === "echolink" ? "EchoLink" : "AllStar"}</Pill></td>
+                      <td className="mono col-node"><b>{lk.node}</b> {lk.label && lk.label !== lk.node ? <span className="dim">({lk.label})</span> : null}</td>
+                      <td className="col-hide-sm">{lk.mode}</td>
+                      <td className="col-pill">
+                        <Pill tone={codecPillTone(lk.codec)} dot title={lk.codec_warn || `Negotiated audio codec: ${lk.codec || "Unknown"}`}>
+                          {fmtCodecBadge(lk.codec, lk.codec_kbps)}
+                        </Pill>
+                      </td>
+                      <td className="col-pill"><Pill tone={lk.established === false ? "warn" : (lk.keyed ? "ok" : "muted")} dot>{lk.established === false ? "Connecting..." : (lk.keyed ? "RX Audio" : "Idle")}</Pill></td>
+                      <td className="mono dim col-hide-sm">{fmtElapsed(lk.elapsed_s)}</td>
+                      <td className="col-pill" style={{ textAlign: "right" }}>
                         {canOperate && (
                           <button type="button" className="btn ghost sm" disabled={busy} onClick={() => doPost("/api/allstar/disconnect", { node: lk.node }, `Disconnected ${lk.node}`)}>
                             Disconnect
@@ -438,17 +552,20 @@ function AllstarNodePage({ isAdmin, canOperate }) {
               </table>
             </div>
           )}
+          <div className="dim mono" style={{ fontSize: "0.73rem", marginTop: 10, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
+            Codec priority (highest → lowest): SLIN (128k) → ULAW (64k) → ALAW (64k) → G.726 (32k) → G.726-AAL2 (32k) → ADPCM (32k) → GSM (13k)
+          </div>
         </Card>
 
         {/* Interactive DTMF Keypad & Hardware Decoder Log */}
         <Card title="DTMF Remote Keypad &amp; Hardware Log" sub="Send commands remotely or watch live FPGA Goertzel RF DTMF decodes" className="span-5">
           {canOperate && (
             <>
-              <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+              <div className="asl-dtmf-row">
                 <input
                   type="text"
                   className="inp mono"
-                  style={{ flex: 1, fontSize: "1rem", letterSpacing: 2 }}
+                  style={{ fontSize: "1rem", letterSpacing: 2 }}
                   placeholder="*355553"
                   value={dtmfInput}
                   onChange={(e) => setDtmfInput(e.target.value.toUpperCase().replace(/[^0-9A-D*#]/g, ""))}
@@ -468,8 +585,7 @@ function AllstarNodePage({ isAdmin, canOperate }) {
                   <button
                     key={k}
                     type="button"
-                    className="btn ghost mono"
-                    style={{ fontWeight: 700, padding: "8px 0" }}
+                    className="btn ghost mono asl-keypad-btn"
                     onClick={() => setDtmfInput((prev) => (prev + k).slice(0, 20))}
                   >
                     {k}
@@ -611,36 +727,116 @@ function AllstarRfPage({ isAdmin }) {
   return (
     <div className="page">
       <div className="grid">
-        <Card title="Simplex / Split RF Frequency &amp; Band Setup" sub="2m (144–148 MHz), 1.25m (222–225 MHz), 70cm (420–450 MHz), and 33cm (902–928 MHz) SHARI-style tuning" className="span-12">
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14, alignItems: "center" }}>
-            <span className="dim" style={{ fontSize: "0.8rem" }}>Quick Band Defaults:</span>
-            {ALLSTAR_BAND_QUICK.map((b) => (
-              <button
-                key={b.label}
-                type="button"
-                className="btn ghost sm"
-                disabled={!isAdmin}
-                onClick={() => { setSimplex(true); setForm((p) => ({ ...p, rx_freq_mhz: b.rx, tx_freq_mhz: b.tx })); }}
-              >
-                {b.label} ({b.desc})
-              </button>
-            ))}
-            <label style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.84rem", cursor: "pointer" }}>
-              <input type="checkbox" checked={simplex} onChange={(e) => {
-                setSimplex(e.target.checked);
-                if (e.target.checked) setForm((p) => ({ ...p, tx_freq_mhz: p.rx_freq_mhz }));
-              }} />
-              Simplex Mode (TX Freq = RX Freq)
-            </label>
+        <Card title="Hotspot RF Frequency &amp; Band Setup" sub="2m (144–148 MHz), 1.25m (222–225 MHz), 70cm (420–450 MHz), and 33cm (902–928 MHz) — keep calling &amp; voice simplex channels clear" className="span-12">
+          <div style={{ display: "grid", gap: 8, marginBottom: 14 }}>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", paddingBottom: 6, borderBottom: "1px solid var(--border)" }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.84rem", cursor: "pointer", fontWeight: 600 }}>
+                <input type="checkbox" checked={simplex} onChange={(e) => {
+                  setSimplex(e.target.checked);
+                  if (e.target.checked) setForm((p) => ({ ...p, tx_freq_mhz: p.rx_freq_mhz }));
+                }} />
+                Simplex Mode (TX Freq = RX Freq)
+              </label>
+              {!simplex && isAdmin && (
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  title="Swap Node RX and TX frequencies"
+                  onClick={() => setForm((p) => ({ ...p, rx_freq_mhz: p.tx_freq_mhz, tx_freq_mhz: p.rx_freq_mhz }))}
+                >
+                  ⇄ Swap RX/TX
+                </button>
+              )}
+            </div>
+            {simplex ? (
+              <>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <span className="dim asl-wwara-lbl">WWARA 2m Simplex (non-calling):</span>
+                  {ALLSTAR_WWARA_2M_SIMPLEX.map((b) => (
+                    <button
+                      key={b.label}
+                      type="button"
+                      className="btn ghost sm mono"
+                      disabled={!isAdmin}
+                      onClick={() => { setSimplex(true); setForm((p) => ({ ...p, rx_freq_mhz: b.rx, tx_freq_mhz: b.tx })); }}
+                    >
+                      {b.label} MHz
+                    </button>
+                  ))}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <span className="dim asl-wwara-lbl">WWARA 70cm Simplex Hotspots:</span>
+                  {ALLSTAR_WWARA_SIMPLEX.map((b) => (
+                    <button
+                      key={b.label}
+                      type="button"
+                      className="btn ghost sm mono"
+                      disabled={!isAdmin}
+                      onClick={() => { setSimplex(true); setForm((p) => ({ ...p, rx_freq_mhz: b.rx, tx_freq_mhz: b.tx })); }}
+                    >
+                      {b.label} MHz
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <span className="dim asl-wwara-lbl">WWARA 2m SNP Pair (-600k):</span>
+                  {ALLSTAR_WWARA_2M_SNP.map((b) => (
+                    <button
+                      key={b.label}
+                      type="button"
+                      className="btn ghost sm mono"
+                      disabled={!isAdmin}
+                      title={`Node RX ${b.rx.toFixed(3)} / Node TX ${b.tx.toFixed(3)} MHz (HT ${b.tx.toFixed(3)} -0.6 MHz)`}
+                      onClick={() => { setSimplex(false); setForm((p) => ({ ...p, rx_freq_mhz: b.rx, tx_freq_mhz: b.tx })); }}
+                    >
+                      {b.desc}
+                    </button>
+                  ))}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <span className="dim asl-wwara-lbl">WWARA 1.25m SNP Pairs (-1.6M):</span>
+                  {ALLSTAR_WWARA_125M_SNP.map((b) => (
+                    <button
+                      key={b.label}
+                      type="button"
+                      className="btn ghost sm mono"
+                      disabled={!isAdmin}
+                      title={`Node RX ${b.rx.toFixed(3)} / Node TX ${b.tx.toFixed(3)} MHz (HT ${b.tx.toFixed(3)} -1.6 MHz)`}
+                      onClick={() => { setSimplex(false); setForm((p) => ({ ...p, rx_freq_mhz: b.rx, tx_freq_mhz: b.tx })); }}
+                    >
+                      {b.desc}
+                    </button>
+                  ))}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <span className="dim asl-wwara-lbl">WWARA 70cm Duplex Pairs (±9M):</span>
+                  {ALLSTAR_WWARA_DUPLEX.map((b) => (
+                    <button
+                      key={b.label}
+                      type="button"
+                      className="btn ghost sm mono"
+                      disabled={!isAdmin}
+                      title={`Node RX ${b.rx} / Node TX ${b.tx} MHz (TX/RX swappable per WWARA)`}
+                      onClick={() => { setSimplex(false); setForm((p) => ({ ...p, rx_freq_mhz: b.rx, tx_freq_mhz: b.tx })); }}
+                    >
+                      {b.desc}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
           </div>
 
           <div className="form-grid">
             <Field label="RX Frequency (MHz)" hint="Local handheld TX -> LibreSDR RX">
-              <input type="number" step="0.005" className="inp mono" value={form.rx_freq_mhz} onChange={(e) => upd("rx_freq_mhz", parseFloat(e.target.value) || 446.1)} disabled={!isAdmin} />
+              <input type="number" step="0.0005" className="inp mono" value={form.rx_freq_mhz} onChange={(e) => upd("rx_freq_mhz", parseFloat(e.target.value) || 430.4125)} disabled={!isAdmin} />
             </Field>
             {!simplex && (
               <Field label="TX Frequency (MHz)" hint="LibreSDR TX -> Local handheld RX">
-                <input type="number" step="0.005" className="inp mono" value={form.tx_freq_mhz} onChange={(e) => upd("tx_freq_mhz", parseFloat(e.target.value) || 446.1)} disabled={!isAdmin} />
+                <input type="number" step="0.0005" className="inp mono" value={form.tx_freq_mhz} onChange={(e) => upd("tx_freq_mhz", parseFloat(e.target.value) || 439.4375)} disabled={!isAdmin} />
               </Field>
             )}
             <Field label="FM Channel Bandwidth">
@@ -675,6 +871,18 @@ function AllstarRfPage({ isAdmin }) {
             </Field>
             <Field label="Crystal PPM Trim" hint="Fine LO offset (-25 to +25 ppm)">
               <input type="number" step="0.1" min="-25" max="25" className="inp mono" value={form.ppm_trim} onChange={(e) => upd("ppm_trim", parseFloat(e.target.value) || 0)} disabled={!isAdmin} />
+            </Field>
+            <Field label="AD9363A IF Architecture" hint="192 kHz Low-IF removes Zero-IF DC/PL buzz">
+              <select className="inp" value={form.low_if_en !== false ? "192" : "0"} onChange={(e) => upd("low_if_en", e.target.value === "192")} disabled={!isAdmin}>
+                <option value="192">+192 kHz Low-IF (Fs/8, Recommended)</option>
+                <option value="0">0 kHz Zero-IF (Direct Conversion)</option>
+              </select>
+            </Field>
+            <Field label="Simplex VCO Isolation" hint="Powers down RX LO during simplex TX (<500 kHz split) to stop dual-VCO pulling on 70cm">
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", paddingTop: 6 }}>
+                <input type="checkbox" checked={form.simplex_rx_lo_pd !== false} onChange={(e) => upd("simplex_rx_lo_pd", e.target.checked)} disabled={!isAdmin} />
+                <span>Power down RX LO during simplex TX</span>
+              </label>
             </Field>
             <Field label="RF TX Safety">
               <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", paddingTop: 6 }}>
@@ -822,8 +1030,8 @@ function AllstarRfPage({ isAdmin }) {
 
         <Card title="Saved RF Channel Presets" sub="1-click simplex / split frequency profiles (also callable via DTMF macros!)" className="span-12">
           {isAdmin && (
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-              <input type="text" className="inp" style={{ flex: 1, minWidth: 200 }} placeholder="Preset label (e.g. 2m Club Simplex 146.580)" value={newPrLabel} onChange={(e) => setNewPrLabel(e.target.value)} />
+            <div className="asl-connect-row" style={{ marginBottom: 12 }}>
+              <input type="text" className="inp" style={{ flex: 1, minWidth: 200 }} placeholder="Preset label (e.g. WWARA Hotspot 430.4375 / 439.4375)" value={newPrLabel} onChange={(e) => setNewPrLabel(e.target.value)} />
               <button type="button" className="btn ghost" disabled={busy} onClick={addPreset}>+ Save Current RF Settings as Preset</button>
               <button type="button" className="btn primary" disabled={busy} onClick={() => save()}>{busy ? "Applying..." : "Apply & Save RF Settings"}</button>
             </div>
@@ -943,10 +1151,14 @@ function AllstarLinksPage({ isAdmin }) {
           className="span-6"
           right={<Pill tone={status && status.allstar_registered ? "ok" : "muted"} dot>{status ? status.allstar_reg_status : "Standby"}</Pill>}
         >
-          <div style={{ marginBottom: 12 }}>
+          <div style={{ display: "grid", gap: 8, marginBottom: 12 }}>
             <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
               <input type="checkbox" checked={!!form.allstar_enabled} onChange={(e) => setForm((p) => ({ ...p, allstar_enabled: e.target.checked }))} disabled={!isAdmin} />
               <b>Enable AllStarLink (IAX2) Registration &amp; Linking</b>
+            </label>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: "0.85rem" }}>
+              <input type="checkbox" checked={form.allstar_allow_inbound !== false} onChange={(e) => setForm((p) => ({ ...p, allstar_allow_inbound: e.target.checked }))} disabled={!isAdmin} />
+              <span>Allow Incoming Connections from Remote AllStar Nodes <span className="dim">(UDP {form.allstar_iax_port || 4569} forwarded on router)</span></span>
             </label>
           </div>
           <div className="form-grid">
@@ -960,9 +1172,9 @@ function AllstarLinksPage({ isAdmin }) {
               <input type="password" className="inp" autoComplete="new-password" placeholder={form.has_allstar_password ? "•••••••• (encrypted — enter new to replace)" : "Enter AllStar node password"} value={aslPw} onChange={(e) => setAslPw(e.target.value)} disabled={!isAdmin} />
             </Field>
             <Field label="IAX2 UDP Port &amp; Registration Server">
-              <div style={{ display: "flex", gap: 8 }}>
-                <input type="number" className="inp mono" style={{ width: 90 }} value={form.allstar_iax_port || 4569} onChange={(e) => setForm((p) => ({ ...p, allstar_iax_port: Number(e.target.value) || 4569 }))} disabled={!isAdmin} />
-                <input type="text" className="inp mono" value={form.allstar_reg_server || "register.allstarlink.org"} onChange={(e) => setForm((p) => ({ ...p, allstar_reg_server: e.target.value }))} disabled={!isAdmin} />
+              <div style={{ display: "flex", gap: 8, width: "100%" }}>
+                <input type="number" className="inp mono" style={{ width: 90, flexShrink: 0 }} value={form.allstar_iax_port || 4569} onChange={(e) => setForm((p) => ({ ...p, allstar_iax_port: Number(e.target.value) || 4569 }))} disabled={!isAdmin} />
+                <input type="text" className="inp mono" style={{ flex: "1 1 0", minWidth: 0 }} value={form.allstar_reg_server || "register.allstarlink.org"} onChange={(e) => setForm((p) => ({ ...p, allstar_reg_server: e.target.value }))} disabled={!isAdmin} />
               </div>
             </Field>
           </div>
@@ -1009,7 +1221,7 @@ function AllstarLinksPage({ isAdmin }) {
                 <button type="button" className="btn ghost sm" disabled={busy} onClick={() => saveCreds({ clear_echolink_password: true })}>Clear EchoLink PW</button>
               )}
             </div>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+            <div className="asl-connect-row" style={{ marginBottom: 10 }}>
               <select className="inp" style={{ width: 110 }} value={favNet} onChange={(e) => setFavNet(e.target.value)}>
                 <option value="allstar">AllStar</option>
                 <option value="echolink">EchoLink</option>
@@ -1043,7 +1255,7 @@ function AllstarLinksPage({ isAdmin }) {
             LibreSDR has no built-in Wi-Fi chip, and AD9363A cannot simultaneously tune 2.4 GHz Wi-Fi and 2m/70cm FM — plug any stock-supported USB Wi-Fi nano dongle (RT5370 / RTL8192CU / RTL8188EU) into USB-OTG for untethered portable operation.
           </div>
           {isAdmin && wifi && wifi.present && (
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <div className="asl-connect-row" style={{ marginBottom: 0 }}>
               <input type="text" className="inp" style={{ flex: 1, minWidth: 120 }} placeholder="Wi-Fi SSID" value={wifiSsid} onChange={(e) => setWifiSsid(e.target.value)} />
               <input type="password" className="inp" style={{ flex: 1, minWidth: 120 }} placeholder="WPA2 Passphrase" value={wifiPsk} onChange={(e) => setWifiPsk(e.target.value)} />
               <button type="button" className="btn primary sm" disabled={busy || !wifiSsid} onClick={saveWifi}>Connect Wi-Fi</button>
@@ -1169,7 +1381,7 @@ function AllstarDtmfPage({ isAdmin }) {
 
         <Card title="Custom DTMF Tone Actions &amp; Macros" sub="Map any RF DTMF sequence (e.g. *51, *60, #9) to 1-touch node links, presets, or controls" className="span-12">
           {isAdmin && (
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
+            <div className="asl-connect-row">
               <input type="text" className="inp mono" style={{ width: 95 }} placeholder="*51" value={newCode} onChange={(e) => setNewCode(e.target.value.toUpperCase().replace(/[^0-9A-D*#]/g, ""))} />
               <input type="text" className="inp" style={{ flex: 1, minWidth: 150 }} placeholder="Action Description" value={newLabel} onChange={(e) => setNewLabel(e.target.value)} />
               <select className="inp" style={{ minWidth: 220 }} value={newAction} onChange={(e) => setNewAction(e.target.value)}>
@@ -1180,7 +1392,7 @@ function AllstarDtmfPage({ isAdmin }) {
             </div>
           )}
 
-          <div style={{ overflowX: "auto" }}>
+          <div className="asl-table-wrap">
             <table className="tbl" style={{ width: "100%", fontSize: "0.84rem" }}>
               <thead>
                 <tr><th>DTMF Code</th><th>Description</th><th>Action</th><th>Target</th><th>Status</th><th></th></tr>
