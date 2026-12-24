@@ -569,6 +569,7 @@ pub struct VideoDev {
     pub id: String,
     pub label: String,
     pub mjpeg: bool,
+    pub supports_1080p: bool,
     pub v4l2_formats: Vec<String>,
     pub v4l2_limited: bool,
     pub v4l2_bt709: bool,
@@ -797,7 +798,7 @@ impl AppConfig {
         if self.width < 160 || self.width > 3840 { self.width = 1920; }
         if self.height < 120 || self.height > 2160 { self.height = 1080; }
         self.fps = match self.fps.trim() {
-            "15" | "24" | "25" | "29.97" | "30" | "60" => self.fps.trim().to_string(),
+            "10" | "15" | "20" | "24" | "25" | "29.97" | "30" | "60" => self.fps.trim().to_string(),
             _ => "30".to_string(),
         };
         if self.profile != "low_latency" { self.profile = "high_quality".to_string(); }
@@ -1258,6 +1259,7 @@ pub fn detect_devices() -> DeviceList {
                     label: format!("{} ({})", card, dev),
                     id: dev,
                     mjpeg: has_mjpg,
+                    supports_1080p: true,
                     v4l2_formats: fmts,
                     v4l2_limited,
                     v4l2_bt709,
@@ -1428,6 +1430,7 @@ pub fn detect_devices() -> DeviceList {
                     id: dev_id,
                     label: clean_name.to_string(),
                     mjpeg: false,
+                    supports_1080p: false,
                     v4l2_formats: vec!["NV12".to_string()],
                     v4l2_limited: false,
                     v4l2_bt709: false,
@@ -1540,11 +1543,14 @@ pub fn detect_devices() -> DeviceList {
                         &["ffmpeg", "-hide_banner", "-list_options", "true", "-f", "dshow", "-i", &varg],
                         4000,
                     );
-                    let mjpg = perr.to_ascii_lowercase().contains("vcodec=mjpeg");
+                    let perr_lc = perr.to_ascii_lowercase();
+                    let mjpg = perr_lc.contains("vcodec=mjpeg");
+                    let sup_1080p = perr_lc.contains("1920x1080") || !perr_lc.contains("1280x720");
                     dl.videos.push(VideoDev {
                         id: name.clone(),
                         label: name.clone(),
                         mjpeg: mjpg,
+                        supports_1080p: sup_1080p,
                         v4l2_formats: if mjpg { vec!["MJPG".to_string()] } else { Vec::new() },
                         v4l2_limited: false,
                         v4l2_bt709: false,
@@ -4463,7 +4469,13 @@ impl CamEngine {
         ]);
         if has_pip {
             let cap_fps = if s.cfg.fps.parse::<f64>().unwrap_or(30.0) <= 30.0 { "30" } else { s.cfg.fps.as_str() };
-            let (cw, ch) = (1920, 1080);
+            let vdev_info = s.devices.videos.iter().find(|v| v.id == s.cfg.video_dev);
+            let pip_1080 = vdev_info.map(|v| v.mjpeg && v.supports_1080p).unwrap_or(false);
+            let (cw, ch) = if pip_1080 || (s.cfg.pip_swap && (w > 1280 || h > 720)) {
+                (1920, 1080)
+            } else {
+                (1280, 720)
+            };
             self.append_webcam_input(&mut args, s, cw, ch, cap_fps);
         }
         if with_audio {
@@ -4518,7 +4530,13 @@ impl CamEngine {
         ]);
         if has_pip {
             let cap_fps = if s.cfg.fps.parse::<f64>().unwrap_or(30.0) <= 30.0 { "30" } else { s.cfg.fps.as_str() };
-            let (cw, ch) = (1920, 1080);
+            let vdev_info = s.devices.videos.iter().find(|v| v.id == s.cfg.video_dev);
+            let pip_1080 = vdev_info.map(|v| v.mjpeg && v.supports_1080p).unwrap_or(false);
+            let (cw, ch) = if pip_1080 || (s.cfg.pip_swap && (w > 1280 || h > 720)) {
+                (1920, 1080)
+            } else {
+                (1280, 720)
+            };
             self.append_webcam_input(&mut args, s, cw, ch, cap_fps);
         }
         if with_audio {
@@ -4586,11 +4604,12 @@ impl CamEngine {
         };
         let vdev_info = s.devices.videos.iter().find(|v| v.id == s.cfg.video_dev);
         let use_mjpeg = vdev_info.map(|v| v.mjpeg).unwrap_or(true);
+        let sup_1080p = vdev_info.map(|v| v.supports_1080p).unwrap_or(true);
         let v4l2_lim = vdev_info.map(|v| v.v4l2_limited).unwrap_or(false);
         let (cap_w, cap_h) = if use_mjpeg && w <= 1920 && h <= 1080 {
-            // Capture webcams (e.g. OBSBOT Tiny) in native 1080p MJPEG @ 30fps and downscale in FFmpeg
-            // so lower encode resolutions never force slow uncompressed YUY2 UVC modes.
-            (1920, 1080)
+            // Capture webcams (e.g. OBSBOT Tiny) in native 1080p MJPEG @ 30fps (or 720p on 720p-only cams)
+            // and downscale in FFmpeg so lower encode resolutions never force slow uncompressed YUY2 UVC modes.
+            if sup_1080p { (1920, 1080) } else if w <= 1280 && h <= 720 { (1280, 720) } else { (w, h) }
         } else {
             (w, h)
         };

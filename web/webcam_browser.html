@@ -371,6 +371,7 @@
           <div class="btns">
             <button type="button" class="fps-btn active" data-fps="30">30</button>
             <button type="button" class="fps-btn" data-fps="25">25</button>
+            <button type="button" class="fps-btn" data-fps="20">20</button>
             <button type="button" class="fps-btn" data-fps="15">15</button>
             <button type="button" class="fps-btn" data-fps="10">10</button>
           </div>
@@ -4873,7 +4874,7 @@ async function pollSdr() {
       const fpgaPresent = !!(r.fpga && r.fpga.present);
       const isNtscRx = (r.rx_mode === 'ntsc_am' || r.rx_mode === 'ntsc_fm');
       const rxFreqNow = (r.freq_hz && Number(r.freq_hz) > 1e6) ? (Number(r.freq_hz) / 1e6) : 0;
-      const rxBwNow = (r.bw_mhz && Number(r.bw_mhz) >= 0.5) ? Number(r.bw_mhz) : ((r.fpga && r.fpga.decim3) ? 2 : 6);
+      const rxBwNow = (r.bw_mhz && Number(r.bw_mhz) >= 0.2) ? Number(r.bw_mhz) : ((r.fpga && r.fpga.decim3) ? 2 : 6);
       if (rxFreqNow > 10) {
         if (Math.abs(rxFreqNow - lastRxTunedMhz) > 0.02) renderRxPresetPills(rxFreqNow);
         const modTag = isNtscRx ? (r.rx_mode === 'ntsc_fm' ? ' NTSC FM' : ' NTSC AM') : ((r.ts_locked && r.decoder && r.decoder.modulation) ? ` ${r.decoder.modulation}` : '');

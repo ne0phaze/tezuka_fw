@@ -1130,6 +1130,7 @@
             <button type="button" class="fps-btn" data-fps="60">60</button>
             <button type="button" class="fps-btn" data-fps="25">25</button>
             <button type="button" class="fps-btn" data-fps="24">24</button>
+            <button type="button" class="fps-btn" data-fps="20">20</button>
             <button type="button" class="fps-btn" data-fps="15">15</button>
             <button type="button" class="fps-btn" data-fps="10">10</button>
           </div>
@@ -6559,7 +6560,7 @@ async function pollLoop() {
           const rxFreqMhzNow = (r.freq_hz && Number(r.freq_hz) > 1e6) ? (Number(r.freq_hz) / 1e6) : 0;
           if (!isNtscRx && rxFreqMhzNow > 10) {
             rxLastDvbtFreqMhz = rxFreqMhzNow;
-            if (r.bw_mhz && Number(r.bw_mhz) >= 0.5 && Number(r.bw_mhz) <= 16) rxLastDvbtBwMhz = Number(r.bw_mhz);
+            if (r.bw_mhz && Number(r.bw_mhz) >= 0.2 && Number(r.bw_mhz) <= 16) rxLastDvbtBwMhz = Number(r.bw_mhz);
             if (Math.abs(rxFreqMhzNow - lastRxTunedMhz) > 0.02) renderRxPresetPills(rxFreqMhzNow);
             const modTag = (r.ts_locked && r.decoder && r.decoder.modulation) ? ` ${r.decoder.modulation}` : '';
             const bwDisp = `${Number(rxLastDvbtBwMhz.toFixed(1))}M${r.bw_auto ? ' Auto' : ''}`;

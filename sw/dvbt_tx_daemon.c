@@ -3076,14 +3076,14 @@ static size_t presets_build_json_locked(char* out, size_t sz) {
     for (int i = 0; i < g_rx_preset_cnt && pos + 200 < sz; ++i) {
         const DvbtPreset* p = &g_rx_presets[i];
         pos += (size_t)snprintf(out + pos, sz - pos,
-                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"fec_rate\":\"%s\",\"gi_sel\":%d}",
+                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.3g,\"fec_rate\":\"%s\",\"gi_sel\":%d}",
                                 (i > 0) ? "," : "", p->label, p->freq_mhz, p->bw_mhz, p->fec_rate, p->gi_sel);
     }
     pos += (size_t)snprintf(out + pos, sz - pos, "],\"tx\":[");
     for (int i = 0; i < g_tx_preset_cnt && pos + 220 < sz; ++i) {
         const DvbtPreset* p = &g_tx_presets[i];
         pos += (size_t)snprintf(out + pos, sz - pos,
-                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"modulation\":\"%s\"}",
+                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.3g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"modulation\":\"%s\"}",
                                 (i > 0) ? "," : "", p->label, p->freq_mhz, p->bw_mhz, p->fec_rate, p->gi_sel,
                                 p->modulation[0] ? p->modulation : "QPSK");
     }
@@ -3934,7 +3934,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              "{\"ok\":true,\"device_name\":\"%s\",\"standalone_fpga\":true,\"running\":%s,\"on_air\":%s,"
              "\"armed\":%s,\"auto_key\":%s,\"inhibit\":%s,\"sdr_disarmed\":%s,\"maia_available\":%s,"
              "\"hybrid_core\":%s,\"core_version\":\"%s\",\"core_brand\":\"%s\",\"ntsc_tx_ok\":true,"
-             "\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"standard\":\"%s\",\"t2_pp\":%d,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"gi_str\":\"%s\","
+             "\"freq_mhz\":%.3f,\"bw_mhz\":%.3g,\"standard\":\"%s\",\"t2_pp\":%d,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"gi_str\":\"%s\","
              "\"modulation\":\"%s\",\"mod_code\":%d,\"muxrate_bps\":%d,\"duplex_clock\":%s,"
              "\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"rf_port\":%d,\"rf_port_select\":%s,\"mux_enabled\":%s,"
              "\"allow_remote_gain\":%s,\"can_adjust_gain\":%s,"

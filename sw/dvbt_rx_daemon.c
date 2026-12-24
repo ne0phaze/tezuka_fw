@@ -890,7 +890,7 @@ static void rx_switch_duplex_bw(FpgaCtrl* f, int new_decim3, int new_gi) {
     // the Linux AD9361 driver, leaking a brief RF calibration spike on TX1 that trips external
     // RF-sense PAs. Keep the analog RX filter parked once at >= 6.5 MHz and let the FPGA's
     // 3x digital Kaiser FIR (decim3=1) handle 2 MHz vs 6 MHz selection with zero SPI writes!
-    if (g_cached_bw_hz < 6000000L) {
+    if (g_cached_bw_hz < 6000000L && g_cached_fs_hz >= 3000000L && !tx_lo_is_active()) {
         (void)sysfs_write_str("in_voltage_rf_bandwidth", "6500000");
         g_cached_bw_hz = 6500000L;
     }
