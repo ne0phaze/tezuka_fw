@@ -55,6 +55,7 @@
 #include "dvbt_fpga_cores.h"
 #include "dvbt_core_arbiter.h"
 #include "ntsc_tx_core.h"
+#include "ad9361_fir.h"
 
 // Repeater multiplexer (mux mode): source 0 = the main input (RTMP / UDP :5000 / TCP :9002 / WS, via the
 // ring below), sources 1..3 = extra programs over UDP (e.g. the repeater PC's spectrum + IAX feed).
@@ -433,10 +434,10 @@ static void rf_tx_set_atten(double atten_db) {
 }
 
 // ============================================================================
-// ETSI EN 300 744 DVB-T Standard Parameters (BWs 1..8 MHz, FEC 1/2..7/8, GI 1/32..1/4)
+// ETSI EN 300 744 DVB-T Standard & Amateur Narrowband Parameters (0.25..8 MHz, FEC 1/2..7/8, GI 1/32..1/4)
 // ============================================================================
 static double normalize_bw_mhz(double bw) {
-    static const double valid[] = { 1.0, 1.7, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 };
+    static const double valid[] = { 0.25, 0.333, 0.5, 0.75, 1.0, 1.7, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 };
     double best = 2.0, best_d = 1e9;
     for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); ++i) {
         double d = fabs(bw - valid[i]);
@@ -446,8 +447,8 @@ static double normalize_bw_mhz(double bw) {
 }
 
 static int dvbt_bw_uses_interp3(double bw_mhz) {
-    // 1.0, 1.7, 2.0 MHz use FPGA 3x 57-tap -67.6 dB FIR (keeps AD9363A Fs >= 3.43 MSPS
-    // and locks 2.0 MHz to 6.857143 MSPS for full-duplex with 6 MHz RX).
+    // 0.25..2.0 MHz use FPGA 3x 57-tap -67.6 dB FIR (keeps 0.75..2.0 MHz >= 2.57 MSPS without AD9361 FIR,
+    // enables 0.25..0.5 MHz via AD9361 4x hardware FIR, and locks 2.0 MHz to 6.857143 MSPS for full-duplex).
     return (bw_mhz <= 2.1) ? 1 : 0;
 }
 
@@ -610,34 +611,62 @@ static int rf_ensure_ad9361_clock(long target_fs_hz, int force_reset) {
     int got_adc  = (iio_dev_read_ll("cf-ad9361-lpc",          "in_voltage_sampling_frequency",  &adc_fs) == 0);
     if (!got_in && !got_out) return -1; // No AD9361 sysfs (host workstation)
 
+    int want_fir4 = ad9361_needs_fir4(target_fs_hz);
+    if (want_fir4 && target_fs_hz < AD9361_FIR4_MIN_FS_HZ) target_fs_hz = AD9361_FIR4_MIN_FS_HZ;
+
     int fir_active  = (got_ifir && in_fir != 0) || (got_ofir && out_fir != 0);
+    int fir_both_on = (got_ifir && in_fir != 0) && (got_ofir && out_fir != 0);
     int fs_mismatch = (got_in  && llabs(in_fs  - (long long)target_fs_hz) > 50LL) ||
                       (got_out && llabs(out_fs - (long long)target_fs_hz) > 50LL) ||
                       (got_dac && llabs(dac_fs - (long long)target_fs_hz) > 50LL) ||
                       (got_adc && llabs(adc_fs - (long long)target_fs_hz) > 50LL);
-    if (!force_reset && !fir_active && !fs_mismatch) {
-        return 0; // Already locked to target_fs_hz with FIR off (zero SPI disturbance)
+    if (!force_reset && !fs_mismatch && (want_fir4 ? fir_both_on : !fir_active)) {
+        return 0; // Already locked to target_fs_hz with matching FIR state (zero SPI disturbance)
     }
 
     (void)sysfs_write_str("ensm_mode", "fdd");
     (void)sysfs_write_str("trx_rate_governor", "nominal");
 
-    if (fir_active || force_reset || (got_in && in_fs < 2500000LL) || (got_out && out_fs < 2500000LL)) {
-        // Step through 3.072 MSPS first so AD9361 allows disabling any 2x/4x FIR cleanly
-        (void)sysfs_write_str("in_voltage_sampling_frequency", "3072000");
-        (void)sysfs_write_str("out_voltage_sampling_frequency", "3072000");
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%ld", target_fs_hz);
+    int rc_in = -1, rc_out = -1;
+
+    if (want_fir4) {
+        // Sub-2.083 MSPS narrowband mode: load 64-tap symmetric Blackman DEC 4 / INT 4 FIR
+        if (fir_both_on && !force_reset) {
+            rc_in  = sysfs_write_str("in_voltage_sampling_frequency", buf);
+            rc_out = sysfs_write_str("out_voltage_sampling_frequency", buf);
+        }
+        if (rc_in != 0 || rc_out != 0) {
+            // Step through 3.072 MSPS to cleanly unload any incompatible FIR before loading 4x FIR
+            (void)sysfs_write_str("in_voltage_sampling_frequency", "3072000");
+            (void)sysfs_write_str("out_voltage_sampling_frequency", "3072000");
+            (void)sysfs_write_str("in_out_voltage_filter_fir_en", "0");
+            (void)sysfs_write_str("in_voltage_filter_fir_en", "0");
+            (void)sysfs_write_str("out_voltage_filter_fir_en", "0");
+            char fir_cfg[2048];
+            if (ad9361_build_fir4_config(fir_cfg, sizeof(fir_cfg)) > 0) {
+                (void)sysfs_write_str("filter_fir_config", fir_cfg);
+                (void)sysfs_write_str("in_out_voltage_filter_fir_en", "1");
+            }
+            rc_in  = sysfs_write_str("in_voltage_sampling_frequency", buf);
+            rc_out = sysfs_write_str("out_voltage_sampling_frequency", buf);
+        }
+    } else {
+        if (fir_active || force_reset || (got_in && in_fs < 2500000LL) || (got_out && out_fs < 2500000LL)) {
+            // Step through 3.072 MSPS first so AD9361 allows disabling any 2x/4x FIR cleanly
+            (void)sysfs_write_str("in_voltage_sampling_frequency", "3072000");
+            (void)sysfs_write_str("out_voltage_sampling_frequency", "3072000");
+            (void)sysfs_write_str("in_out_voltage_filter_fir_en", "0");
+            (void)sysfs_write_str("in_voltage_filter_fir_en", "0");
+            (void)sysfs_write_str("out_voltage_filter_fir_en", "0");
+        }
+        rc_in  = sysfs_write_str("in_voltage_sampling_frequency", buf);
+        rc_out = sysfs_write_str("out_voltage_sampling_frequency", buf);
         (void)sysfs_write_str("in_out_voltage_filter_fir_en", "0");
         (void)sysfs_write_str("in_voltage_filter_fir_en", "0");
         (void)sysfs_write_str("out_voltage_filter_fir_en", "0");
     }
-
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%ld", target_fs_hz);
-    int rc_in  = sysfs_write_str("in_voltage_sampling_frequency", buf);
-    int rc_out = sysfs_write_str("out_voltage_sampling_frequency", buf);
-    (void)sysfs_write_str("in_out_voltage_filter_fir_en", "0");
-    (void)sysfs_write_str("in_voltage_filter_fir_en", "0");
-    (void)sysfs_write_str("out_voltage_filter_fir_en", "0");
 
     // Force Tezuka FPGA 8x TX interpolator / RX decimator back to 1x bypass
     iio_dev_set_rate("cf-ad9361-dds-core-lpc", "out_voltage_sampling_frequency", target_fs_hz);
@@ -651,14 +680,14 @@ static int rf_ensure_ad9361_clock(long target_fs_hz, int force_reset) {
     char rx_pr[128] = "", tx_pr[128] = "";
     (void)sysfs_read_str("rx_path_rates", rx_pr, sizeof(rx_pr));
     (void)sysfs_read_str("tx_path_rates", tx_pr, sizeof(tx_pr));
-    fprintf(stderr, "[tx_rf] AD9361 clock restore -> target=%ld Hz (in_fs=%lld out_fs=%lld in_fir=%lld out_fir=%lld rc=%d/%d)\n",
-            target_fs_hz, in_fs, out_fs, in_fir, out_fir, rc_in, rc_out);
+    fprintf(stderr, "[tx_rf] AD9361 clock restore -> target=%ld Hz (in_fs=%lld out_fs=%lld in_fir=%lld out_fir=%lld want_fir4=%d rc=%d/%d)\n",
+            target_fs_hz, in_fs, out_fs, in_fir, out_fir, want_fir4, rc_in, rc_out);
     if (rx_pr[0] || tx_pr[0]) {
         fprintf(stderr, "[tx_rf]   rx_path_rates: %s | tx_path_rates: %s\n", rx_pr, tx_pr);
     }
+    int fir_ok = want_fir4 ? (in_fir != 0 && out_fir != 0) : (in_fir == 0 && out_fir == 0);
     return (llabs(in_fs - (long long)target_fs_hz) <= 50LL &&
-            llabs(out_fs - (long long)target_fs_hz) <= 50LL &&
-            in_fir == 0 && out_fir == 0) ? 0 : -1;
+            llabs(out_fs - (long long)target_fs_hz) <= 50LL && fir_ok) ? 0 : -1;
 }
 
 static void rf_tx_restore_duplex_clock(void) {
@@ -677,16 +706,15 @@ static int rf_tx_prepare_muted(double freq_mhz, double bw_mhz) {
     if (target_fs != 6857143L) {
         (void)rf_ensure_ad9361_clock(target_fs, 0);
         g_tx_clock_custom = 1;
-        fprintf(stderr, "[tx_rf] Simplex TX clock -> %.6f MSPS (BW %.2g MHz, 3xFIR=%d)\n",
-                target_fs / 1e6, bw_mhz, dvbt_bw_uses_interp3(bw_mhz));
+        fprintf(stderr, "[tx_rf] Simplex TX clock -> %.6f MSPS (BW %.3g MHz, 3xFIR=%d, 4xAD9361FIR=%d)\n",
+                target_fs / 1e6, bw_mhz, dvbt_bw_uses_interp3(bw_mhz), ad9361_needs_fir4(target_fs));
     } else {
         // Duplex 2 MHz / 6 MHz: zero writes when already locked at 6.857143 MSPS + FIR off,
         // but automatically heals if an external SDR app left a different clock or FIR active!
         (void)rf_ensure_ad9361_clock(6857143L, 0);
         g_tx_clock_custom = 0;
     }
-    long bw_hz = (long)(bw_mhz * 1000000.0 + 500000.0);
-    if (bw_hz < 1000000L) bw_hz = 1000000L;
+    long bw_hz = ad9361_rf_bw_for_channel_hz(bw_mhz);
     long long freq_hz = (long long)(freq_mhz * 1e6 + 0.5);
     snprintf(buf, sizeof(buf), "%ld", bw_hz);
     (void)sysfs_write_str("out_voltage_rf_bandwidth", buf);
@@ -2166,8 +2194,9 @@ static void* tx_mod_thread(void* arg) {
                 int net_bps = use_hw_t2_tx ? (int)(t2_tx->fp.ts_bitrate_bps + 0.5)
                                            : dvbt_muxrate_bps(bw, fec_c, gi, mod_c);
                 int want_pkts = (int)(((double)net_bps / (188.0 * 8.0)) * 0.015 + 0.5);
-                want_pkts = ((want_pkts + 15) / 16) * 16;
-                if (want_pkts < 16)  want_pkts = 16;
+                int min_pkts = (net_bps < 600000) ? 8 : 16;
+                want_pkts = ((want_pkts + min_pkts - 1) / min_pkts) * min_pkts;
+                if (want_pkts < min_pkts) want_pkts = min_pkts;
                 if (want_pkts > 256) want_pkts = 256;
                 batch_target = want_pkts;
                 blk_bytes = (uint32_t)(want_pkts * 188);
@@ -3006,7 +3035,7 @@ static int presets_parse_array(const char* body, const char* key, DvbtPreset* ds
         pr.freq_mhz = fm;
 
         double bw = 2.0;
-        if (json_get_double(obuf, "bw_mhz", &bw) == 0 && isfinite(bw) && bw >= 1.0 && bw <= 8.0) pr.bw_mhz = normalize_bw_mhz(bw);
+        if (json_get_double(obuf, "bw_mhz", &bw) == 0 && isfinite(bw) && bw >= 0.2 && bw <= 8.0) pr.bw_mhz = normalize_bw_mhz(bw);
         else pr.bw_mhz = (strcmp(key, "rx") == 0) ? 6.0 : 2.0;
 
         char fec_raw[16] = "";
@@ -3047,14 +3076,14 @@ static size_t presets_build_json_locked(char* out, size_t sz) {
     for (int i = 0; i < g_rx_preset_cnt && pos + 200 < sz; ++i) {
         const DvbtPreset* p = &g_rx_presets[i];
         pos += (size_t)snprintf(out + pos, sz - pos,
-                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"fec_rate\":\"%s\",\"gi_sel\":%d}",
+                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.3g,\"fec_rate\":\"%s\",\"gi_sel\":%d}",
                                 (i > 0) ? "," : "", p->label, p->freq_mhz, p->bw_mhz, p->fec_rate, p->gi_sel);
     }
     pos += (size_t)snprintf(out + pos, sz - pos, "],\"tx\":[");
     for (int i = 0; i < g_tx_preset_cnt && pos + 220 < sz; ++i) {
         const DvbtPreset* p = &g_tx_presets[i];
         pos += (size_t)snprintf(out + pos, sz - pos,
-                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"modulation\":\"%s\"}",
+                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.3g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"modulation\":\"%s\"}",
                                 (i > 0) ? "," : "", p->label, p->freq_mhz, p->bw_mhz, p->fec_rate, p->gi_sel,
                                 p->modulation[0] ? p->modulation : "QPSK");
     }
@@ -3905,7 +3934,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              "{\"ok\":true,\"device_name\":\"%s\",\"standalone_fpga\":true,\"running\":%s,\"on_air\":%s,"
              "\"armed\":%s,\"auto_key\":%s,\"inhibit\":%s,\"sdr_disarmed\":%s,\"maia_available\":%s,"
              "\"hybrid_core\":%s,\"core_version\":\"%s\",\"core_brand\":\"%s\",\"ntsc_tx_ok\":true,"
-             "\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"standard\":\"%s\",\"t2_pp\":%d,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"gi_str\":\"%s\","
+             "\"freq_mhz\":%.3f,\"bw_mhz\":%.3g,\"standard\":\"%s\",\"t2_pp\":%d,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"gi_str\":\"%s\","
              "\"modulation\":\"%s\",\"mod_code\":%d,\"muxrate_bps\":%d,\"duplex_clock\":%s,"
              "\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"rf_port\":%d,\"rf_port_select\":%s,\"mux_enabled\":%s,"
              "\"allow_remote_gain\":%s,\"can_adjust_gain\":%s,"
@@ -7320,7 +7349,7 @@ int main(int argc, char** argv) {
                                 }
                             }
                             if (!isfinite(f) || f < 70.0 || f > 6000.0) f = g_tx.freq_mhz;
-                            if (!isfinite(bw) || bw < 1.0 || bw > 8.0) bw = g_tx.bw_mhz;
+                            if (!isfinite(bw) || bw < 0.2 || bw > 8.0) bw = g_tx.bw_mhz;
                             if (!isfinite(att)) att = g_tx.atten_db;
                             if (!isfinite(iqg)) iqg = g_tx.iq_gain_db;
                             if (!isfinite(gi_d)) gi_d = (double)g_tx.gi_sel;

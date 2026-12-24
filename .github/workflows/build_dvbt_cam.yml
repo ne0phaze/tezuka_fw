@@ -83,7 +83,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path app/dvbt_cam_rs/assets, build/dvbt-cam | Out-Null
-          python -c "import gzip, pathlib; [pathlib.Path('app/dvbt_cam_rs/assets/' + f + '.gz').write_bytes(gzip.compress(pathlib.Path('web/' + f).read_bytes(), 9, mtime=0)) for f in ('webcam.html', 'mpegts.js', 'fx_worker.js')]"
+          python -c "import gzip, pathlib; [pathlib.Path('app/dvbt_cam_rs/assets/' + f + '.gz').write_bytes(gzip.compress(pathlib.Path('web/' + f).read_bytes(), 9, mtime=0)) for f in ('webcam.html', 'mpegts.js', 'fx_worker.js', 'hevc_rx_player.js', 'hevc_dec_worker.js', 'hevc_dec.wasm')]"
       - name: Build Windows x64 Rust desktop app (MSVC static CRT, zero external crates)
         working-directory: app/dvbt_cam_rs
         shell: pwsh

@@ -31,7 +31,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VALID_BWS: [f64; 9] = [1.0, 1.7, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+const VALID_BWS: [f64; 13] = [0.25, 0.333, 0.5, 0.75, 1.0, 1.7, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
 
 #[cfg(unix)]
 extern "C" {
@@ -569,6 +569,7 @@ pub struct VideoDev {
     pub id: String,
     pub label: String,
     pub mjpeg: bool,
+    pub supports_1080p: bool,
     pub v4l2_formats: Vec<String>,
     pub v4l2_limited: bool,
     pub v4l2_bt709: bool,
@@ -797,7 +798,7 @@ impl AppConfig {
         if self.width < 160 || self.width > 3840 { self.width = 1920; }
         if self.height < 120 || self.height > 2160 { self.height = 1080; }
         self.fps = match self.fps.trim() {
-            "15" | "24" | "25" | "29.97" | "30" | "60" => self.fps.trim().to_string(),
+            "10" | "15" | "20" | "24" | "25" | "29.97" | "30" | "60" => self.fps.trim().to_string(),
             _ => "30".to_string(),
         };
         if self.profile != "low_latency" { self.profile = "high_quality".to_string(); }
@@ -817,7 +818,7 @@ impl AppConfig {
         self.sdr_pair_name = sanitize_pair_name(&self.sdr_pair_name);
         if self.tx_rf_port != 2 { self.tx_rf_port = 1; }
         if self.rx_rf_port != 2 { self.rx_rf_port = 1; }
-        if self.vbitrate_kbps < 250 || self.vbitrate_kbps > 24000 { self.vbitrate_kbps = 1350; }
+        if self.vbitrate_kbps < 64 || self.vbitrate_kbps > 24000 { self.vbitrate_kbps = 1350; }
         if self.abitrate_kbps < 32 || self.abitrate_kbps > 320 { self.abitrate_kbps = 192; }
         let ac = self.audio_codec.trim().to_ascii_lowercase();
         self.audio_codec = if ac == "mp2" || ac == "mpeg2" { "mp2".to_string() } else { "aac".to_string() };
@@ -1258,6 +1259,7 @@ pub fn detect_devices() -> DeviceList {
                     label: format!("{} ({})", card, dev),
                     id: dev,
                     mjpeg: has_mjpg,
+                    supports_1080p: true,
                     v4l2_formats: fmts,
                     v4l2_limited,
                     v4l2_bt709,
@@ -1428,6 +1430,7 @@ pub fn detect_devices() -> DeviceList {
                     id: dev_id,
                     label: clean_name.to_string(),
                     mjpeg: false,
+                    supports_1080p: false,
                     v4l2_formats: vec!["NV12".to_string()],
                     v4l2_limited: false,
                     v4l2_bt709: false,
@@ -1540,11 +1543,14 @@ pub fn detect_devices() -> DeviceList {
                         &["ffmpeg", "-hide_banner", "-list_options", "true", "-f", "dshow", "-i", &varg],
                         4000,
                     );
-                    let mjpg = perr.to_ascii_lowercase().contains("vcodec=mjpeg");
+                    let perr_lc = perr.to_ascii_lowercase();
+                    let mjpg = perr_lc.contains("vcodec=mjpeg");
+                    let sup_1080p = perr_lc.contains("1920x1080") || !perr_lc.contains("1280x720");
                     dl.videos.push(VideoDev {
                         id: name.clone(),
                         label: name.clone(),
                         mjpeg: mjpg,
+                        supports_1080p: sup_1080p,
                         v4l2_formats: if mjpg { vec!["MJPG".to_string()] } else { Vec::new() },
                         v4l2_limited: false,
                         v4l2_bt709: false,
@@ -3333,22 +3339,24 @@ impl CamEngine {
                             }
                         }
                         if ffmpeg_ok {
-                            let cands: [&[&str]; 4] = [
-                                &["-cbr", "true", "-strict_gop", "1"],
-                                &["-cbr", "true"],
-                                &["-strict_gop", "1"],
-                                &[],
+                            // Probe h264_nvenc across strict ULL -> LL -> legacy preset flags
+                            // so Pascal (GTX 10xx) and varying NVIDIA driver / FFmpeg combos succeed reliably.
+                            let h264_cands: [&[&str]; 5] = [
+                                &["-preset", "p1", "-tune", "ull", "-rc", "cbr", "-cbr", "true", "-strict_gop", "1", "-zerolatency", "1", "-delay", "0"],
+                                &["-preset", "p1", "-tune", "ull", "-rc", "cbr", "-cbr", "true", "-zerolatency", "1", "-delay", "0"],
+                                &["-preset", "p1", "-tune", "ll", "-rc", "cbr", "-zerolatency", "1"],
+                                &["-preset", "p1", "-rc", "cbr", "-zerolatency", "1"],
+                                &["-preset", "fast", "-rc", "cbr"],
                             ];
-                            for extra in cands {
+                            for extra in h264_cands {
                                 let mut cmd: Vec<&str> = vec![
                                     "ffmpeg", "-hide_banner", "-loglevel", "error",
-                                    "-f", "lavfi", "-i", "color=c=black:s=1920x1080:r=30:d=0.1",
+                                    "-f", "lavfi", "-i", "color=c=black:s=640x360:r=30:d=0.1",
                                     "-c:v", "h264_nvenc", "-profile:v", "baseline", "-level:v", "4.0",
-                                    "-preset", "p1", "-tune", "ull", "-rc", "cbr",
                                 ];
                                 cmd.extend_from_slice(extra);
                                 cmd.extend_from_slice(&[
-                                    "-zerolatency", "1", "-delay", "0", "-bf", "0", "-no-scenecut", "1", "-aud", "1",
+                                    "-bf", "0", "-no-scenecut", "1", "-aud", "1",
                                     "-b:v", "1350k", "-minrate", "1350k", "-maxrate", "1350k", "-bufsize", "270k",
                                     "-f", "null", "-",
                                 ]);
@@ -3357,18 +3365,34 @@ impl CamEngine {
                                     ok = true;
                                     extra_ok = extra.iter().map(|x| x.to_string()).collect();
                                     probe_err.clear();
-                                    let (rc2, _, _) = run_cmd_capture(
-                                        &[
-                                            "ffmpeg", "-hide_banner", "-loglevel", "error",
-                                            "-f", "lavfi", "-i", "color=c=black:s=256x144:r=30:d=0.1",
-                                            "-c:v", "hevc_nvenc", "-preset", "p1", "-tune", "ll", "-forced-idr", "1", "-f", "null", "-",
-                                        ],
-                                        6000,
-                                    );
-                                    hevc_nv = rc2 == 0;
                                     break;
                                 }
                                 probe_err = err_out.trim().to_string();
+                            }
+                            // Probe hevc_nvenc independently (even if h264_nvenc baseline profile failed)
+                            let hevc_cands: [&[&str]; 3] = [
+                                &["-preset", "p1", "-tune", "ll", "-rc", "cbr", "-zerolatency", "1"],
+                                &["-preset", "p1", "-rc", "cbr"],
+                                &["-preset", "fast", "-rc", "cbr"],
+                            ];
+                            for hextra in hevc_cands {
+                                let mut cmd2: Vec<&str> = vec![
+                                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                                    "-f", "lavfi", "-i", "color=c=black:s=256x144:r=30:d=0.1",
+                                    "-c:v", "hevc_nvenc", "-profile:v", "main",
+                                ];
+                                cmd2.extend_from_slice(hextra);
+                                cmd2.extend_from_slice(&["-forced-idr", "1", "-f", "null", "-"]);
+                                let (rc2, _, err2) = run_cmd_capture(&cmd2, 6000);
+                                if rc2 == 0 {
+                                    hevc_nv = true;
+                                    if !ok && extra_ok.is_empty() {
+                                        extra_ok = hextra.iter().map(|x| x.to_string()).collect();
+                                    }
+                                    break;
+                                } else if probe_err.is_empty() {
+                                    probe_err = err2.trim().to_string();
+                                }
                             }
                         }
                     }
@@ -4444,9 +4468,11 @@ impl CamEngine {
             "-i".to_string(), "pipe:0".to_string(),
         ]);
         if has_pip {
-            let cap_fps = if s.cfg.fps == "29.97" || s.cfg.fps == "30" { "30" } else { s.cfg.fps.as_str() };
-            let (cw, ch) = if s.cfg.pip_swap {
-                if w > 1280 || h > 720 { (1920, 1080) } else { (1280, 720) }
+            let cap_fps = if s.cfg.fps.parse::<f64>().unwrap_or(30.0) <= 30.0 { "30" } else { s.cfg.fps.as_str() };
+            let vdev_info = s.devices.videos.iter().find(|v| v.id == s.cfg.video_dev);
+            let pip_1080 = vdev_info.map(|v| v.mjpeg && v.supports_1080p).unwrap_or(false);
+            let (cw, ch) = if pip_1080 || (s.cfg.pip_swap && (w > 1280 || h > 720)) {
+                (1920, 1080)
             } else {
                 (1280, 720)
             };
@@ -4503,9 +4529,11 @@ impl CamEngine {
             "-i".to_string(), "pipe:0".to_string(),
         ]);
         if has_pip {
-            let cap_fps = if s.cfg.fps == "29.97" || s.cfg.fps == "30" { "30" } else { s.cfg.fps.as_str() };
-            let (cw, ch) = if s.cfg.pip_swap {
-                if w > 1280 || h > 720 { (1920, 1080) } else { (1280, 720) }
+            let cap_fps = if s.cfg.fps.parse::<f64>().unwrap_or(30.0) <= 30.0 { "30" } else { s.cfg.fps.as_str() };
+            let vdev_info = s.devices.videos.iter().find(|v| v.id == s.cfg.video_dev);
+            let pip_1080 = vdev_info.map(|v| v.mjpeg && v.supports_1080p).unwrap_or(false);
+            let (cw, ch) = if pip_1080 || (s.cfg.pip_swap && (w > 1280 || h > 720)) {
+                (1920, 1080)
             } else {
                 (1280, 720)
             };
@@ -4568,16 +4596,20 @@ impl CamEngine {
     fn build_capture_inputs(&self, s: &EngineState, with_audio: bool) -> (Vec<String>, String) {
         let w = s.cfg.width.clamp(160, 3840);
         let h = s.cfg.height.clamp(120, 2160);
-        let cap_fps = if s.cfg.fps == "29.97" || s.cfg.fps == "30" {
+        let req_fps = s.cfg.fps.parse::<f64>().unwrap_or(30.0);
+        let cap_fps = if req_fps <= 30.0 {
             "30".to_string()
         } else {
             s.cfg.fps.clone()
         };
         let vdev_info = s.devices.videos.iter().find(|v| v.id == s.cfg.video_dev);
         let use_mjpeg = vdev_info.map(|v| v.mjpeg).unwrap_or(true);
+        let sup_1080p = vdev_info.map(|v| v.supports_1080p).unwrap_or(true);
         let v4l2_lim = vdev_info.map(|v| v.v4l2_limited).unwrap_or(false);
-        let (cap_w, cap_h) = if use_mjpeg && !((w == 1920 && h == 1080) || (w == 1280 && h == 720)) {
-            if w > 1280 || h > 720 { (1920, 1080) } else { (1280, 720) }
+        let (cap_w, cap_h) = if use_mjpeg && w <= 1920 && h <= 1080 {
+            // Capture webcams (e.g. OBSBOT Tiny) in native 1080p MJPEG @ 30fps (or 720p on 720p-only cams)
+            // and downscale in FFmpeg so lower encode resolutions never force slow uncompressed YUY2 UVC modes.
+            if sup_1080p { (1920, 1080) } else if w <= 1280 && h <= 720 { (1280, 720) } else { (w, h) }
         } else {
             (w, h)
         };
@@ -4932,8 +4964,9 @@ impl CamEngine {
             let max_total_kbps = ((muxrate as f64 / 1000.0) * 0.86).floor() as i32;
             let max_ab = (max_total_kbps * 35 / 100).clamp(32, 320);
             let ab = s.cfg.abitrate_kbps.clamp(32, max_ab);
-            let max_vb = (((max_total_kbps - ab) / 50) * 50).clamp(150, 24000);
-            let vb = s.cfg.vbitrate_kbps.clamp(150, max_vb);
+            let step = if max_total_kbps < 500 { 10 } else { 50 };
+            let max_vb = (((max_total_kbps - ab) / step) * step).clamp(64, 24000);
+            let vb = s.cfg.vbitrate_kbps.clamp(64, max_vb);
             if vb < s.cfg.vbitrate_kbps || ab < s.cfg.abitrate_kbps {
                 eprintln!(
                     "[tx] Clamped bitrate to RF budget ({:.3} Mbps mux): video {}->{}k, audio {}->{}k",
@@ -4987,19 +5020,26 @@ impl CamEngine {
                         if self.gpu_name.is_empty() { "GPU" } else { &self.gpu_name },
                         nv_preset
                     );
-                    // Use -tune ll (NOT ull single-frame VBV) on HEVC NVENC so Pascal/Turing GPUs
-                    // allocate adequate bits to closed-GOP IDR frames without blocking/reference artifacts.
-                    let mut v: Vec<String> = [
-                        "-c:v", "hevc_nvenc", "-profile:v", "main",
-                        "-preset", nv_preset, "-tune", "ll", "-rc", "cbr",
-                    ]
-                    .iter()
-                    .map(|x| x.to_string())
-                    .collect();
-                    v.extend(self.nvenc_extra.iter().cloned());
+                    let mut v: Vec<String> = vec!["-c:v".to_string(), "hevc_nvenc".to_string(), "-profile:v".to_string(), "main".to_string()];
+                    if self.nvenc_extra.iter().any(|x| x == "-preset") {
+                        // Use exact probed flags, swapping -tune ull -> ll for HEVC IDR stability
+                        let mut skip_next = false;
+                        for (idx, tok) in self.nvenc_extra.iter().enumerate() {
+                            if skip_next { skip_next = false; continue; }
+                            if tok == "-tune" && self.nvenc_extra.get(idx + 1).map(|s| s.as_str()) == Some("ull") {
+                                v.push("-tune".to_string());
+                                v.push("ll".to_string());
+                                skip_next = true;
+                            } else {
+                                v.push(tok.clone());
+                            }
+                        }
+                    } else {
+                        v.extend(["-preset", nv_preset, "-tune", "ll", "-rc", "cbr", "-zerolatency", "1"].iter().map(|x| x.to_string()));
+                        v.extend(self.nvenc_extra.iter().cloned());
+                    }
                     v.extend([
-                        "-zerolatency".to_string(), "1".to_string(),
-                        "-delay".to_string(), "0".to_string(), "-bf".to_string(), "0".to_string(),
+                        "-bf".to_string(), "0".to_string(),
                         "-g".to_string(), gop.to_string(), "-forced-idr".to_string(), "1".to_string(),
                         "-no-scenecut".to_string(), "1".to_string(),
                         "-aud".to_string(), "1".to_string(),
@@ -5028,7 +5068,7 @@ impl CamEngine {
                     let threads = if is_low_lat { ncpu.min(3) } else { ncpu.min(4) };
                     s.active_encoder = format!("HEVC x265 (CPU · ultrafast · {}T)", threads);
                     let x265p = format!(
-                        "pools={}:frame-threads=1:open-gop=0:repeat-headers=1:aud=1:bframes=0:b-adapt=0:ref=1:rc-lookahead=0:cutree=0:strict-cbr=1:keyint={}:min-keyint={}:scenecut=0:vbv-maxrate={}:vbv-bufsize={}:log-level=error",
+                        "pools={}:frame-threads=1:open-gop=0:repeat-headers=1:aud=1:bframes=0:b-adapt=0:ref=1:rc-lookahead=0:cutree=0:no-sao=1:early-skip=1:fast-intra=1:no-strong-intra-smoothing=1:ctu=32:max-tu-size=16:strict-cbr=1:keyint={}:min-keyint={}:scenecut=0:vbv-maxrate={}:vbv-bufsize={}:log-level=error",
                         threads, gop, gop, vb, buf_kbps
                     );
                     vec![
@@ -5048,16 +5088,18 @@ impl CamEngine {
                     if self.gpu_name.is_empty() { "GPU" } else { &self.gpu_name },
                     nv_preset
                 );
-                let mut v: Vec<String> = [
-                    "-c:v", "h264_nvenc", "-profile:v", "baseline", "-level:v", h264_lvl,
-                    "-preset", nv_preset, "-tune", "ull", "-rc", "cbr",
-                ]
-                .iter()
-                .map(|x| x.to_string())
-                .collect();
-                v.extend(self.nvenc_extra.iter().cloned());
+                let mut v: Vec<String> = vec![
+                    "-c:v".to_string(), "h264_nvenc".to_string(),
+                    "-profile:v".to_string(), "baseline".to_string(),
+                    "-level:v".to_string(), h264_lvl.to_string(),
+                ];
+                if self.nvenc_extra.iter().any(|x| x == "-preset") {
+                    v.extend(self.nvenc_extra.iter().cloned());
+                } else {
+                    v.extend(["-preset", nv_preset, "-tune", "ull", "-rc", "cbr", "-zerolatency", "1", "-delay", "0"].iter().map(|x| x.to_string()));
+                    v.extend(self.nvenc_extra.iter().cloned());
+                }
                 v.extend([
-                    "-zerolatency".to_string(), "1".to_string(), "-delay".to_string(), "0".to_string(),
                     "-bf".to_string(), "0".to_string(), "-g".to_string(), gop.to_string(),
                     "-no-scenecut".to_string(), "1".to_string(), "-aud".to_string(), "1".to_string(),
                     "-b:v".to_string(), format!("{}k", vb), "-minrate".to_string(), format!("{}k", vb),
@@ -5214,7 +5256,7 @@ impl CamEngine {
                     format!(
                         "[0:v]{pre},split=2[vtx0][vp0];\
                          [vtx0]format=yuv420p{ovl}[vtx];\
-                         [vp0]scale=960:-2:in_range=tv:out_range=full:in_color_matrix=bt709:out_color_matrix=bt601:flags=fast_bilinear,format=yuvj420p[vprev]",
+                         [vp0]fps=15,scale=640:-2:in_range=tv:out_range=full:in_color_matrix=bt709:out_color_matrix=bt601:flags=fast_bilinear,format=yuvj420p[vprev]",
                         pre = s0_pre, ovl = overlay_chain
                     )
                 } else if !s.cfg.pip_swap {
@@ -5223,7 +5265,7 @@ impl CamEngine {
                          [1:v]fps={fps},setpts=PTS-STARTPTS,scale={pw}:{ph}:in_range={ir}:out_range=tv:in_color_matrix={im}:out_color_matrix=bt709:flags=fast_bilinear,format=yuv420p,pad=iw+8:ih+8:4:4:color=0x22262e[pip];\
                          [base][pip]overlay=x={ox}:y={oy}:shortest=0:eof_action=repeat,split=2[vtx0][vp0];\
                          [vtx0]format=yuv420p{ovl}[vtx];\
-                         [vp0]scale=960:-2:in_range=tv:out_range=full:in_color_matrix=bt709:out_color_matrix=bt601:flags=fast_bilinear,format=yuvj420p[vprev]",
+                         [vp0]fps=15,scale=640:-2:in_range=tv:out_range=full:in_color_matrix=bt709:out_color_matrix=bt601:flags=fast_bilinear,format=yuvj420p[vprev]",
                         pre = s0_pre, fps = out_fps, pw = pip_w, ph = pip_h, ir = in_r, im = in_m, ox = ox, oy = oy, ovl = overlay_chain
                     )
                 } else {
@@ -5232,7 +5274,7 @@ impl CamEngine {
                          [0:v]{pre},pad=iw+8:ih+8:4:4:color=0x22262e[pip];\
                          [base][pip]overlay=x={ox}:y={oy}:shortest=0:eof_action=repeat,split=2[vtx0][vp0];\
                          [vtx0]format=yuv420p{ovl}[vtx];\
-                         [vp0]scale=960:-2:in_range=tv:out_range=full:in_color_matrix=bt709:out_color_matrix=bt601:flags=fast_bilinear,format=yuvj420p[vprev]",
+                         [vp0]fps=15,scale=640:-2:in_range=tv:out_range=full:in_color_matrix=bt709:out_color_matrix=bt601:flags=fast_bilinear,format=yuvj420p[vprev]",
                         fps = out_fps, w = w, h = h, ir = in_r, im = in_m, pre = s0_pre, ox = ox, oy = oy, ovl = overlay_chain
                     )
                 }
@@ -5240,7 +5282,7 @@ impl CamEngine {
                 format!(
                     "[0:v]fps={},split=2[vtx0][vp0];\
                      [vtx0]scale={}:{}:in_range={}:out_range=tv:in_color_matrix={}:out_color_matrix=bt709:flags=fast_bilinear,format=yuv420p{}[vtx];\
-                     [vp0]scale=960:-2:in_range={}:out_range=full:in_color_matrix={}:out_color_matrix=bt601:flags=fast_bilinear,format=yuvj420p[vprev]",
+                     [vp0]fps=15,scale=640:-2:in_range={}:out_range=full:in_color_matrix={}:out_color_matrix=bt601:flags=fast_bilinear,format=yuvj420p[vprev]",
                     out_fps, s.cfg.width, s.cfg.height, in_r, in_m, overlay_chain, in_r, in_m
                 )
             };
@@ -5287,9 +5329,9 @@ impl CamEngine {
             ]);
             if !skip_prev || pip_on {
                 c.extend([
-                    "-map".to_string(), "[vprev]".to_string(), "-threads".to_string(), "2".to_string(),
+                    "-map".to_string(), "[vprev]".to_string(), "-threads".to_string(), "1".to_string(),
                     "-c:v".to_string(), "mjpeg".to_string(),
-                    "-q:v".to_string(), "4".to_string(), "-flush_packets".to_string(), "1".to_string(),
+                    "-q:v".to_string(), "6".to_string(), "-flush_packets".to_string(), "1".to_string(),
                     "-f".to_string(), "image2pipe".to_string(), "pipe:1".to_string(),
                 ]);
             }

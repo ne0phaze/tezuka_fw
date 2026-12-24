@@ -6,7 +6,7 @@ OUT_DIR ?= ../../build/dvbt-cam
 
 all: linux
 
-assets: assets/webcam.html.gz assets/mpegts.js.gz assets/fx_worker.js.gz
+assets: assets/webcam.html.gz assets/mpegts.js.gz assets/fx_worker.js.gz assets/hevc_rx_player.js.gz assets/hevc_dec_worker.js.gz assets/hevc_dec.wasm.gz
 
 assets/webcam.html.gz: ../../web/webcam.html
 	@mkdir -p assets
@@ -19,6 +19,18 @@ assets/mpegts.js.gz: ../../web/mpegts.js
 assets/fx_worker.js.gz: ../../web/fx_worker.js
 	@mkdir -p assets
 	gzip -9 -n -c ../../web/fx_worker.js > assets/fx_worker.js.gz
+
+assets/hevc_rx_player.js.gz: ../../web/hevc_rx_player.js
+	@mkdir -p assets
+	gzip -9 -n -c ../../web/hevc_rx_player.js > assets/hevc_rx_player.js.gz
+
+assets/hevc_dec_worker.js.gz: ../../web/hevc_dec_worker.js
+	@mkdir -p assets
+	gzip -9 -n -c ../../web/hevc_dec_worker.js > assets/hevc_dec_worker.js.gz
+
+assets/hevc_dec.wasm.gz: ../../web/hevc_dec.wasm
+	@mkdir -p assets
+	gzip -9 -n -c ../../web/hevc_dec.wasm > assets/hevc_dec.wasm.gz
 
 linux: assets
 	@mkdir -p $(OUT_DIR)

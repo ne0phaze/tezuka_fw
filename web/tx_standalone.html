@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tezuka · DVB-T Transmitter</title>
+<title>Tezuka · DVB-T Transmitter v1.15.0</title>
 <style>
   :root {
     --bg: oklch(0.165 0.004 80);
@@ -119,6 +119,7 @@
 <header>
   <h1 id="tx-page-title">Tezuka &middot; DVB-T Transmitter</h1>
   <div class="badges">
+    <span class="badge" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--accent);border-color:color-mix(in oklab, var(--accent) 45%, transparent);" title="Tezuka DVB-T Firmware Version">v1.15.0</span>
     <span id="b-hybrid" class="badge ok" style="display:none;font-weight:700;border-color:rgba(74,222,128,0.6);" title="Combined DVB-T + DVB-T2 Hybrid FPGA Core">HYBRID DVB-T / T2 v1.0</span>
     <span id="b-state" class="badge">IDLE (MUTED)</span>
     <span id="b-fpga" class="badge">FPGA TX: --</span>
@@ -176,6 +177,10 @@
       <label><span>Channel Bandwidth, Modulation, FEC &amp; Guard Interval</span><span class="mono" id="lbl-mux-info">2.011 Mbps net TS</span></label>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
         <select id="f-bw" title="Channel Bandwidth">
+          <option value="0.25">250 kHz</option>
+          <option value="0.333">333 kHz</option>
+          <option value="0.5">500 kHz</option>
+          <option value="0.75">750 kHz</option>
           <option value="1">1 MHz</option>
           <option value="1.7">1.7 MHz</option>
           <option value="2" selected>2 MHz</option>

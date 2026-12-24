@@ -18,6 +18,7 @@ CXXFLAGS=(
   --target=wasm32-wasi
   --sysroot="${WASI_SDK}/share/wasi-sysroot"
   -O3
+  -msimd128
   -fno-exceptions
   -fno-rtti
   -DNDEBUG

@@ -136,9 +136,9 @@ SSLEOF
     # On Maia-free cores (e.g. Hybrid DVB-T / T2 Core v1.0), maia-httpd is not running on :80/:443.
     # Proxy :80 (HTTP) and :443 (HTTPS) -> 127.0.0.1:8089 so local LAN access always works.
     if ! pidof maia-httpd >/dev/null 2>&1; then
-      ( echo $$ > /tmp/dvbt_web80.pid; exec socat TCP-LISTEN:80,reuseaddr,fork,nodelay TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay ) >/dev/null 2>&1 </dev/null &
+      sh -c 'echo $$ > /tmp/dvbt_web80.pid; exec socat TCP-LISTEN:80,reuseaddr,fork,nodelay TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay' >/dev/null 2>&1 </dev/null &
       if [ -f /mnt/jffs2/maia-httpd.crt ] && [ -f /mnt/jffs2/maia-httpd.key ]; then
-        ( echo $$ > /tmp/dvbt_web443.pid; OPENSSL_CONF=/tmp/dvbt_openssl.cnf exec socat OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay ) >/dev/null 2>&1 </dev/null &
+        sh -c 'echo $$ > /tmp/dvbt_web443.pid; OPENSSL_CONF=/tmp/dvbt_openssl.cnf exec socat OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay' >/dev/null 2>&1 </dev/null &
       fi
     fi
 

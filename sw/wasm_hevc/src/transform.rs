@@ -279,10 +279,18 @@ pub fn fdct_16x16(res: &[i16; 256], out: &mut [i32; 256]) {
 
 pub fn idct_16x16(deq: &[i32; 256], out: &mut [i16; 256]) {
     let mut tmp = [0i32; 256];
-    // Vertical pass (shift = 7)
+    // Vertical pass (shift = 7) — skip all-zero high-frequency columns
     for x in 0..16 {
         let mut c = [0i32; 16];
-        for i in 0..16 { c[i] = deq[i * 16 + x]; }
+        let mut nz = 0i32;
+        for i in 0..16 {
+            let v = deq[i * 16 + x];
+            c[i] = v;
+            nz |= v;
+        }
+        if nz == 0 {
+            continue;
+        }
         let eee0 = 64 * c[0] + 64 * c[8];
         let eee1 = 64 * c[0] - 64 * c[8];
         let eeo0 = 83 * c[4] + 36 * c[12];

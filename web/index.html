@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tezuka · DVB-T Receiver</title>
+<title>Tezuka · DVB-T Receiver v1.15.0</title>
 <style>
   :root {
     --bg: oklch(0.165 0.004 80);
@@ -307,6 +307,7 @@
 <header>
   <h1 id="rx-page-title">Tezuka &middot; DVB-T Receiver</h1>
   <div class="badges">
+    <span class="badge" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--accent);border-color:color-mix(in oklab, var(--accent) 45%, transparent);" title="Tezuka DVB-T Firmware Version">v1.15.0</span>
     <span id="b-hybrid" class="badge ok" style="display:none;font-weight:700;border-color:rgba(74,222,128,0.6);" title="Combined DVB-T + DVB-T2 Hybrid FPGA Core">HYBRID DVB-T / T2 v1.0</span>
     <span id="b-vcodec" class="badge" style="display:none;font-weight:700;"></span>
     <span id="b-netlock" class="badge warn" style="display:none;">NET LOCK (ADMIN ONLY)</span>
@@ -422,6 +423,10 @@
       <label for="f-bw"><span>DVB-T Channel Bandwidth</span><span id="lbl-cur-fs">--</span></label>
       <select id="f-bw">
         <option value="auto" selected>Auto (2 / 6 MHz · Full-Duplex)</option>
+        <option value="0.25">250 kHz (0.25 MHz · 4x FIR)</option>
+        <option value="0.333">333 kHz (0.333 MHz · 4x FIR)</option>
+        <option value="0.5">500 kHz (0.5 MHz · 4x FIR)</option>
+        <option value="0.75">750 kHz (0.75 MHz)</option>
         <option value="1">1 MHz</option>
         <option value="1.7">1.7 MHz</option>
         <option value="2">2 MHz</option>
@@ -431,9 +436,9 @@
         <option value="6">6 MHz</option>
         <option value="7">7 MHz</option>
         <option value="8">8 MHz</option>
-        <option value="custom">Custom (Test 0.5–16 MHz)...</option>
+        <option value="custom">Custom (Test 0.2–16 MHz)...</option>
       </select>
-      <input type="number" id="f-bw-custom" step="0.1" min="0.5" max="16" value="8.0" placeholder="Custom BW (MHz)" style="display:none;margin-top:6px;">
+      <input type="number" id="f-bw-custom" step="0.05" min="0.2" max="16" value="8.0" placeholder="Custom BW (MHz)" style="display:none;margin-top:6px;">
     </div>
 
     <div class="form-row">
@@ -504,7 +509,7 @@
 </div>
 
 <script src="./mpegts.js"></script>
-<script src="./hevc_rx_player.js?v=1"></script>
+<script src="./hevc_rx_player.js?v=2"></script>
 <script>
 const IS_EMBED = (window.self !== window.top) || window.location.search.includes('embed=1');
 if (IS_EMBED) {
@@ -596,10 +601,10 @@ function getSelectedBwMhz() {
   if (sel && sel.value === 'auto') return 'auto';
   if (sel && sel.value === 'custom') {
     const v = parseFloat(document.getElementById('f-bw-custom')?.value);
-    return (isFinite(v) && v >= 0.5 && v <= 16.0) ? Number(v.toFixed(2)) : 6.0;
+    return (isFinite(v) && v >= 0.2 && v <= 16.0) ? Number(v.toFixed(3)) : 6.0;
   }
   const v = parseFloat(sel?.value);
-  return (isFinite(v) && v >= 0.5 && v <= 16.0) ? v : 6.0;
+  return (isFinite(v) && v >= 0.2 && v <= 16.0) ? v : 6.0;
 }
 function setSelectedBwMhz(bw) {
   const sel = document.getElementById('f-bw');
@@ -611,15 +616,15 @@ function setSelectedBwMhz(bw) {
     return;
   }
   const v = Number(bw);
-  if (!isFinite(v) || v < 0.5 || v > 16.0) return;
-  const std = [1, 1.7, 2, 3, 4, 5, 6, 7, 8];
-  const hit = std.find((s) => Math.abs(s - v) < 0.06);
+  if (!isFinite(v) || v < 0.2 || v > 16.0) return;
+  const std = [0.25, 0.333, 0.5, 0.75, 1, 1.7, 2, 3, 4, 5, 6, 7, 8];
+  const hit = std.find((s) => Math.abs(s - v) < 0.03);
   if (hit != null) {
     sel.value = String(hit);
     if (cust) cust.style.display = 'none';
   } else {
     sel.value = 'custom';
-    if (cust) { cust.style.display = ''; cust.value = v.toFixed(2); }
+    if (cust) { cust.style.display = ''; cust.value = v.toFixed(3); }
   }
 }
 function updateCustomBwUI() {
@@ -1350,6 +1355,19 @@ function stopPlayer() {
   destroyPlayerOnly();
   setRxStandbyUi('stopped');
   playerInfo.textContent = 'Player: stopped';
+}
+
+// Auto-pause background dashboard RX decoder when the Webcam tab claims RX (avoids duplicate 23% WASM decoders)
+if (typeof BroadcastChannel !== 'undefined') {
+  try {
+    const _rxClaimBc = new BroadcastChannel('tezuka_rx_claim');
+    _rxClaimBc.onmessage = (ev) => {
+      if (ev && ev.data && ev.data.type === 'claim' && wantPlay) {
+        stopPlayer();
+        playerInfo.textContent = 'Paused (active in Webcam tab — click Play to resume here)';
+      }
+    };
+  } catch (e) {}
 }
 
 video.addEventListener('error', () => scheduleReconnect('Media reset'));
