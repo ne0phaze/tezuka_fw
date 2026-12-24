@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 static EMBEDDED_WEBCAM_HTML_GZ: &[u8] = include_bytes!("../assets/webcam.html.gz");
 static EMBEDDED_MPEGTS_JS_GZ: &[u8] = include_bytes!("../assets/mpegts.js.gz");
 static EMBEDDED_FX_WORKER_JS_GZ: &[u8] = include_bytes!("../assets/fx_worker.js.gz");
+static EMBEDDED_HEVC_RX_PLAYER_JS_GZ: &[u8] = include_bytes!("../assets/hevc_rx_player.js.gz");
+static EMBEDDED_HEVC_DEC_WORKER_JS_GZ: &[u8] = include_bytes!("../assets/hevc_dec_worker.js.gz");
+static EMBEDDED_HEVC_DEC_WASM_GZ: &[u8] = include_bytes!("../assets/hevc_dec.wasm.gz");
 
 fn embedded_stock_bg(id: &str) -> Option<&'static [u8]> {
     match id {
@@ -502,7 +505,7 @@ fn proxy_rx_http_stream(
 }
 
 // Local low-latency HEVC (H.265) -> H.264 MPEG-TS transcode proxy for browsers without native hvc1 MSE support
-fn proxy_rx_transcode_h264(client: &mut TcpStream, sdr_ip: &str, sdr_tok: &str, stop_flag: &'static AtomicBool) {
+fn proxy_rx_transcode_h264(client: &mut TcpStream, sdr_ip: &str, sdr_tok: &str, use_nvenc: bool, stop_flag: &'static AtomicBool) {
     if sdr_ip.is_empty() || !is_safe_host(sdr_ip) {
         send_http_bytes(client, 400, "text/plain", b"No SDR IP configured");
         return;
@@ -522,9 +525,22 @@ fn proxy_rx_transcode_h264(client: &mut TcpStream, sdr_ip: &str, sdr_tok: &str, 
         "-analyzeduration", "250000", "-probesize", "131072",
         "-f", "mpegts", "-i", &format!("http://{}:8088/stream.ts", sdr_ip),
         "-map", "0:v:0", "-map", "0:a?",
-        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-threads", "3",
-        "-x264-params", "sliced-threads=1:bframes=0:rc-lookahead=0:sync-lookahead=0:repeat-headers=1:aud=1:keyint=30:min-keyint=30:scenecut=0",
-        "-pix_fmt", "yuv420p", "-g", "30", "-b:v", "3500k",
+    ]);
+    if use_nvenc {
+        cmd.args([
+            "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-rc", "cbr",
+            "-zerolatency", "1", "-bf", "0", "-g", "30", "-b:v", "3000k",
+            "-pix_fmt", "yuv420p",
+        ]);
+    } else {
+        cmd.args([
+            "-vf", "scale=min(1280\\,iw):-2:flags=fast_bilinear",
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-threads", "2",
+            "-x264-params", "sliced-threads=1:bframes=0:rc-lookahead=0:sync-lookahead=0:repeat-headers=1:aud=1:keyint=30:min-keyint=30:scenecut=0",
+            "-pix_fmt", "yuv420p", "-g", "30", "-b:v", "2200k",
+        ]);
+    }
+    cmd.args([
         "-c:a", "copy",
         "-flush_packets", "1", "-muxdelay", "0", "-muxpreload", "0", "-max_interleave_delta", "50000",
         "-f", "mpegts", "-mpegts_flags", "+resend_headers", "pipe:1",
@@ -745,6 +761,9 @@ fn handle_parsed_request(
         match path.as_str() {
             "/" | "/index.html" | "/webcam.html" => load_asset(&mut client, "webcam.html", EMBEDDED_WEBCAM_HTML_GZ, "text/html; charset=utf-8"),
             "/mpegts.js" => load_asset(&mut client, "mpegts.js", EMBEDDED_MPEGTS_JS_GZ, "application/javascript; charset=utf-8"),
+            "/hevc_rx_player.js" => load_asset(&mut client, "hevc_rx_player.js", EMBEDDED_HEVC_RX_PLAYER_JS_GZ, "application/javascript; charset=utf-8"),
+            "/hevc_dec_worker.js" => load_asset(&mut client, "hevc_dec_worker.js", EMBEDDED_HEVC_DEC_WORKER_JS_GZ, "application/javascript; charset=utf-8"),
+            "/hevc_dec.wasm" => load_asset(&mut client, "hevc_dec.wasm", EMBEDDED_HEVC_DEC_WASM_GZ, "application/wasm"),
             "/api/status" => {
                 send_http_json(&mut client, &engine.status_json(), 200);
             }
@@ -1085,10 +1104,11 @@ fn handle_parsed_request(
                     let s = engine.state.lock().unwrap();
                     (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone())
                 };
+                let use_nv = engine.nvenc_ok;
                 let want_tc = parse_query_str(&query, "transcode").unwrap_or_default() == "h264";
                 thread::spawn(move || {
                     if want_tc {
-                        proxy_rx_transcode_h264(&mut client, &ip, &tok, stop_flag);
+                        proxy_rx_transcode_h264(&mut client, &ip, &tok, use_nv, stop_flag);
                     } else {
                         proxy_rx_http_stream(&mut client, &ip, &tok, "/stream.ts", "video/mp2t", stop_flag);
                     }

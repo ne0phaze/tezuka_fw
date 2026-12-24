@@ -86,15 +86,15 @@ pub struct HevcEncoder {
 
 impl HevcEncoder {
     pub fn new(w: usize, h: usize, fps: u32, bitrate_bps: u32, gop: u32) -> Self {
-        let disp_w = (w & !1).clamp(64, 1920);
-        let disp_h = (h & !1).clamp(64, 1088);
+        let disp_w = (w & !1).clamp(64, 2560);
+        let disp_h = (h & !1).clamp(64, 1440);
         let coded_w = (disp_w + 15) & !15;
         let coded_h = (disp_h + 15) & !15;
         let ctu_w = coded_w / 16;
         let ctu_h = coded_h / 16;
         let y_len = coded_w * coded_h;
         let uv_len = (coded_w / 2) * (coded_h / 2);
-        let br = bitrate_bps.clamp(150_000, 12_000_000);
+        let br = bitrate_bps.clamp(48_000, 20_000_000);
         let f = fps.clamp(1, 60);
         let vbv_size = (br as f32 / 8.0) * 0.50;
 
@@ -136,7 +136,7 @@ impl HevcEncoder {
     }
 
     pub fn set_vbv(&mut self, bitrate_bps: u32) {
-        self.bitrate_bps = bitrate_bps.clamp(150_000, 12_000_000);
+        self.bitrate_bps = bitrate_bps.clamp(48_000, 20_000_000);
         self.vbv_size = (self.bitrate_bps as f32 / 8.0) * 0.50;
         self.vbv_fill = self.vbv_fill.min(self.vbv_size);
     }
@@ -471,7 +471,7 @@ impl HevcEncoder {
     }
 
     /// Even-pel diamond + local motion search within [-range, +range] (even pixels only).
-    fn motion_search(&self, x0: usize, y0: usize, init_dx: i32, init_dy: i32, range: i32) -> (i32, i32, u32) {
+    fn motion_search(&self, x0: usize, y0: usize, init_dx: i32, init_dy: i32, range: i32, speed: i32) -> (i32, i32, u32) {
         let max_x = (self.coded_w - 16) as i32;
         let max_y = (self.coded_h - 16) as i32;
         let cw = self.coded_w;
@@ -480,7 +480,8 @@ impl HevcEncoder {
         let mut best_dy = 0i32;
         let mut best_sad = Self::sad_16x16(&self.src_y, cw, x0, y0, &self.ref_y, cw, x0, y0);
 
-        if best_sad < 220 {
+        let zero_early = if speed >= 9 { 640 } else if speed >= 7 { 480 } else { 280 };
+        if best_sad < zero_early {
             return (0, 0, best_sad);
         }
 
@@ -499,10 +500,14 @@ impl HevcEncoder {
                 }
             }
         }
+        if best_sad < zero_early + 120 {
+            return (best_dx, best_dy, best_sad);
+        }
 
         // Coarse-to-fine even-pel diamond search (step 4 then step 2)
+        let max_iters = if speed >= 9 { 1 } else if speed >= 7 { 2 } else { 3 };
         for &step in &[4i32, 2i32] {
-            for _iter in 0..3 {
+            for _iter in 0..max_iters {
                 let cx = best_dx;
                 let cy = best_dy;
                 let mut improved = false;
@@ -721,25 +726,28 @@ impl HevcEncoder {
 
                     // 2. Motion Estimation vs Intra 16x16
                     let (amvp_x, amvp_y) = self.amvp_cand0(cx, cy);
-                    let (dx, dy, inter_sad) = self.motion_search(x0, y0, (amvp_x >> 2) as i32, (amvp_y >> 2) as i32, me_range);
+                    let (dx, dy, inter_sad) = self.motion_search(x0, y0, (amvp_x >> 2) as i32, (amvp_y >> 2) as i32, me_range, speed);
 
-                    // Quick Intra DC/Planar/Hor/Ver check for scene-change fallback
-                    let has_tr = cy > 0 && cx + 1 < ctu_w;
-                    let tl = build_intra_refs(&self.rec_y, cw, cw, ch, x0, y0, 16, has_tr, false, &mut top_ref, &mut left_ref);
+                    // Only evaluate 4-mode Intra scene-change fallback when inter match is weak
+                    let intra_check_thresh: u32 = if speed >= 9 { 1800 } else if speed >= 7 { 1300 } else { 900 };
                     let mut best_intra_mode = 0u8;
                     let mut best_intra_sad = u32::MAX;
-                    for &m in &INTRA_MODES {
-                        intra_predict(m, 16, true, &top_ref, &left_ref, tl, &mut pred16);
-                        let s = Self::sad_16x16_pred(&self.src_y, cw, x0, y0, &pred16);
-                        if s < best_intra_sad {
-                            best_intra_sad = s;
-                            best_intra_mode = m;
-                            best_pred16.copy_from_slice(&pred16);
+                    let mut choose_intra = false;
+                    let has_tr = cy > 0 && cx + 1 < ctu_w;
+                    if inter_sad > intra_check_thresh {
+                        let tl = build_intra_refs(&self.rec_y, cw, cw, ch, x0, y0, 16, has_tr, false, &mut top_ref, &mut left_ref);
+                        for &m in &INTRA_MODES {
+                            intra_predict(m, 16, true, &top_ref, &left_ref, tl, &mut pred16);
+                            let s = Self::sad_16x16_pred(&self.src_y, cw, x0, y0, &pred16);
+                            if s < best_intra_sad {
+                                best_intra_sad = s;
+                                best_intra_mode = m;
+                                best_pred16.copy_from_slice(&pred16);
+                            }
                         }
+                        // Prefer Inter unless Intra is substantially better (lower overhead for Inter)
+                        choose_intra = best_intra_sad + 160 < inter_sad;
                     }
-
-                    // Prefer Inter unless Intra is substantially better (lower overhead for Inter)
-                    let choose_intra = best_intra_sad + 160 < inter_sad;
 
                     if !choose_intra {
                         // Emit Inter 16x16 CU
@@ -767,25 +775,45 @@ impl HevcEncoder {
                         let nnz_y = quant_dequant(&t16, &mut q16, &mut dq16, 4, target_qp, false);
 
                         let cqp = chroma_qp(target_qp);
+                        let mut sad_u = 0i32;
                         for y in 0..8 {
                             let su = &self.src_u[(uy0 + y) * cuvw + ux0..(uy0 + y) * cuvw + ux0 + 8];
                             let ru = &self.ref_u[(ury + y) * cuvw + urx..(ury + y) * cuvw + urx + 8];
-                            for x in 0..8 { res8[y * 8 + x] = su[x] as i16 - ru[x] as i16; }
+                            for x in 0..8 {
+                                let d = su[x] as i16 - ru[x] as i16;
+                                res8[y * 8 + x] = d;
+                                sad_u += d.abs() as i32;
+                            }
                         }
-                        fdct_8x8(&res8, &mut t8);
-                        let nnz_u = quant_dequant(&t8, &mut q8_u, &mut dq8, 3, cqp, false);
                         let mut irec_u = [0i16; 64];
-                        if nnz_u > 0 { idct_8x8(&dq8, &mut irec_u); }
+                        let nnz_u = if sad_u <= cqp * 2 {
+                            0
+                        } else {
+                            fdct_8x8(&res8, &mut t8);
+                            let n = quant_dequant(&t8, &mut q8_u, &mut dq8, 3, cqp, false);
+                            if n > 0 { idct_8x8(&dq8, &mut irec_u); }
+                            n
+                        };
 
+                        let mut sad_v = 0i32;
                         for y in 0..8 {
                             let sv = &self.src_v[(uy0 + y) * cuvw + ux0..(uy0 + y) * cuvw + ux0 + 8];
                             let rv = &self.ref_v[(ury + y) * cuvw + urx..(ury + y) * cuvw + urx + 8];
-                            for x in 0..8 { res8[y * 8 + x] = sv[x] as i16 - rv[x] as i16; }
+                            for x in 0..8 {
+                                let d = sv[x] as i16 - rv[x] as i16;
+                                res8[y * 8 + x] = d;
+                                sad_v += d.abs() as i32;
+                            }
                         }
-                        fdct_8x8(&res8, &mut t8);
-                        let nnz_v = quant_dequant(&t8, &mut q8_v, &mut dq8, 3, cqp, false);
                         let mut irec_v = [0i16; 64];
-                        if nnz_v > 0 { idct_8x8(&dq8, &mut irec_v); }
+                        let nnz_v = if sad_v <= cqp * 2 {
+                            0
+                        } else {
+                            fdct_8x8(&res8, &mut t8);
+                            let n = quant_dequant(&t8, &mut q8_v, &mut dq8, 3, cqp, false);
+                            if n > 0 { idct_8x8(&dq8, &mut irec_v); }
+                            n
+                        };
 
                         let has_res = (nnz_y | nnz_u | nnz_v) > 0;
                         let use_merge = has_res && merge_in_bounds && mv_x == mmv_x && mv_y == mmv_y;
@@ -1238,10 +1266,10 @@ static mut G_ENC: Option<HevcEncoder> = None;
 
 #[no_mangle]
 pub extern "C" fn enc_create(w: i32, h: i32, fps: i32, bitrate_bps: i32, gop: i32, _speed: i32) -> i32 {
-    if w < 64 || h < 64 || w > 1920 || h > 1088 {
+    if w < 64 || h < 64 || w > 2560 || h > 1440 {
         return -1;
     }
-    let enc = HevcEncoder::new(w as usize, h as usize, fps.max(1) as u32, bitrate_bps.max(150_000) as u32, gop.max(1) as u32);
+    let enc = HevcEncoder::new(w as usize, h as usize, fps.max(1) as u32, bitrate_bps.max(48_000) as u32, gop.max(1) as u32);
     unsafe { G_ENC = Some(enc); }
     0
 }

@@ -42,16 +42,16 @@ arm: sw/dvbt_rx_daemon_arm sw/dvbt_tx_daemon_arm sw/dvbt_ssdpd_arm sw/ntsc_tx_ar
 sw/pl_demod_live: sw/pl_demod_live.cpp
 	$(CXX) $(HOST_CXXFLAG) $< -lfftw3f -lm -pthread -o $@
 
-sim/dvbt_rx_daemon: sw/dvbt_rx_daemon.c sw/dvbt_auth.h sw/dvbt_tps.h sw/dvbt_devname.h sw/dvbt_pts_probe.h sw/dvbt_ts_probe.h sw/ntsc_demod.h sw/dvbt2_tables.h sw/dvbt2_tx.h sw/dvbt2_rx.h sw/iio_dma.h
+sim/dvbt_rx_daemon: sw/dvbt_rx_daemon.c sw/dvbt_auth.h sw/dvbt_tps.h sw/dvbt_devname.h sw/dvbt_pts_probe.h sw/dvbt_ts_probe.h sw/ntsc_demod.h sw/dvbt2_tables.h sw/dvbt2_tx.h sw/dvbt2_rx.h sw/iio_dma.h sw/ad9361_fir.h
 	$(CC) $(HOST_CFLAGS) $< -lm -pthread -o $@
 
-sw/dvbt_rx_daemon_arm: sw/dvbt_rx_daemon.c sw/dvbt_auth.h sw/dvbt_tps.h sw/dvbt_devname.h sw/dvbt_pts_probe.h sw/dvbt_ts_probe.h sw/ntsc_demod.h sw/dvbt2_tables.h sw/dvbt2_tx.h sw/dvbt2_rx.h sw/iio_dma.h
+sw/dvbt_rx_daemon_arm: sw/dvbt_rx_daemon.c sw/dvbt_auth.h sw/dvbt_tps.h sw/dvbt_devname.h sw/dvbt_pts_probe.h sw/dvbt_ts_probe.h sw/ntsc_demod.h sw/dvbt2_tables.h sw/dvbt2_tx.h sw/dvbt2_rx.h sw/iio_dma.h sw/ad9361_fir.h
 	$(ARM_CC) $(ARM_CFLAGS) $< -lm -pthread -o $@
 
-sim/dvbt_tx_daemon: sw/dvbt_tx_daemon.c sw/dvbt_tx_fec.h sw/dvbt2_tables.h sw/dvbt2_tx.h sw/dvbt_auth.h sw/dvbt_devname.h sw/dvbt_stream_key.h sw/iio_dma.h sw/dvbt_perf.h sw/dvbt_mux.h sw/dvbt_si.h sw/dvbt_fpga_cores.h sw/dvbt_core_arbiter.h
+sim/dvbt_tx_daemon: sw/dvbt_tx_daemon.c sw/dvbt_tx_fec.h sw/dvbt2_tables.h sw/dvbt2_tx.h sw/dvbt_auth.h sw/dvbt_devname.h sw/dvbt_stream_key.h sw/iio_dma.h sw/dvbt_perf.h sw/dvbt_mux.h sw/dvbt_si.h sw/dvbt_fpga_cores.h sw/dvbt_core_arbiter.h sw/ad9361_fir.h
 	$(CC) $(HOST_CFLAGS) $< -lm -pthread -o $@
 
-sw/dvbt_tx_daemon_arm: sw/dvbt_tx_daemon.c sw/dvbt_tx_fec.h sw/dvbt2_tables.h sw/dvbt2_tx.h sw/dvbt_auth.h sw/dvbt_devname.h sw/dvbt_stream_key.h sw/iio_dma.h sw/dvbt_perf.h sw/dvbt_mux.h sw/dvbt_si.h sw/dvbt_fpga_cores.h sw/dvbt_core_arbiter.h
+sw/dvbt_tx_daemon_arm: sw/dvbt_tx_daemon.c sw/dvbt_tx_fec.h sw/dvbt2_tables.h sw/dvbt2_tx.h sw/dvbt_auth.h sw/dvbt_devname.h sw/dvbt_stream_key.h sw/iio_dma.h sw/dvbt_perf.h sw/dvbt_mux.h sw/dvbt_si.h sw/dvbt_fpga_cores.h sw/dvbt_core_arbiter.h sw/ad9361_fir.h
 	$(ARM_CC) $(ARM_CFLAGS) $< -lm -pthread -o $@
 
 # SSDP / DNS-SD discovery daemon (installed with scripts/install_ssdp.sh)

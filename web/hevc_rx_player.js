@@ -22,8 +22,8 @@
   }
 
   YuvCanvasRenderer.prototype._initGl = function () {
-    const gl = this.canvas.getContext('webgl2', { alpha: false, antialias: false, preserveDrawingBuffer: true })
-            || this.canvas.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: true });
+    const gl = this.canvas.getContext('webgl2', { alpha: false, antialias: false, preserveDrawingBuffer: false, powerPreference: 'low-power' })
+            || this.canvas.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: false, powerPreference: 'low-power' });
     if (!gl) {
       this.ctx2d = this.canvas.getContext('2d', { alpha: false });
       return;
@@ -188,7 +188,49 @@
     this.frames = 0;
     this.width = 0;
     this.height = 0;
+    this._wantOpticalRoi = false;
+    this.lastOpticalRoi = null;
   }
+
+  HevcWasmRxPlayer.prototype.requestOpticalRoi = function () {
+    this._wantOpticalRoi = true;
+    return this.lastOpticalRoi;
+  };
+
+  HevcWasmRxPlayer.prototype._extractOpticalRoi = function (w, h, yuv) {
+    const sx = Math.floor(w * 0.25);
+    const sy = Math.floor(h * 0.03);
+    const sw = Math.max(1, w - sx);
+    const sh = Math.max(32, Math.min(h - sy, Math.floor(h * 0.30)));
+    const dw = Math.min(480, sw);
+    const dh = Math.min(160, sh);
+    const out = new Uint8ClampedArray(dw * dh * 4);
+    const cw = w >> 1, ch = h >> 1;
+    const ySize = w * h, uvSize = cw * ch;
+    const uBase = ySize, vBase = ySize + uvSize;
+    for (let dy = 0; dy < dh; dy++) {
+      const yy = sy + Math.floor((dy * sh) / dh);
+      const yRow = yy * w;
+      const uvRow = (yy >> 1) * cw;
+      const dRow = dy * dw * 4;
+      for (let dx = 0; dx < dw; dx++) {
+        const xx = sx + Math.floor((dx * sw) / dw);
+        const c = yuv[yRow + xx] - 16;
+        const u = yuv[uBase + uvRow + (xx >> 1)] - 128;
+        const v = yuv[vBase + uvRow + (xx >> 1)] - 128;
+        const c298 = 298 * c;
+        let r = (c298 + 459 * v + 128) >> 8;
+        let g = (c298 - 55 * u - 136 * v + 128) >> 8;
+        let b = (c298 + 541 * u + 128) >> 8;
+        const p = dRow + (dx << 2);
+        out[p]     = r < 0 ? 0 : (r > 255 ? 255 : r);
+        out[p + 1] = g < 0 ? 0 : (g > 255 ? 255 : g);
+        out[p + 2] = b < 0 ? 0 : (b > 255 ? 255 : b);
+        out[p + 3] = 255;
+      }
+    }
+    this.lastOpticalRoi = { w: dw, h: dh, data: out, ts: performance.now() };
+  };
 
   HevcWasmRxPlayer.prototype._ensureAudio = function () {
     if (this.muted || this.destroyed) return false;
@@ -260,6 +302,10 @@
         self._startFetch(ac);
       } else if (m.type === 'frame') {
         const yuv = new Uint8Array(m.yuv);
+        if (self._wantOpticalRoi) {
+          self._wantOpticalRoi = false;
+          self._extractOpticalRoi(m.w, m.h, yuv);
+        }
         self.renderer.draw(m.w, m.h, yuv);
         w.postMessage({ type: 'recycle', buf: m.yuv }, [m.yuv]);
         self.frames = m.frames;

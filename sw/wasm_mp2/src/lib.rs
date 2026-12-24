@@ -1,5 +1,5 @@
-// Zero-dependency pure-Rust MPEG-1 Layer II (MP2) 48 kHz Stereo WASM Encoder
-// Conforms to ISO/IEC 11172-3 (Tables B.2a for 128/192 kbps, B.2c for 64/96 kbps).
+// Zero-dependency pure-Rust MPEG-1 Layer II (MP2) 48 kHz Stereo/Mono WASM Encoder
+// Conforms to ISO/IEC 11172-3 (Tables B.2a for 128/192 kbps stereo, B.2c for 64/96 kbps stereo & 32/48 kbps mono).
 // Exports a tiny zero-allocation C ABI for direct WebAssembly.instantiate() in browser workers.
 
 use core::f32::consts::PI;
@@ -149,6 +149,7 @@ struct Mp2Enc {
     frame_bytes: usize,
     use_2c: bool,
     sblimit: usize,
+    nch: usize,
     // Polyphase analysis state per channel
     fifo: [[f32; 512]; 2],
     fifo_off: [usize; 2],
@@ -169,6 +170,7 @@ impl Mp2Enc {
             frame_bytes: 576,
             use_2c: false,
             sblimit: 27,
+            nch: 2,
             fifo: [[0.0; 512]; 2],
             fifo_off: [0; 2],
             win: [0.0; 512],
@@ -179,17 +181,20 @@ impl Mp2Enc {
     }
 
     fn init(&mut self, bitrate_kbps: i32) -> i32 {
-        let (br, idx, use_2c, sblim) = match bitrate_kbps {
-            ..=80 => (64, 4, true, 8),
-            81..=112 => (96, 6, true, 8),
-            113..=160 => (128, 8, false, 27),
-            _ => (192, 10, false, 27),
+        let (br, idx, use_2c, sblim, nch) = match bitrate_kbps {
+            ..=40 => (32, 1, true, 8, 1),     // ISO 11172-3 mono 32 kbps (Table B.2c, 96 B/frame)
+            41..=56 => (48, 2, true, 8, 1),   // ISO 11172-3 mono 48 kbps (Table B.2c, 144 B/frame)
+            57..=80 => (64, 4, true, 8, 2),   // ISO 11172-3 stereo 64 kbps (Table B.2c, 192 B/frame)
+            81..=112 => (96, 6, true, 8, 2),  // ISO 11172-3 stereo 96 kbps (Table B.2c, 288 B/frame)
+            113..=160 => (128, 8, false, 27, 2),
+            _ => (192, 10, false, 27, 2),
         };
         self.bitrate_kbps = br;
         self.br_idx = idx;
         self.frame_bytes = (144 * (br as usize) * 1000) / 48000;
         self.use_2c = use_2c;
         self.sblimit = sblim;
+        self.nch = nch;
         self.fifo = [[0.0; 512]; 2];
         self.fifo_off = [0; 2];
 
@@ -268,22 +273,33 @@ impl Mp2Enc {
             self.init(192);
         }
         let sblim = self.sblimit;
+        let nch = self.nch;
         // 1. Subband analysis: 36 time slots x 32 samples = 1152 samples per channel
         let mut sb_samps = [[[0.0f32; 36]; SBLIMIT_MAX]; 2];
         let mut tmp_sb = [0.0f32; SBLIMIT_MAX];
         for t in 0..36 {
             let base = t * 32;
             let mut blk_l = [0.0f32; 32];
-            let mut blk_r = [0.0f32; 32];
-            blk_l.copy_from_slice(&in_l[base..base + 32]);
-            blk_r.copy_from_slice(&in_r[base..base + 32]);
-            self.filter_subband(0, &blk_l, &mut tmp_sb);
-            for sb in 0..sblim {
-                sb_samps[0][sb][t] = tmp_sb[sb];
-            }
-            self.filter_subband(1, &blk_r, &mut tmp_sb);
-            for sb in 0..sblim {
-                sb_samps[1][sb][t] = tmp_sb[sb];
+            if nch == 1 {
+                for i in 0..32 {
+                    blk_l[i] = 0.5 * (in_l[base + i] + in_r[base + i]);
+                }
+                self.filter_subband(0, &blk_l, &mut tmp_sb);
+                for sb in 0..sblim {
+                    sb_samps[0][sb][t] = tmp_sb[sb];
+                }
+            } else {
+                let mut blk_r = [0.0f32; 32];
+                blk_l.copy_from_slice(&in_l[base..base + 32]);
+                blk_r.copy_from_slice(&in_r[base..base + 32]);
+                self.filter_subband(0, &blk_l, &mut tmp_sb);
+                for sb in 0..sblim {
+                    sb_samps[0][sb][t] = tmp_sb[sb];
+                }
+                self.filter_subband(1, &blk_r, &mut tmp_sb);
+                for sb in 0..sblim {
+                    sb_samps[1][sb][t] = tmp_sb[sb];
+                }
             }
         }
 
@@ -293,7 +309,7 @@ impl Mp2Enc {
         let mut sf_bits = [[6i32; SBLIMIT_MAX]; 2];
         let mut sig_db = [[-120.0f32; SBLIMIT_MAX]; 2];
 
-        for ch in 0..2 {
+        for ch in 0..nch {
             for sb in 0..sblim {
                 let mut max_all = 0.0f32;
                 for g in 0..3 {
@@ -346,7 +362,7 @@ impl Mp2Enc {
         let mut header_and_alloc_bits = 32i32;
         for sb in 0..sblim {
             let (_, nbal) = quant_table(self.use_2c, sb);
-            header_and_alloc_bits += 2 * (nbal as i32);
+            header_and_alloc_bits += (nch as i32) * (nbal as i32);
         }
         let mut rem_bits = total_bits - header_and_alloc_bits;
         let mut alloc = [[0usize; SBLIMIT_MAX]; 2];
@@ -359,7 +375,7 @@ impl Mp2Enc {
             let mut best_cost = 0i32;
             let mut found = false;
 
-            for ch in 0..2 {
+            for ch in 0..nch {
                 for sb in 0..sblim {
                     let (qtab, _) = quant_table(self.use_2c, sb);
                     let cur = alloc[ch][sb];
@@ -398,19 +414,20 @@ impl Mp2Enc {
             *b = 0;
         }
         let mut bw = BitWriter { buf: out, bit_pos: 0 };
-        let hdr = 0xFFFD_0404u32 | (self.br_idx << 12);
+        let mode_bits = if nch == 1 { 0xC0u32 } else { 0x00u32 };
+        let hdr = 0xFFFD_0404u32 | (self.br_idx << 12) | mode_bits;
         bw.put(hdr, 32);
 
         // 4a. Bit allocation table
         for sb in 0..sblim {
             let (_, nbal) = quant_table(self.use_2c, sb);
-            for ch in 0..2 {
+            for ch in 0..nch {
                 bw.put(alloc[ch][sb] as u32, nbal);
             }
         }
         // 4b. SCFSI for allocated subbands
         for sb in 0..sblim {
-            for ch in 0..2 {
+            for ch in 0..nch {
                 if alloc[ch][sb] != 0 {
                     bw.put(scfsi[ch][sb] as u32, 2);
                 }
@@ -418,7 +435,7 @@ impl Mp2Enc {
         }
         // 4c. Scale factors
         for sb in 0..sblim {
-            for ch in 0..2 {
+            for ch in 0..nch {
                 if alloc[ch][sb] != 0 {
                     match scfsi[ch][sb] {
                         0 => {
@@ -441,13 +458,13 @@ impl Mp2Enc {
                 }
             }
         }
-        // 4d. 12 granules x active subbands x 2 channels
+        // 4d. 12 granules x active subbands x nch channels
         for g in 0..12 {
             let sf_grp = g / 4;
             let t0 = g * 3;
             for sb in 0..sblim {
                 let (qtab, _) = quant_table(self.use_2c, sb);
-                for ch in 0..2 {
+                for ch in 0..nch {
                     let a = alloc[ch][sb];
                     if a == 0 {
                         continue;

@@ -53,6 +53,7 @@
 #include "ntsc_demod.h"
 #include "ntsc_detect.h"
 #include "dvbt2_rx.h"
+#include "ad9361_fir.h"
 
 #ifdef __ARM_NEON
 #include <arm_neon.h>
@@ -466,8 +467,29 @@ typedef struct {
 static TpsState g_tps = {.mtx = PTHREAD_MUTEX_INITIALIZER, .cell_hi = -1, .cell_lo = -1};
 
 #define TPS_STABLE_FRAMES 2      // frames that must agree before acting on them
-#define TPS_EXPIRE_S      2.0    // a reading older than this is no longer reported
+#define TPS_EXPIRE_S      2.0    // a reading older than this is no longer reported (scaled at < 1 MHz BW)
 #define GI_SEARCH_S       1.5    // without equalizer lock this long, try the next guard interval
+static long g_cached_fs_hz;      // forward ref for sub-1 MHz TPS/GI timing scale
+static int sysfs_read_str(const char* attr, char* out, size_t out_sz);
+static inline double tps_expire_s(void) {
+    return (g_cached_fs_hz > 0L && g_cached_fs_hz < 2500000L) ? 4.5 : TPS_EXPIRE_S;
+}
+static inline uint32_t hw_fec_rx_blk_bytes(int decim3) {
+    if (decim3) {
+        if (g_cached_fs_hz > 0L && g_cached_fs_hz < 2500000L) return 8U * 188U;   // 250-500 kHz narrowband
+        if (g_cached_fs_hz > 0L && g_cached_fs_hz < 4500000L) return 16U * 188U;  // 750 kHz - 1 MHz
+        return 32U * 188U;                                                        // 1.7 - 2 MHz
+    }
+    // Wideband (decim3=0: 3-8 MHz, up to 18+ Mbps): 64 x 188 B = 12032 B cuts ARM DMA IRQs 2x-4x
+    return 64U * 188U;
+}
+static inline void rx_refresh_cached_fs(void) {
+    char fs_buf[32];
+    if (sysfs_read_str("in_voltage_sampling_frequency", fs_buf, sizeof(fs_buf)) == 0) {
+        long f = atol(fs_buf);
+        if (f > 500000L && f < 62000000L) g_cached_fs_hz = f;
+    }
+}
 static volatile int g_gi_search_restart = 0;   // set on retune: give the configured GI a full try
 static void rx_last_hint_current(FpgaCtrl* f);   // last good lock (defined with the AD9363 helpers)
 
@@ -535,8 +557,9 @@ static int tps_auto_apply(FpgaCtrl* f, int ts_locked, int* gi_out, double now) {
     pthread_mutex_lock(&g_tps.mtx);
     DvbtTps t = g_tps.last;
     int stable = g_tps.stable, applied = g_tps.applied;
-    int fresh = t.valid && (now - g_tps.t_valid) <= TPS_EXPIRE_S;
-    int lost = (g_tps.t_unlock > 0.0) && (now - g_tps.t_unlock) >= TPS_EXPIRE_S;
+    double exp_s = tps_expire_s();
+    int fresh = t.valid && (now - g_tps.t_valid) <= exp_s;
+    int lost = (g_tps.t_unlock > 0.0) && (now - g_tps.t_unlock) >= exp_s;
     pthread_mutex_unlock(&g_tps.mtx);
 
     if (!fresh || stable < TPS_STABLE_FRAMES) {
@@ -584,7 +607,7 @@ static int tps_auto_apply(FpgaCtrl* f, int ts_locked, int* gi_out, double now) {
 
 static int tps_unsupported_now(double now) {
     pthread_mutex_lock(&g_tps.mtx);
-    int r = g_tps.last.valid && (now - g_tps.t_valid) <= TPS_EXPIRE_S &&
+    int r = g_tps.last.valid && (now - g_tps.t_valid) <= tps_expire_s() &&
             g_tps.stable >= TPS_STABLE_FRAMES && !tps_supported(&g_tps.last);
     pthread_mutex_unlock(&g_tps.mtx);
     return r;
@@ -607,7 +630,7 @@ static void tps_status_json(const FpgaCtrl* f, char* out, size_t out_sz, char* n
     double now = now_sec();
     pthread_mutex_lock(&g_tps.mtx);
     DvbtTps t = g_tps.last;
-    int fresh = t.valid && (now - g_tps.t_valid) <= TPS_EXPIRE_S;
+    int fresh = t.valid && (now - g_tps.t_valid) <= tps_expire_s();
     uint32_t cnt = g_tps.count;
     int weak = g_tps.weak, stable = g_tps.stable, applied = g_tps.applied;
     int cell_hi = g_tps.cell_hi, cell_lo = g_tps.cell_lo;
@@ -906,14 +929,14 @@ static void rx_last_hint_current(FpgaCtrl* f) {
 }
 
 static int ad9361_configure(double freq_mhz, double bw_mhz, const char* gain_mode, int gain_db) {
-    if (!(bw_mhz >= 0.5 && bw_mhz <= 16.0)) bw_mhz = 6.0;
+    if (!(bw_mhz >= 0.2 && bw_mhz <= 16.0)) bw_mhz = 6.0;
     int decim3 = rx_bw_uses_decim3(bw_mhz);
     long fs_hz = rx_bw_is_duplex(bw_mhz)
         ? 6857143L
         : (long)(bw_mhz * (8000000.0 / 7.0) * (decim3 ? 3.0 : 1.0) + 0.5);
-    long bw_hz = (long)(bw_mhz * 1000000.0 + 500000.0);
-    if (bw_hz < 1000000L) bw_hz = 1000000L;
-    if (bw_hz > 18000000L) bw_hz = 18000000L;
+    int want_fir4 = ad9361_needs_fir4(fs_hz);
+    if (want_fir4 && fs_hz < AD9361_FIR4_MIN_FS_HZ) fs_hz = AD9361_FIR4_MIN_FS_HZ;
+    long bw_hz = ad9361_rf_bw_for_channel_hz(bw_mhz);
 
     long long freq_hz = (freq_mhz >= 70.0 && freq_mhz <= 6000.0) ? (long long)(freq_mhz * 1e6 + 0.5) : 0;
     if (freq_hz > 0) g_cached_freq_hz = freq_hz;
@@ -933,6 +956,7 @@ static int ad9361_configure(double freq_mhz, double bw_mhz, const char* gain_mod
         // PERMANENTLY LOCKED at 6.857143 MSPS and use FPGA CTRL[4] (3x Remez FIR
         // decimator) for 2 MHz so changing RX BW NEVER disturbs active TX!
         long target_fs = rx_bw_is_duplex(bw_mhz) ? 6857143L : fs_hz;
+        int need_fir4 = ad9361_needs_fir4(target_fs);
         g_cached_fs_hz = target_fs;
         long cur_fs = strtol(buf, NULL, 10);
         char fbuf[32];
@@ -940,28 +964,54 @@ static int ad9361_configure(double freq_mhz, double bw_mhz, const char* gain_mod
         if (sysfs_read_str("out_voltage_sampling_frequency", fbuf, sizeof(fbuf)) == 0) {
             cur_out_fs = strtol(fbuf, NULL, 10);
         }
-        int fir_on = 0;
-        if (sysfs_read_str("in_voltage_filter_fir_en", fbuf, sizeof(fbuf)) == 0 && atoi(fbuf) != 0) fir_on = 1;
-        if (sysfs_read_str("out_voltage_filter_fir_en", fbuf, sizeof(fbuf)) == 0 && atoi(fbuf) != 0) fir_on = 1;
+        int in_fir_on = (sysfs_read_str("in_voltage_filter_fir_en", fbuf, sizeof(fbuf)) == 0 && atoi(fbuf) != 0) ? 1 : 0;
+        int out_fir_on = (sysfs_read_str("out_voltage_filter_fir_en", fbuf, sizeof(fbuf)) == 0 && atoi(fbuf) != 0) ? 1 : 0;
+        int fir_on = (in_fir_on || out_fir_on) ? 1 : 0;
+        int fir_both_on = (in_fir_on && out_fir_on) ? 1 : 0;
+        int fir_mismatch = need_fir4 ? !fir_both_on : fir_on;
         if (tx_lo_is_active()) {
             // Never disturb an active TX BBPLL/sample-rate; adopt its live Fs and use FPGA decim3 to match BW!
             g_cached_fs_hz = cur_fs;
-        } else if (labs(cur_fs - target_fs) > 50L || labs(cur_out_fs - target_fs) > 50L || fir_on) {
+        } else if (labs(cur_fs - target_fs) > 50L || labs(cur_out_fs - target_fs) > 50L || fir_mismatch) {
             (void)sysfs_write_str("ensm_mode", "fdd");
             (void)sysfs_write_str("trx_rate_governor", "nominal");
-            if (fir_on || cur_fs < 2500000L || cur_out_fs < 2500000L) {
-                (void)sysfs_write_str("in_voltage_sampling_frequency", "3072000");
-                (void)sysfs_write_str("out_voltage_sampling_frequency", "3072000");
+            snprintf(buf, sizeof(buf), "%ld", target_fs);
+            if (need_fir4) {
+                int ok = 0;
+                if (fir_both_on && sysfs_write_str("in_voltage_sampling_frequency", buf) == 0) {
+                    (void)sysfs_write_str("out_voltage_sampling_frequency", buf);
+                    ok = 1;
+                }
+                if (!ok) {
+                    (void)sysfs_write_str("in_voltage_sampling_frequency", "3072000");
+                    (void)sysfs_write_str("out_voltage_sampling_frequency", "3072000");
+                    (void)sysfs_write_str("in_out_voltage_filter_fir_en", "0");
+                    (void)sysfs_write_str("in_voltage_filter_fir_en", "0");
+                    (void)sysfs_write_str("out_voltage_filter_fir_en", "0");
+                    char fir_cfg[2048];
+                    if (ad9361_build_fir4_config(fir_cfg, sizeof(fir_cfg)) > 0) {
+                        (void)sysfs_write_str("filter_fir_config", fir_cfg);
+                        (void)sysfs_write_str("in_out_voltage_filter_fir_en", "1");
+                    }
+                    if (sysfs_write_str("in_voltage_sampling_frequency", buf) != 0) return -1;
+                    (void)sysfs_write_str("out_voltage_sampling_frequency", buf);
+                }
+                fprintf(stderr, "[rx_rf] Narrowband AD9361 4x FIR active -> Fs=%.6f MSPS (BW=%.3g MHz, rf_bw=%ld Hz)\n",
+                        target_fs / 1e6, bw_mhz, bw_hz);
+            } else {
+                if (fir_on || cur_fs < 2500000L || cur_out_fs < 2500000L) {
+                    (void)sysfs_write_str("in_voltage_sampling_frequency", "3072000");
+                    (void)sysfs_write_str("out_voltage_sampling_frequency", "3072000");
+                    (void)sysfs_write_str("in_out_voltage_filter_fir_en", "0");
+                    (void)sysfs_write_str("in_voltage_filter_fir_en", "0");
+                    (void)sysfs_write_str("out_voltage_filter_fir_en", "0");
+                }
+                if (sysfs_write_str("in_voltage_sampling_frequency", buf) != 0) return -1;
+                (void)sysfs_write_str("out_voltage_sampling_frequency", buf);
                 (void)sysfs_write_str("in_out_voltage_filter_fir_en", "0");
                 (void)sysfs_write_str("in_voltage_filter_fir_en", "0");
                 (void)sysfs_write_str("out_voltage_filter_fir_en", "0");
             }
-            snprintf(buf, sizeof(buf), "%ld", target_fs);
-            if (sysfs_write_str("in_voltage_sampling_frequency", buf) != 0) return -1;
-            (void)sysfs_write_str("out_voltage_sampling_frequency", buf);
-            (void)sysfs_write_str("in_out_voltage_filter_fir_en", "0");
-            (void)sysfs_write_str("in_voltage_filter_fir_en", "0");
-            (void)sysfs_write_str("out_voltage_filter_fir_en", "0");
         }
 
         snprintf(buf, sizeof(buf), "%ld", bw_hz);
@@ -1535,7 +1585,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
     {
         double tnow = now_sec();
         pthread_mutex_lock(&g_tps.mtx);
-        tps_lock = g_tps.last.valid && (tnow - g_tps.t_valid) <= TPS_EXPIRE_S && g_tps.stable >= TPS_STABLE_FRAMES;
+        tps_lock = g_tps.last.valid && (tnow - g_tps.t_valid) <= tps_expire_s() && g_tps.stable >= TPS_STABLE_FRAMES;
         tps_applied = g_tps.applied;
         pthread_mutex_unlock(&g_tps.mtx);
     }
@@ -2209,7 +2259,7 @@ static void* http_worker_fn(void* arg) {
                                                  "{\"ok\":false,\"error\":\"Active FPGA core does not support DVB-T2 RX (hot-swap to Hybrid DVB-T / DVB-T2 Core v1.0 in Admin -> FPGA Core Manager).\"}",
                                                  keep_alive, 1);
                     } else {
-                    if (!isfinite(bw_d) || bw_d < 0.5 || bw_d > 16.0) bw_d = 6.0;
+                    if (!isfinite(bw_d) || bw_d < 0.2 || bw_d > 16.0) bw_d = 6.0;
                     if (gi_d >= 0.0 && (!isfinite(gi_d) || gi_d > 6.0)) gi_d = 0.0;
                     if (!isfinite(gain_d)) gain_d = 50.0;
                     if (gain_d < -3.0) gain_d = -3.0;
@@ -2218,7 +2268,19 @@ static void* http_worker_fn(void* arg) {
                         strcmp(gmode, "manual") != 0 && strcmp(gmode, "hybrid") != 0) {
                         snprintf(gmode, sizeof(gmode), "slow_attack");
                     }
-                    if ((is_ntsc_req || (!want_bw_auto && !rx_bw_is_duplex(bw_d))) && tx_lo_is_active()) {
+                    int rx_clk_matches_live = 0;
+                    if (!is_ntsc_req && tx_lo_is_active()) {
+                        char fsbuf[32];
+                        if (sysfs_read_str("in_voltage_sampling_frequency", fsbuf, sizeof(fsbuf)) == 0) {
+                            long live_fs = strtol(fsbuf, NULL, 10);
+                            int d3 = rx_bw_uses_decim3(bw_d);
+                            long req_fs = rx_bw_is_duplex(bw_d)
+                                ? 6857143L
+                                : (long)(bw_d * (8000000.0 / 7.0) * (d3 ? 3.0 : 1.0) + 0.5);
+                            if (labs(live_fs - req_fs) <= 100L) rx_clk_matches_live = 1;
+                        }
+                    }
+                    if ((is_ntsc_req || (!want_bw_auto && !rx_bw_is_duplex(bw_d) && !rx_clk_matches_live)) && tx_lo_is_active()) {
                         send_rc = send_json_resp(cfd, 409, "Conflict",
                                                  "{\"ok\":false,\"error\":\"Stop active DVB-T/T2 TX before switching to Analog NTSC or non-duplex RX bandwidth (shared AD9363A clock).\"}",
                                                  keep_alive, 1);
@@ -4863,6 +4925,7 @@ int main(int argc, char** argv) {
         uint16_t auto_p1_prev = t2_last_p1_cnt;
         uint32_t auto_p1_hits = 0;
         double auto_p1_last_ts = 0.0;
+        double auto_t2_cooldown_until = 0.0;
         double auto_ntsc_unlocked_since = now_sec();
         double auto_ntsc_last_probe = 0.0;
         int    auto_ntsc_probe_alt = 0;
@@ -4961,13 +5024,18 @@ int main(int argc, char** argv) {
                     if (active_rx_mode != RX_MODE_DVBT2 && __atomic_load_n(&g_rx_std_mode, __ATOMIC_ACQUIRE) == 0) {
                         fpga.t2_gi_sel = t2_last_good_gi; // never stay stuck on a failed GI from a previous sweep
                     }
+                    rx_refresh_cached_fs();
+                    if (__atomic_load_n(&g_bw_auto, __ATOMIC_ACQUIRE) &&
+                        g_cached_fs_hz > 0L && g_cached_fs_hz < 3000000L && !fpga.decim3) {
+                        fpga.decim3 = 1;
+                    }
                     fpga.t2_rx_en = 1;
                     if (fpga.t2_hw_fec_ok && fpga.regs) {
                         fpga.regs[REG_T2_RX_CFG] = 0U; // plp_en=0 until L1 snapshot decodes!
                         t2_hw_last_cfg = 0U;
                     }
                     fpga_apply_ctrl(&fpga, fpga.gi_sel, fpga.decim3);
-                    const uint32_t t2_blk_bytes = fpga.t2_hw_fec_ok ? (32U * 188U) : 65536U;
+                    const uint32_t t2_blk_bytes = fpga.t2_hw_fec_ok ? hw_fec_rx_blk_bytes(fpga.decim3) : 65536U;
                     if (iio_dma_open(&rx_in.dma, "cf-ad9361-lpc", 0, t2_blk_bytes, 8) != 0) {
                         fprintf(stderr, "[dvbt2] ERROR: failed to open DVB-T2 RX DMA (errno=%d)\n", errno);
                         if (!fpga.t2_hw_fec_ok) {
@@ -5040,9 +5108,10 @@ int main(int argc, char** argv) {
                     g_t2_stat.l1_locked = 0;
                     pthread_mutex_unlock(&g_t2_stat.mtx);
                     iio_dma_close(&rx_in.dma);
+                    rx_refresh_cached_fs();
                     fpga.t2_rx_en = 0;
                     fpga_apply_ctrl(&fpga, fpga.gi_sel, fpga.decim3);
-                    const uint32_t hw_blk_bytes = 32U * 188U;
+                    const uint32_t hw_blk_bytes = hw_fec_rx_blk_bytes(fpga.decim3);
                     if (iio_dma_open(&rx_in.dma, "cf-ad9361-lpc", 0, hw_blk_bytes, 6) == 0) {
                         g_rx_dma_ring_bytes = rx_in.dma.num_blocks * rx_in.dma.block_size;
                         iio_dma_set_realtime(40);
@@ -5140,6 +5209,7 @@ int main(int argc, char** argv) {
                                 if (new_cfg != t2_hw_last_cfg) {
                                     fpga.regs[REG_T2_RX_CFG] = new_cfg;
                                     t2_hw_last_cfg = new_cfg;
+                                    t2_dma_last_ok_ts = now;
                                     fprintf(stderr, "[dvbt2-hw] Programmed HW PLP CFG=0x%08X (%s %s GI %s PP%u L=%u N=%u)\n",
                                             new_cfg, t2_mod_str(t2_rx->mod), t2_cod_str(t2_rx->cod),
                                             t2_gi_str(t2_rx->gi_code), (unsigned)(t2_rx->pp ? t2_rx->pp : 7),
@@ -5152,6 +5222,7 @@ int main(int argc, char** argv) {
                 if (now - t2_stat_ts >= 0.5) {
                     double dt = now - t2_stat_ts;
                     t2_stat_ts = now;
+                    rx_refresh_cached_fs();
                     uint32_t p1st = fpga.t2_ok ? fpga.regs[REG_T2_P1_STAT] : 0U;
                     int p1_det = (int)(p1st & 1U);
                     uint16_t p1_cnt = (uint16_t)((p1st >> 16) & 0xFFFFU);
@@ -5196,15 +5267,26 @@ int main(int argc, char** argv) {
                         p_drops  = t2_plp->plp_drops;
                         pthread_mutex_unlock(&t2_plp->mtx);
                     }
+                    const double t2_dma_stall_s = (g_cached_fs_hz > 0L && g_cached_fs_hz < 2500000L) ? 2.8 : 1.2;
                     if (t2_dma_ok_cnt != t2_dma_prev_ok) {
                         t2_dma_prev_ok = t2_dma_ok_cnt;
                         t2_dma_last_ok_ts = now;
-                    } else if (p1_det && (!fpga.t2_hw_fec_ok || t2_rx->l1_locked) && (now - t2_dma_last_ok_ts) >= 1.2) {
+                    } else if (p1_det && (!fpga.t2_hw_fec_ok || t2_rx->l1_locked) && (now - t2_dma_last_ok_ts) >= t2_dma_stall_s) {
                         // Self-heal stalled cf-ad9361-lpc DMA while P1 preambles (and L1 on HW-FEC) are active
-                        const uint32_t reopen_blk = fpga.t2_hw_fec_ok ? (32U * 188U) : 65536U;
-                        fprintf(stderr, "[dvbt2] DMA stalled %.1f s with P1 active (cnt=%u) — reopening DMA\n",
-                                now - t2_dma_last_ok_ts, (unsigned)p1_cnt);
+                        const uint32_t reopen_blk = fpga.t2_hw_fec_ok ? hw_fec_rx_blk_bytes(fpga.decim3) : 65536U;
+                        fprintf(stderr, "[dvbt2] DMA stalled %.1f s with P1 active (cnt=%u) — reopening DMA (%u B/blk)\n",
+                                now - t2_dma_last_ok_ts, (unsigned)p1_cnt, reopen_blk);
                         iio_dma_close(&rx_in.dma);
+                        // Keep plp_en=0 while DMA is closed/reopening so FPGA never emits into a closed ring;
+                        // next L1 snapshot (~100 ms) cleanly reprograms REG_T2_RX_CFG once DMA is open!
+                        if (fpga.t2_hw_fec_ok && fpga.regs) {
+                            fpga.regs[REG_T2_RX_CFG] = 0U;
+                            t2_hw_last_cfg = 0U;
+                            t2_rx->l1_locked = 0;
+                            t2_logged_lock = 0;
+                            t2_hw_last_l1_ts = 0.0;
+                            t2_hw_last_l1_seq = 0;
+                        }
                         fpga_restart_core(&fpga);
                         if (iio_dma_open(&rx_in.dma, "cf-ad9361-lpc", 0, reopen_blk, 8) == 0) {
                             g_rx_dma_ring_bytes = rx_in.dma.num_blocks * rx_in.dma.block_size;
@@ -5231,7 +5313,7 @@ int main(int argc, char** argv) {
                         }
                         if (t2_rx->gi_code < 7) t2_last_good_gi = (int)t2_rx->gi_code;
                         if (t2_rx->gi_code < 7 && (int)t2_rx->gi_code != fpga.t2_gi_sel) {
-                            const uint32_t reopen_blk = fpga.t2_hw_fec_ok ? (32U * 188U) : 65536U;
+                            const uint32_t reopen_blk = fpga.t2_hw_fec_ok ? hw_fec_rx_blk_bytes(fpga.decim3) : 65536U;
                             fprintf(stderr, "[dvbt2] L1-pre GI %s -> updating FPGA t2_gi_sel (%d -> %u)\n",
                                     t2_gi_str(t2_rx->gi_code), fpga.t2_gi_sel, t2_rx->gi_code);
                             fpga.t2_gi_sel = (int)t2_rx->gi_code;
@@ -5245,22 +5327,25 @@ int main(int argc, char** argv) {
                                __atomic_load_n(&g_rx_std_mode, __ATOMIC_ACQUIRE) == 2 &&
                                (now - t2_last_p1_ts) >= 2.2) {
                         // Explicit DVB-T2 mode with Auto-BW: alternate 1x (6 MHz) <-> 3x FIR (2 MHz) while searching P1
-                        const uint32_t reopen_blk = fpga.t2_hw_fec_ok ? (32U * 188U) : 65536U;
-                        int new_d3 = fpga.decim3 ? 0 : 1;
-                        fprintf(stderr, "[dvbt2] auto-bw: no P1 at %s -> trying %s\n",
-                                fpga.decim3 ? "3x (lower BW)" : "1x (wide BW)",
-                                new_d3 ? "3x (lower BW)" : "1x (wide BW)");
-                        iio_dma_close(&rx_in.dma);
-                        rx_switch_duplex_bw(&fpga, new_d3, fpga.gi_sel);
-                        sysfs_cache_invalidate(&g_web);
-                        if (iio_dma_open(&rx_in.dma, "cf-ad9361-lpc", 0, reopen_blk, 8) == 0) {
-                            g_rx_dma_ring_bytes = rx_in.dma.num_blocks * rx_in.dma.block_size;
+                        // (At sub-3 MSPS narrowband, TX always uses 3x FIR -> keep decim3=1.)
+                        int new_d3 = (g_cached_fs_hz > 0L && g_cached_fs_hz < 3000000L) ? 1 : (fpga.decim3 ? 0 : 1);
+                        const uint32_t reopen_blk = fpga.t2_hw_fec_ok ? hw_fec_rx_blk_bytes(new_d3) : 65536U;
+                        if (new_d3 != fpga.decim3) {
+                            fprintf(stderr, "[dvbt2] auto-bw: no P1 at %s -> trying %s\n",
+                                    fpga.decim3 ? "3x (lower BW)" : "1x (wide BW)",
+                                    new_d3 ? "3x (lower BW)" : "1x (wide BW)");
+                            iio_dma_close(&rx_in.dma);
+                            rx_switch_duplex_bw(&fpga, new_d3, fpga.gi_sel);
+                            sysfs_cache_invalidate(&g_web);
+                            if (iio_dma_open(&rx_in.dma, "cf-ad9361-lpc", 0, reopen_blk, 8) == 0) {
+                                g_rx_dma_ring_bytes = rx_in.dma.num_blocks * rx_in.dma.block_size;
+                            }
                         }
                         t2_last_p1_ts = now;
                         t2_dma_last_ok_ts = now;
                         t2_gi_try_ts = now;
-                    } else if (p1_det && (now - t2_gi_try_ts) >= 0.7) {
-                        const uint32_t reopen_blk = fpga.t2_hw_fec_ok ? (32U * 188U) : 65536U;
+                    } else if (p1_det && (now - t2_gi_try_ts) >= ((g_cached_fs_hz > 0L && g_cached_fs_hz < 2500000L) ? 1.4 : 0.7)) {
+                        const uint32_t reopen_blk = fpga.t2_hw_fec_ok ? hw_fec_rx_blk_bytes(fpga.decim3) : 65536U;
                         for (int step = 0; step < 7; step++) {
                             t2_gi_try_idx = (t2_gi_try_idx + 1) % 7;
                             int ngi = k_t2_gi_order[t2_gi_try_idx];
@@ -5333,13 +5418,21 @@ int main(int argc, char** argv) {
                     pthread_mutex_unlock(&g_web.stats_lock);
 
                     // Auto mode: if P1 disappears for > 3.5 s, seamlessly fall back to DVB-T (Hybrid Core v1 & v2)
+                    const double t2_l1_timeout_s = (g_cached_fs_hz > 0L && g_cached_fs_hz < 2500000L) ? 4.5 : 2.5;
                     if ((!fpga.t2_hw_fec_ok || fpga.hybrid_v2_ok) && __atomic_load_n(&g_rx_std_mode, __ATOMIC_ACQUIRE) == 0 && !p1_det && (now - t2_last_p1_ts) >= 3.5) {
                         fprintf(stderr, "[auto-t2] DVB-T2 P1 absent %.1f s — returning RX to DVB-T\n", now - t2_last_p1_ts);
                         __atomic_store_n(&g_rx_mode, RX_MODE_DVBT, __ATOMIC_RELEASE);
                         __atomic_add_fetch(&g_rx_mode_seq, 1U, __ATOMIC_RELEASE);
                     } else if ((!fpga.t2_hw_fec_ok || fpga.hybrid_v2_ok) && __atomic_load_n(&g_rx_std_mode, __ATOMIC_ACQUIRE) == 0 &&
-                               !t2_rx->l1_locked && (now - t2_last_l1_ok_ts) >= 2.5) {
+                               !t2_rx->l1_locked && (now - t2_last_l1_ok_ts) >= t2_l1_timeout_s) {
                         fprintf(stderr, "[auto-t2] No valid L1-Pre after %.1f s — returning to DVB-T & probing Analog NTSC\n", now - t2_last_l1_ok_ts);
+                        // Cooldown prevents false-P1 DVB-T hijack loops; in Auto-BW (>= 3 MSPS), also flip
+                        // 1x <-> 3x so a 1.0/1.7/2.0 MHz T2 signal stuck on 1x immediately tries 3x!
+                        auto_t2_cooldown_until = now + 3.0;
+                        if (__atomic_load_n(&g_bw_auto, __ATOMIC_ACQUIRE)) {
+                            fpga.decim3 = (g_cached_fs_hz > 0L && g_cached_fs_hz < 3000000L) ? 1 : (fpga.decim3 ? 0 : 1);
+                            t_gi_search = now;
+                        }
                         auto_ntsc_probe_now = 1;
                         auto_ntsc_last_probe = 0.0;
                         __atomic_store_n(&g_rx_mode, RX_MODE_DVBT, __ATOMIC_RELEASE);
@@ -5585,7 +5678,7 @@ int main(int argc, char** argv) {
                         t_gi_search = now;
                         g_gi_search_restart = 0;
                         gi_step = 0;
-                    } else if (now - t_gi_search >= (fpga.decim3 ? 2.5 : GI_SEARCH_S)) {
+                    } else if (now - t_gi_search >= ((g_cached_fs_hz > 0L && g_cached_fs_hz < 2500000L) ? 4.0 : (fpga.decim3 ? 2.5 : GI_SEARCH_S))) {
                         int bw_auto_now = __atomic_load_n(&g_bw_auto, __ATOMIC_ACQUIRE);
                         long long cf;
                         int cbw;
@@ -5595,19 +5688,25 @@ int main(int argc, char** argv) {
                         int ng = fpga.gi_sel;
                         int nd3 = fpga.decim3;
                         if (bw_auto_now) {
-                            // Alternate BW (decim3 0 <-> 1: 6 MHz <-> 2 MHz) on EVERY GI before advancing GI!
-                            // Step 0: (pref_d3, pref_gi) -> Step 1: (pref_d3^1, pref_gi) -> locks 2M on 1255 in ~1.8 s!
-                            ++gi_step;
-                            if (gi_step & 1) {
-                                nd3 = fpga.decim3 ? 0 : 1;
-                                ng = fpga.gi_sel;
+                            if (g_cached_fs_hz > 0L && g_cached_fs_hz < 3000000L) {
+                                // Sub-3 MSPS narrowband (0.25-0.75 MHz) always uses 3x FPGA FIR (decim3=1)
+                                nd3 = 1;
+                                ng = (fpga.decim3 == 1) ? ((fpga.gi_sel + 1) & 3) : fpga.gi_sel;
                             } else {
-                                int pref_d3 = have ? rx_bw_uses_decim3((double)last.bw_mhz) : (fpga.decim3 ? 0 : 1);
-                                nd3 = pref_d3;
-                                if (have && (now - t_unlock_start) < RX_LAST_HOLD_S) {
-                                    ng = last.gi;
+                                // Alternate BW (decim3 0 <-> 1: 6 MHz <-> 2 MHz) on EVERY GI before advancing GI!
+                                // Step 0: (pref_d3, pref_gi) -> Step 1: (pref_d3^1, pref_gi) -> locks 2M on 1255 in ~1.8 s!
+                                ++gi_step;
+                                if (gi_step & 1) {
+                                    nd3 = fpga.decim3 ? 0 : 1;
+                                    ng = fpga.gi_sel;
                                 } else {
-                                    ng = (fpga.gi_sel + 1) & 3;
+                                    int pref_d3 = have ? rx_bw_uses_decim3((double)last.bw_mhz) : (fpga.decim3 ? 0 : 1);
+                                    nd3 = pref_d3;
+                                    if (have && (now - t_unlock_start) < RX_LAST_HOLD_S) {
+                                        ng = last.gi;
+                                    } else {
+                                        ng = (fpga.gi_sel + 1) & 3;
+                                    }
                                 }
                             }
                         } else {
@@ -5653,6 +5752,15 @@ int main(int argc, char** argv) {
             if (now - t_last_stat >= 0.5) {
                 double dt = now - t_last_stat;
                 t_last_stat = now;
+                rx_refresh_cached_fs();
+                if (__atomic_load_n(&g_bw_auto, __ATOMIC_ACQUIRE) &&
+                    g_cached_fs_hz > 0L && g_cached_fs_hz < 3000000L && !fpga.decim3) {
+                    fprintf(stderr, "[bw] narrowband fs=%ld Hz -> switching Auto-BW to 3x FIR immediately\n",
+                            g_cached_fs_hz);
+                    rx_switch_duplex_bw(&fpga, 1, fpga.gi_sel);
+                    sysfs_cache_invalidate(&g_web);
+                    t_gi_search = now;
+                }
 
                 uint32_t st = fpga.regs[REG_STATUS];
                 int hw_ts_l = (int)((st >> 16) & 1U);
@@ -5859,24 +5967,30 @@ int main(int argc, char** argv) {
                                 snprintf(sbuf, sizeof(sbuf), "%lld", cur_disp_f);
                                 (void)sysfs_write_str("out_altvoltage0_RX_LO_frequency", sbuf);
                                 fpga_apply_ctrl(&fpga, fpga.gi_sel, fpga.decim3);
-                                (void)iio_dma_open(&rx_in.dma, "cf-ad9361-lpc", 0, 32U * 188U, 6);
+                                (void)iio_dma_open(&rx_in.dma, "cf-ad9361-lpc", 0, hw_fec_rx_blk_bytes(fpga.decim3), 6);
                                 acc_len = 0;
                                 if (fpga.t2_ok) auto_p1_prev = (uint16_t)((fpga.regs[REG_T2_P1_STAT] >> 16) & 0xFFFFU);
                             }
                         }
                     }
 
-                    // Always-on FPGA v9.1 P1 Auto-Detector: switch DVB-T -> DVB-T2 when P1 hits >= 2 while unlocked
+                    // Always-on FPGA v9.1 P1 Auto-Detector: switch DVB-T -> DVB-T2 when P1 hits >= 2 while unlocked.
+                    // Guard against strong DVB-T OFDM false-triggers: never hijack when DVB-T EQ/TS is locked,
+                    // honor post-failure cooldown, and reject impossible burst rates (>18 hits in 0.5 s).
                     if (rx_in.use_dma && fpga.t2_ok && __atomic_load_n(&g_rx_std_mode, __ATOMIC_ACQUIRE) == 0) {
                         uint32_t p1st = fpga.regs[REG_T2_P1_STAT];
                         int p1_det = (int)(p1st & 1U);
                         uint16_t p1_cnt = (uint16_t)((p1st >> 16) & 0xFFFFU);
                         uint16_t dp1 = (uint16_t)(p1_cnt - auto_p1_prev);
                         auto_p1_prev = p1_cnt;
-                        if (!eff_locked && p1_det) {
-                            if (dp1 > 0) {
+                        int dvbt_locked_now = (eff_locked || hw_ts_l || (((st >> 1) & 1U) != 0U));
+                        if (!dvbt_locked_now && now >= auto_t2_cooldown_until && p1_det) {
+                            if (dp1 > 0 && dp1 <= 18U) {
                                 auto_p1_hits += dp1;
                                 auto_p1_last_ts = now;
+                            } else if (dp1 > 18U) {
+                                // Impossible P1 burst rate (>36 frames/s) = DVB-T/wideband false correlation
+                                auto_p1_hits = 0;
                             }
                             if (auto_p1_hits >= 2) {
                                 fprintf(stderr, "[auto-t2] DVB-T2 P1 preamble detected (%u hits) — switching RX to DVB-T2\n",
@@ -5885,7 +5999,7 @@ int main(int argc, char** argv) {
                                 __atomic_store_n(&g_rx_mode, RX_MODE_DVBT2, __ATOMIC_RELEASE);
                                 __atomic_add_fetch(&g_rx_mode_seq, 1U, __ATOMIC_RELEASE);
                             }
-                        } else if (eff_locked || (auto_p1_last_ts > 0.0 && (now - auto_p1_last_ts) > 2.0)) {
+                        } else if (dvbt_locked_now || (auto_p1_last_ts > 0.0 && (now - auto_p1_last_ts) > 2.0)) {
                             auto_p1_hits = 0;
                         }
                     }

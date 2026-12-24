@@ -33,7 +33,7 @@ self.onmessage = async (ev) => {
       const w = msg.width & ~1;
       const h = msg.height & ~1;
       const fps = Math.max(1, Math.min(60, Math.round(msg.fps || 30)));
-      const bitrateBps = Math.max(150000, Math.round(msg.bitrateBps || 1000000));
+      const bitrateBps = Math.max(48000, Math.round(msg.bitrateBps || 1000000));
       const gop = Math.max(1, Math.round(msg.gop || fps));
       const speed = (typeof msg.speed === 'number') ? msg.speed : 8;
 
@@ -61,7 +61,7 @@ self.onmessage = async (ev) => {
 
   if (msg.type === 'setBitrate') {
     if (mod && cfg) {
-      cfg.bitrateBps = Math.max(150000, Math.round(msg.bitrateBps || cfg.bitrateBps));
+      cfg.bitrateBps = Math.max(48000, Math.round(msg.bitrateBps || cfg.bitrateBps));
       cfg.desiredFrameBytes = Math.max(512, Math.round(cfg.bitrateBps / 8 / cfg.fps));
       mod._enc_set_vbv(cfg.bitrateBps);
     }

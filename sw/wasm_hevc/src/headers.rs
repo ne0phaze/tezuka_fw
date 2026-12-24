@@ -105,7 +105,9 @@ fn write_profile_tier_level(bw: &mut BitWriter, level_idc: u8) {
 
 pub fn level_idc_for_res(w: usize, h: usize) -> u8 {
     let samples = w * h;
-    if samples <= 983_040 { 93 } else { 120 } // Level 3.1 (<=720p30) or Level 4.0 (<=1080p30)
+    if samples <= 983_040 { 93 }         // Level 3.1 (<=720p30)
+    else if samples <= 2_228_224 { 120 } // Level 4.0 (<=1080p30)
+    else { 150 }                         // Level 5.0 (<=1440p/4K)
 }
 
 pub fn emit_vps(out: &mut Vec<u8>, level_idc: u8) {
