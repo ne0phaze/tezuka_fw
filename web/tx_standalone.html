@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tezuka · DVB-T Transmitter v1.15.0</title>
+<title>Tezuka · DVB-T Transmitter v1.16.0</title>
 <style>
   :root {
     --bg: oklch(0.165 0.004 80);
@@ -119,7 +119,7 @@
 <header>
   <h1 id="tx-page-title">Tezuka &middot; DVB-T Transmitter</h1>
   <div class="badges">
-    <span class="badge" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--accent);border-color:color-mix(in oklab, var(--accent) 45%, transparent);" title="Tezuka DVB-T Firmware Version">v1.15.0</span>
+    <span class="badge" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--accent);border-color:color-mix(in oklab, var(--accent) 45%, transparent);" title="Tezuka DVB-T Firmware Version">v1.16.0</span>
     <span id="b-hybrid" class="badge ok" style="display:none;font-weight:700;border-color:rgba(74,222,128,0.6);" title="Combined DVB-T + DVB-T2 Hybrid FPGA Core">HYBRID DVB-T / T2 v1.0</span>
     <span id="b-state" class="badge">IDLE (MUTED)</span>
     <span id="b-fpga" class="badge">FPGA TX: --</span>
@@ -248,6 +248,15 @@
     <div class="row">
       <label><span>Digital IQ Gain</span><span id="lbl-iqg">+9.4 dB</span></label>
       <input type="range" id="f-iqg" min="-12" max="20" step="0.5" value="9.4">
+    </div>
+
+    <div class="row" id="cfr-row" style="display:none;">
+      <label><span>FPGA Radial CFR (Peak Limiter)</span><span id="lbl-cfr">Off</span></label>
+      <div style="display:flex;gap:6px;margin-top:4px;">
+        <button type="button" class="btn-cfr" data-cfr="off" style="flex:1;padding:6px 8px;font-size:0.8rem;">Off (Linear)</button>
+        <button type="button" class="btn-cfr" data-cfr="opt" style="flex:1;padding:6px 8px;font-size:0.8rem;">Optimal (+4 dB)</button>
+        <button type="button" class="btn-cfr" data-cfr="max" style="flex:1;padding:6px 8px;font-size:0.8rem;">Max (+5.5 dB)</button>
+      </div>
     </div>
 
     <div class="row" style="display:flex;align-items:center;gap:8px;">
@@ -857,6 +866,26 @@ iqgEl.addEventListener('input', () => {
     } catch (e) {}
   }, 120);
 });
+document.querySelectorAll('.btn-cfr').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    const m = btn.dataset.cfr;
+    const preset = m === 'opt' ? { iq_gain_db: 13.5, cfr_thresh: 24000, cfr_soft: false }
+                 : m === 'max' ? { iq_gain_db: 15.0, cfr_thresh: 26000, cfr_soft: true }
+                 :               { iq_gain_db: 9.4,  cfr_thresh: 0,     cfr_soft: false };
+    iqgDirtyUntil = Date.now() + 1500;
+    iqgEl.value = String(preset.iq_gain_db);
+    iqgLbl.textContent = (preset.iq_gain_db >= 0 ? '+' : '') + preset.iq_gain_db.toFixed(1) + ' dB';
+    try {
+      await fetch(TX_BASE + '/api/tx/iq_gain', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(preset)
+      });
+      poll();
+    } catch (e) {}
+  });
+});
 
 let txPortPendingUntil = 0;
 document.getElementById('f-tx-port')?.addEventListener('change', async (ev) => {
@@ -1023,6 +1052,24 @@ async function poll() {
     const hideGain = (s.can_adjust_gain === false);
     if (attEl.parentElement) attEl.parentElement.style.display = hideGain ? 'none' : '';
     if (iqgEl.parentElement) iqgEl.parentElement.style.display = hideGain ? 'none' : '';
+    const cfrRow = document.getElementById('cfr-row');
+    if (cfrRow) {
+      cfrRow.style.display = (!hideGain && fp.cfr_ok) ? '' : 'none';
+      const cfrLbl = document.getElementById('lbl-cfr');
+      const th = Number(fp.cfr_thresh || 0), sf = !!fp.cfr_soft, cc = Number(fp.cfr_clips || 0);
+      if (cfrLbl) {
+        cfrLbl.textContent = th > 0
+          ? `${sf ? 'Soft' : 'Hard'} T=${th.toLocaleString()}${cc > 0 ? ' · ' + cc.toLocaleString() + ' peaks' : ''}`
+          : 'Off (Linear)';
+        cfrLbl.style.color = th > 0 ? 'var(--green)' : '';
+      }
+      const mode = th === 0 ? 'off' : (sf ? 'max' : 'opt');
+      cfrRow.querySelectorAll('.btn-cfr').forEach(b => {
+        const act = b.dataset.cfr === mode;
+        b.style.borderColor = act ? 'var(--green)' : '';
+        b.style.color = act ? 'var(--green)' : '';
+      });
+    }
 
     const attStr = String(s.hw_atten || '--');
     document.getElementById('s-att').textContent = attStr.includes('dB') ? attStr : `${attStr} dB`;

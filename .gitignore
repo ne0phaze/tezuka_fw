@@ -1,17 +1,4 @@
-/buildroot/
-/output/
-/build/
-app/fftclient/fftclient
-app/pluto_rx/plutorx
-app/sweep/sweepfft
-f_uac2.c
-u_uac2.h
-*.swp
-board/tezuka/common/uboot-env.config
-Dashboard/node_modules/
-Dashboard/vendor/
-
-# DVB-T captures, simulation outputs, and build artifacts
+# Large captures, simulation outputs, and build artifacts
 captures/
 tezuka_fw/
 tezuka-libre-*/
@@ -27,19 +14,35 @@ web/dashboard/vendor/
 sim/obj_*/
 sim/dvbt_rx_daemon
 sim/dvbt_tx_daemon
-sim/dvbt_ssdpd
 sw/pl_demod_live
 sw/dvbt_rx_daemon
 sw/dvbt_tx_daemon
 sw/dvbt_rx_daemon_arm
 sw/dvbt_tx_daemon_arm
-sw/dvbt_ssdpd_arm
 sw/ffmpeg_remux_arm
+.gemini/
 __pycache__/
 *.pyc
 vivado/*.bin
 logs/
 obs-scripts/
+
+# DVB-T fork: discovery daemon builds and local bitstream outputs
+sim/dvbt_ssdpd
+sw/dvbt_ssdpd_arm
+sw/ntsc_tx_arm
+/build/bitstream/
+/build/bitstream-plutoplus/
+/build/bitstream-plutoskyr2/
+/build/dvbt-cam/
+/build/mbedtls/
+/build/release_*/
 app/dvbt_cam_rs/assets/
 app/dvbt_cam_rs/target/
+sw/wasm_hevc/target/
+sw/wasm_mp2/target/
 bench_out/
+docker/vivado-runner/.env
+docker/vivado-runner/ssh/authorized_keys
+docker/vivado-runner/mounts/
+.cache/

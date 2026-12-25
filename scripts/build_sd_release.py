@@ -85,11 +85,11 @@ start() {
     [ -f /boot/dvbt/ffmpeg_remux ]   && cp -f /boot/dvbt/ffmpeg_remux /usr/bin/ffmpeg_remux && chmod 755 /usr/bin/ffmpeg_remux
     [ -f /boot/dvbt/tezuka_index.html ] && cp -f /boot/dvbt/tezuka_index.html /root/index.html
     if [ -d /boot/dvbt/web ]; then
-      mkdir -p /root/dvbt-web /root/DVB-T
+      mkdir -p /root/dvbt-web
       cp -f /boot/dvbt/web/* /root/dvbt-web/ 2>/dev/null || true
       cp -f /root/dvbt-web/tx_standalone.html /root/dvbt-web/tx.html 2>/dev/null || true
       cp -f /root/dvbt-web/webcam_browser.html /root/dvbt-web/webcam.html 2>/dev/null || true
-      cp -f /root/dvbt-web/* /root/DVB-T/ 2>/dev/null || true
+      [ -L /root/DVB-T ] || { rm -rf /root/DVB-T && ln -s dvbt-web /root/DVB-T; }
     fi
 
     SYS=/sys/bus/iio/devices/iio:device0
@@ -107,44 +107,19 @@ start() {
       echo slow_attack > "$SYS/in_voltage0_gain_control_mode" 2>/dev/null || true
     fi
 
-    # HTTPS TLS wrappers (:8488 -> :8088 RX, :8489 -> :8089 TX) using Tezuka SSL cert
-    # Prioritize NEON-friendly ChaCha20-Poly1305 (TLS 1.3 + TLS 1.2) on Cortex-A9 + TCP_NODELAY on both legs
-    if [ -f /mnt/jffs2/maia-httpd.crt ] && [ -f /mnt/jffs2/maia-httpd.key ]; then
-      cat > /tmp/dvbt_openssl.cnf << "SSLEOF"
-openssl_conf = openssl_init
-[openssl_init]
-ssl_conf = ssl_sect
-[ssl_sect]
-system_default = system_default_sect
-[system_default_sect]
-Ciphersuites = TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256
-CipherString = ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256
-SSLEOF
-      OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8488,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8088,bind=127.0.0.2,nodelay >/dev/null 2>&1 </dev/null &
-      OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8489,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay >/dev/null 2>&1 </dev/null &
-    fi
-
     if [ -x /usr/bin/dvbt_ssdpd ] && ! pidof dvbt_ssdpd >/dev/null 2>&1; then
       /usr/bin/dvbt_ssdpd -c /boot/dvbt >/tmp/dvbt_ssdpd.log 2>&1 </dev/null &
     fi
 
+    # In-process mbedTLS 3.6 (:8489 HTTPS, plus :80/:443 via -L on Maia-free cores) — zero socat proxies!
     TX_MAGIC=$(devmem 0x43C40004 2>/dev/null)
     if [ "$TX_MAGIC" = "0x44565458" ] && [ -x /usr/bin/dvbt_tx_daemon ]; then
-      /usr/bin/dvbt_tx_daemon -p 8089 -f 0x43C40000 -H /root/dvbt-web/tx_standalone.html -t /boot/dvbt/test_pattern.ts >/tmp/dvbt_tx.log 2>&1 </dev/null &
-    fi
-
-    # On Maia-free cores (e.g. Hybrid DVB-T / T2 Core v1.0), maia-httpd is not running on :80/:443.
-    # Proxy :80 (HTTP) and :443 (HTTPS) -> 127.0.0.1:8089 so local LAN access always works.
-    if ! pidof maia-httpd >/dev/null 2>&1; then
-      sh -c 'echo $$ > /tmp/dvbt_web80.pid; exec socat TCP-LISTEN:80,reuseaddr,fork,nodelay TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay' >/dev/null 2>&1 </dev/null &
-      if [ -f /mnt/jffs2/maia-httpd.crt ] && [ -f /mnt/jffs2/maia-httpd.key ]; then
-        sh -c 'echo $$ > /tmp/dvbt_web443.pid; OPENSSL_CONF=/tmp/dvbt_openssl.cnf exec socat OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay' >/dev/null 2>&1 </dev/null &
-      fi
+      /usr/bin/dvbt_tx_daemon -p 8089 -s 8489 -L -f 0x43C40000 -H /root/dvbt-web/tx_standalone.html -t /boot/dvbt/test_pattern.ts >/tmp/dvbt_tx.log 2>&1 </dev/null &
     fi
 
     case "$(tr -d "\\000" < /proc/device-tree/model 2>/dev/null)" in *PlutoSky*) RX_MAGIC=$(devmem 0x43C30004 2>/dev/null) ;; *Pluto*) RX_MAGIC=none ;; *) RX_MAGIC=$(devmem 0x43C30004 2>/dev/null) ;; esac
     if [ "$RX_MAGIC" = "0x44564254" ] && [ -x /usr/bin/dvbt_rx_daemon ]; then
-      exec nice -n -10 /usr/bin/dvbt_rx_daemon -D -f 0x43C30000 -g 0 -r 1/2 -w 8088 -W /root/dvbt-web \\
+      exec nice -n -10 /usr/bin/dvbt_rx_daemon -D -f 0x43C30000 -g 0 -r 1/2 -w 8088 -s 8488 -W /root/dvbt-web \\
         >/tmp/dvbt_rx.log 2>&1
     fi
   ) </dev/null >/dev/null 2>&1 &
@@ -269,6 +244,11 @@ def patch_uramdisk(src_uramdisk: str, dst_uramdisk: str, overlay_files: list) ->
     print(f"      Original CPIO size: {len(orig_cpio)/1024/1024:.2f} MiB")
 
     replace_paths = {path.lstrip("/") for path, _, _ in overlay_files}
+    symlink_paths = {
+        path.lstrip("/")
+        for path, mode, _ in overlay_files
+        if (mode & 0o170000) == 0o120000
+    }
     kept_chunks = []
     skipped = []
     existing_dirs = set()
@@ -296,6 +276,13 @@ def patch_uramdisk(src_uramdisk: str, dst_uramdisk: str, overlay_files: list) ->
         next_pos = align4(data_start + filesize)
         if name == "TRAILER!!!":
             break
+        # If the overlay replaces a directory with a symlink (e.g. root/DVB-T -> dvbt-web),
+        # drop the old directory entry AND everything previously nested under it.
+        under_symlink = any(norm == sp or norm.startswith(sp + "/") for sp in symlink_paths)
+        if under_symlink:
+            skipped.append(norm)
+            pos = next_pos
+            continue
         if (mode & 0o170000) == 0o040000:
             existing_dirs.add(norm)
         # Keep an existing directory entry (its files still need it, and the overlay
@@ -369,21 +356,8 @@ def build_overlay(root_dir: str, bin_dir: str) -> list:
         ("root/dvbt-web/hevc_dec.wasm",         0o100644, rd(os.path.join(root_dir, "web", "hevc_dec.wasm"))),
         ("root/dvbt-web/hevc_rx_player.js",     0o100644, rd(os.path.join(root_dir, "web", "hevc_rx_player.js"))),
         ("root/dvbt-web/mp2_enc.wasm",          0o100644, rd(os.path.join(root_dir, "web", "mp2_enc.wasm"))),
-        ("root/DVB-T",                  0o040755, b""),
-        ("root/DVB-T/index.html",       0o100644, rd(os.path.join(root_dir, "web", "index.html"))),
-        ("root/DVB-T/tx_standalone.html", 0o100644, rd(os.path.join(root_dir, "web", "tx_standalone.html"))),
-        ("root/DVB-T/tx.html",          0o100644, rd(os.path.join(root_dir, "web", "tx_standalone.html"))),
-        ("root/DVB-T/webcam.html",      0o100644, rd(os.path.join(root_dir, "web", "webcam_browser.html"))),
-        ("root/DVB-T/mpegts.js",        0o100644, rd(os.path.join(root_dir, "web", "mpegts.js"))),
-        ("root/DVB-T/h264_1slice_worker.js", 0o100644, rd(os.path.join(root_dir, "web", "h264_1slice_worker.js"))),
-        ("root/DVB-T/h264_1slice.js",        0o100644, rd(os.path.join(root_dir, "web", "h264_1slice.js"))),
-        ("root/DVB-T/h264_1slice.wasm",      0o100644, rd(os.path.join(root_dir, "web", "h264_1slice.wasm"))),
-        ("root/DVB-T/hevc_enc_worker.js",    0o100644, rd(os.path.join(root_dir, "web", "hevc_enc_worker.js"))),
-        ("root/DVB-T/hevc_enc.wasm",         0o100644, rd(os.path.join(root_dir, "web", "hevc_enc.wasm"))),
-        ("root/DVB-T/hevc_dec_worker.js",    0o100644, rd(os.path.join(root_dir, "web", "hevc_dec_worker.js"))),
-        ("root/DVB-T/hevc_dec.wasm",         0o100644, rd(os.path.join(root_dir, "web", "hevc_dec.wasm"))),
-        ("root/DVB-T/hevc_rx_player.js",     0o100644, rd(os.path.join(root_dir, "web", "hevc_rx_player.js"))),
-        ("root/DVB-T/mp2_enc.wasm",          0o100644, rd(os.path.join(root_dir, "web", "mp2_enc.wasm"))),
+        # Symlink /root/DVB-T -> dvbt-web (eliminates ~2.2 MiB duplicated uncompressed web assets in uramdisk RAM)
+        ("root/DVB-T",                          0o120777, b"dvbt-web"),
     ]
     return overlay
 

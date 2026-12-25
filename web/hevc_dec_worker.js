@@ -36,6 +36,25 @@ let lastFpsT = 0;
 let fpsFrames = 0;
 let curFps = 0;
 let gotKeyOrSps = false;
+let lastSpsKey = '';
+let pesWithoutFrame = 0;
+
+const CRC32_MPEG = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i << 24;
+    for (let j = 0; j < 8; j++) c = (c & 0x80000000) ? (((c << 1) ^ 0x04C11DB7) >>> 0) : ((c << 1) >>> 0);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function checkMpegCrc(buf, start, end) {
+  if (end - start < 4 || end > buf.length) return false;
+  let c = 0xFFFFFFFF;
+  for (let i = start; i < end; i++) c = ((c << 8) ^ CRC32_MPEG[((c >>> 24) ^ buf[i]) & 0xFF]) >>> 0;
+  return (c >>> 0) === 0;
+}
 
 function parsePtsMs(buf, off) {
   if (off + 5 > buf.length) return 0;
@@ -60,18 +79,21 @@ function concatChunks(chunks, totalLen) {
 }
 
 function parsePat(payload, pusi) {
+  if (!pusi) return;
   let off = 0;
-  if (pusi) {
-    if (payload.length < 1) return;
-    off = 1 + payload[0];
-  }
+  if (payload.length < 1) return;
+  off = 1 + payload[0];
   if (off + 8 > payload.length || payload[off] !== 0x00) return;
+  if ((payload[off + 1] & 0x80) === 0) return;
   const secLen = ((payload[off + 1] & 0x0f) << 8) | payload[off + 2];
-  const end = Math.min(payload.length, off + 3 + secLen - 4);
+  const secEnd = off + 3 + secLen;
+  if (secLen < 9 || secEnd > payload.length) return;
+  if (!checkMpegCrc(payload, off, secEnd)) return;
+  const end = secEnd - 4;
   for (let p = off + 8; p + 4 <= end; p += 4) {
     const progNum = (payload[p] << 8) | payload[p + 1];
     const pid = ((payload[p + 2] & 0x1f) << 8) | payload[p + 3];
-    if (progNum !== 0 && pid > 0) {
+    if (progNum !== 0 && pid >= 0x0020 && pid < 0x1fff) {
       pmtPid = pid;
       return;
     }
@@ -79,27 +101,30 @@ function parsePat(payload, pusi) {
 }
 
 function parsePmt(payload, pusi) {
+  if (!pusi) return;
   let off = 0;
-  if (pusi) {
-    if (payload.length < 1) return;
-    off = 1 + payload[0];
-  }
+  if (payload.length < 1) return;
+  off = 1 + payload[0];
   if (off + 12 > payload.length || payload[off] !== 0x02) return;
+  if ((payload[off + 1] & 0x80) === 0) return;
   const secLen = ((payload[off + 1] & 0x0f) << 8) | payload[off + 2];
+  const secEnd = off + 3 + secLen;
+  if (secLen < 13 || secEnd > payload.length) return;
+  if (!checkMpegCrc(payload, off, secEnd)) return;
   const progInfoLen = ((payload[off + 10] & 0x0f) << 8) | payload[off + 11];
-  const end = Math.min(payload.length, off + 3 + secLen - 4);
+  const end = secEnd - 4;
   let p = off + 12 + progInfoLen;
   let foundV = -1, foundA = -1, foundACodec = '';
   while (p + 5 <= end) {
     const st = payload[p];
     const esPid = ((payload[p + 1] & 0x1f) << 8) | payload[p + 2];
     const esInfoLen = ((payload[p + 3] & 0x0f) << 8) | payload[p + 4];
-    if (st === 0x24 && foundV < 0) {
+    if (st === 0x24 && foundV < 0 && esPid >= 0x0020 && esPid < 0x1fff) {
       foundV = esPid;
-    } else if ((st === 0x03 || st === 0x04) && foundA < 0) {
+    } else if ((st === 0x03 || st === 0x04) && foundA < 0 && esPid >= 0x0020 && esPid < 0x1fff) {
       foundA = esPid;
       foundACodec = 'mp2';
-    } else if (st === 0x0f && foundA < 0) {
+    } else if (st === 0x0f && foundA < 0 && esPid >= 0x0020 && esPid < 0x1fff) {
       foundA = esPid;
       foundACodec = 'aac';
     }
@@ -147,18 +172,41 @@ function flushVideoPes() {
   const es = pes.subarray(hdrLen);
   if (!es.length) return;
 
-  /* Before the very first decoded frame, scan for VPS/SPS/IDR so mid-stream join starts clean */
-  if (!gotKeyOrSps) {
-    for (let i = 0; i + 4 < es.length; i++) {
-      if (es[i] === 0 && es[i + 1] === 0 && es[i + 2] === 1) {
-        const nt = (es[i + 3] >> 1) & 0x3f;
-        if (nt === 32 || nt === 33 || nt === 19 || nt === 20) { gotKeyOrSps = true; break; }
+  /* Inspect HEVC NAL units: require VPS/SPS on initial join, and cleanly reset libde265 on SPS resolution/profile change */
+  let hasVpsOrSps = false;
+  let spsKey = '';
+  for (let i = 0; i + 4 < es.length; i++) {
+    if (es[i] === 0 && es[i + 1] === 0 && es[i + 2] === 1) {
+      const nt = (es[i + 3] >> 1) & 0x3f;
+      if (nt === 32) {
+        hasVpsOrSps = true;
+      } else if (nt === 33) {
+        hasVpsOrSps = true;
+        let e = i + 3;
+        const lim = Math.min(es.length, i + 96);
+        while (e + 3 < lim && !(es[e] === 0 && es[e + 1] === 0 && (es[e + 2] === 1 || (es[e + 2] === 0 && es[e + 3] === 1)))) e++;
+        let k = '';
+        for (let b = i + 3; b < e; b++) k += (es[b] < 16 ? '0' : '') + es[b].toString(16);
+        spsKey = k;
       }
+      i += 2;
     }
-    if (!gotKeyOrSps) return;
+  }
+  if (!gotKeyOrSps) {
+    if (!hasVpsOrSps) return;
+    gotKeyOrSps = true;
+    if (spsKey) lastSpsKey = spsKey;
+  } else if (spsKey && lastSpsKey && spsKey !== lastSpsKey) {
+    /* Resolution / parameter-set change (e.g. 250k -> 333k or 1.7M -> 2.0M): reset DPB cleanly */
+    wasmExp.dec_reset(decCtx);
+    lastSpsKey = spsKey;
+    pesWithoutFrame = 0;
+  } else if (spsKey && !lastSpsKey) {
+    lastSpsKey = spsKey;
   }
 
   const t0 = performance.now();
+  let decodedThisPes = 0;
   /* Feed in chunks <= inCap */
   for (let off = 0; off < es.length; off += inCap) {
     const n = Math.min(inCap, es.length - off);
@@ -171,6 +219,7 @@ function flushVideoPes() {
       const h = wasmExp.dec_get_height(decCtx);
       if (w <= 0 || h <= 0) continue;
 
+      decodedThisPes++;
       framesOut++;
       fpsFrames++;
       const now = performance.now();
@@ -228,6 +277,15 @@ function flushVideoPes() {
       );
     }
   }
+  if (decodedThisPes > 0) {
+    pesWithoutFrame = 0;
+  } else if (++pesWithoutFrame >= 20) {
+    /* Self-heal if RF corruption wedged libde265: reset decoder and resync cleanly on next VPS/SPS */
+    wasmExp.dec_reset(decCtx);
+    gotKeyOrSps = false;
+    lastSpsKey = '';
+    pesWithoutFrame = 0;
+  }
 }
 
 function feedTsBytes(chunk) {
@@ -272,14 +330,22 @@ function feedTsBytes(chunk) {
         } else if (pid === videoPid) {
           if (pusi && vPesLen > 0) flushVideoPes();
           if (pusi || vPesLen > 0) {
-            vPesChunks.push(payload.slice());
-            vPesLen += payload.length;
+            if (vPesLen + payload.length > 1572864) {
+              vPesChunks = []; vPesLen = 0;
+            } else {
+              vPesChunks.push(payload.slice());
+              vPesLen += payload.length;
+            }
           }
         } else if (pid === audioPid) {
           if (pusi && aPesLen > 0) flushAudioPes();
           if (pusi || aPesLen > 0) {
-            aPesChunks.push(payload.slice());
-            aPesLen += payload.length;
+            if (aPesLen + payload.length > 65536) {
+              aPesChunks = []; aPesLen = 0;
+            } else {
+              aPesChunks.push(payload.slice());
+              aPesLen += payload.length;
+            }
           }
         }
       }
@@ -300,6 +366,8 @@ function resetState() {
   aPesChunks = []; aPesLen = 0;
   aBatchChunks = []; aBatchLen = 0;
   gotKeyOrSps = false;
+  lastSpsKey = '';
+  pesWithoutFrame = 0;
   framesOut = 0;
   if (wasmExp && decCtx) wasmExp.dec_reset(decCtx);
 }

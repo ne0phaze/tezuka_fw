@@ -35,12 +35,15 @@ module dvbt_tx_core #(
     input  wire        enable,       // 0 = raw IQ bypass, 1 = DVB-T TX modulator
     input  wire [1:0]  gi_sel,       // 00=1/32 (64), 01=1/16 (128), 10=1/8 (256), 11=1/4 (512)
     input  wire        interp3_en,   // 0 = 1x (3..8 MHz), 1 = 3x 67.6 dB polyphase FIR (1..2 MHz)
+    input  wire [1:0]  nb_div,       // 0=1x, 1=2x, 2=4x, 3=8x HB interpolator after interp3_fir
     input  wire [2:0]  fec_code,     // TPS code rate: 000=1/2, 001=2/3, 010=3/4, 011=5/6, 100=7/8
     input  wire [1:0]  win_sel,      // Symbol-edge RC window: 00=off, 01=8-samp, 10/11=16-samp
     input  wire [1:0]  mod_sel,      // Constellation: 00=QPSK, 01=16-QAM, 10=64-QAM
     input  wire        hw_fec_en,    // 0 = packed 32b symbol words, 1 = raw 188B MPEG-TS HW TX FEC
     input  wire        t2_mode,      // 0 = DVB-T 2K, 1 = DVB-T2 2K (0x5432 framed P1 + 1705-carrier OFDM)
     input  wire [15:0] tx_gain,      // Q12 digital output scale (4096 = 1.0x)
+    input  wire [14:0] cfr_thresh,   // Radial CFR ceiling in DAC LSBs (0 = bypassed, e.g. 28000)
+    input  wire        cfr_soft,     // 0 = hard radial limit (optimal before FIR), 1 = 2-slope soft knee
 
     // Upstream interface from util_ad9361_dac_upack
     output wire        upack_rd_en,
@@ -73,6 +76,7 @@ module dvbt_tx_core #(
     output reg  [31:0] sym_count,
     output reg  [31:0] underrun_count,
     output reg  [31:0] clip_count,
+    output reg  [31:0] cfr_clip_count,
     output reg  [15:0] hdr_err_count,
     output reg  [15:0] seq_err_count
 );
@@ -557,10 +561,109 @@ module dvbt_tx_core #(
     wire signed [15:0] gi_win_i = win_active_samp ? win_i_full[30:15] : gi_raw_i;
     wire signed [15:0] gi_win_q = win_active_samp ? win_q_full[30:15] : gi_raw_q;
 
-    wire signed [16:0] gain_s   = $signed({1'b0, tx_gain});
+    // 64-entry Q11 reciprocal LUT for radial OFDM CFR: round(2048 / (1 + (k + 0.5)/64))
+    function [11:0] cfr_recip_lut;
+        input [5:0] k;
+        begin
+            case (k)
+                6'd0:  cfr_recip_lut = 12'd2032; 6'd1:  cfr_recip_lut = 12'd2001;
+                6'd2:  cfr_recip_lut = 12'd1971; 6'd3:  cfr_recip_lut = 12'd1942;
+                6'd4:  cfr_recip_lut = 12'd1913; 6'd5:  cfr_recip_lut = 12'd1886;
+                6'd6:  cfr_recip_lut = 12'd1859; 6'd7:  cfr_recip_lut = 12'd1833;
+                6'd8:  cfr_recip_lut = 12'd1808; 6'd9:  cfr_recip_lut = 12'd1783;
+                6'd10: cfr_recip_lut = 12'd1759; 6'd11: cfr_recip_lut = 12'd1736;
+                6'd12: cfr_recip_lut = 12'd1713; 6'd13: cfr_recip_lut = 12'd1691;
+                6'd14: cfr_recip_lut = 12'd1670; 6'd15: cfr_recip_lut = 12'd1649;
+                6'd16: cfr_recip_lut = 12'd1628; 6'd17: cfr_recip_lut = 12'd1608;
+                6'd18: cfr_recip_lut = 12'd1589; 6'd19: cfr_recip_lut = 12'd1570;
+                6'd20: cfr_recip_lut = 12'd1551; 6'd21: cfr_recip_lut = 12'd1533;
+                6'd22: cfr_recip_lut = 12'd1515; 6'd23: cfr_recip_lut = 12'd1498;
+                6'd24: cfr_recip_lut = 12'd1481; 6'd25: cfr_recip_lut = 12'd1464;
+                6'd26: cfr_recip_lut = 12'd1448; 6'd27: cfr_recip_lut = 12'd1432;
+                6'd28: cfr_recip_lut = 12'd1417; 6'd29: cfr_recip_lut = 12'd1402;
+                6'd30: cfr_recip_lut = 12'd1387; 6'd31: cfr_recip_lut = 12'd1372;
+                6'd32: cfr_recip_lut = 12'd1358; 6'd33: cfr_recip_lut = 12'd1344;
+                6'd34: cfr_recip_lut = 12'd1331; 6'd35: cfr_recip_lut = 12'd1317;
+                6'd36: cfr_recip_lut = 12'd1304; 6'd37: cfr_recip_lut = 12'd1291;
+                6'd38: cfr_recip_lut = 12'd1279; 6'd39: cfr_recip_lut = 12'd1266;
+                6'd40: cfr_recip_lut = 12'd1254; 6'd41: cfr_recip_lut = 12'd1242;
+                6'd42: cfr_recip_lut = 12'd1231; 6'd43: cfr_recip_lut = 12'd1219;
+                6'd44: cfr_recip_lut = 12'd1208; 6'd45: cfr_recip_lut = 12'd1197;
+                6'd46: cfr_recip_lut = 12'd1186; 6'd47: cfr_recip_lut = 12'd1176;
+                6'd48: cfr_recip_lut = 12'd1165; 6'd49: cfr_recip_lut = 12'd1155;
+                6'd50: cfr_recip_lut = 12'd1145; 6'd51: cfr_recip_lut = 12'd1135;
+                6'd52: cfr_recip_lut = 12'd1125; 6'd53: cfr_recip_lut = 12'd1116;
+                6'd54: cfr_recip_lut = 12'd1106; 6'd55: cfr_recip_lut = 12'd1097;
+                6'd56: cfr_recip_lut = 12'd1088; 6'd57: cfr_recip_lut = 12'd1079;
+                6'd58: cfr_recip_lut = 12'd1070; 6'd59: cfr_recip_lut = 12'd1061;
+                6'd60: cfr_recip_lut = 12'd1053; 6'd61: cfr_recip_lut = 12'd1044;
+                6'd62: cfr_recip_lut = 12'd1036; default: cfr_recip_lut = 12'd1028;
+            endcase
+        end
+    endfunction
+
+    // Stage 4a (Cycle 1): Raised-cosine window + radial CFR magnitude/reciprocal LUT
+    // Registered into cfr_s1_* so Stage 4a (1 DSP) and Stage 4b (2 DSPs) each clear
+    // the 32 ns Vivado multicycle timing budget with >15 ns of margin!
+    wire signed [16:0] cfr_ni    = -$signed({gi_win_i[15], gi_win_i});
+    wire signed [16:0] cfr_nq    = -$signed({gi_win_q[15], gi_win_q});
+    wire [16:0]        cfr_abs_i = gi_win_i[15] ? cfr_ni[16:0] : {1'b0, gi_win_i};
+    wire [16:0]        cfr_abs_q = gi_win_q[15] ? cfr_nq[16:0] : {1'b0, gi_win_q};
+    wire [16:0]        cfr_mag_a = (cfr_abs_i >= cfr_abs_q) ? cfr_abs_i : cfr_abs_q;
     /* verilator lint_off UNUSEDSIGNAL */
-    wire signed [32:0] sc_i_full = (gi_win_i * gain_s) + 33'sd2048;
-    wire signed [32:0] sc_q_full = (gi_win_q * gain_s) + 33'sd2048;
+    wire [16:0]        cfr_mag_b = (cfr_abs_i >= cfr_abs_q) ? cfr_abs_q : cfr_abs_i;
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    wire [17:0] cfr_r_s0  = {1'b0, cfr_mag_a} + {4'd0, cfr_mag_b[16:3]};
+    wire [17:0] cfr_r_s1  = {1'b0, cfr_mag_a} - {5'd0, cfr_mag_a[16:4]} + {3'd0, cfr_mag_b[16:2]} + {4'd0, cfr_mag_b[16:3]};
+    wire [17:0] cfr_r_s2  = {1'b0, cfr_mag_a} - {4'd0, cfr_mag_a[16:3]} - {6'd0, cfr_mag_a[16:5]} + {2'd0, cfr_mag_b[16:1]} + {5'd0, cfr_mag_b[16:4]};
+    wire [17:0] cfr_r_01  = (cfr_r_s0 >= cfr_r_s1) ? cfr_r_s0 : cfr_r_s1;
+    wire [17:0] cfr_r_18  = (cfr_r_01 >= cfr_r_s2) ? cfr_r_01 : cfr_r_s2;
+    wire [15:0] cfr_r_raw = (|cfr_r_18[17:16]) ? 16'hFFFF : cfr_r_18[15:0];
+
+    reg [3:0] cfr_msb;
+    always @(*) begin
+        if      (cfr_r_raw[15]) cfr_msb = 4'd15;
+        else if (cfr_r_raw[14]) cfr_msb = 4'd14;
+        else if (cfr_r_raw[13]) cfr_msb = 4'd13;
+        else if (cfr_r_raw[12]) cfr_msb = 4'd12;
+        else if (cfr_r_raw[11]) cfr_msb = 4'd11;
+        else if (cfr_r_raw[10]) cfr_msb = 4'd10;
+        else if (cfr_r_raw[9])  cfr_msb = 4'd9;
+        else if (cfr_r_raw[8])  cfr_msb = 4'd8;
+        else if (cfr_r_raw[7])  cfr_msb = 4'd7;
+        else if (cfr_r_raw[6])  cfr_msb = 4'd6;
+        else                    cfr_msb = 4'd5;
+    end
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [15:0] cfr_r_norm = cfr_r_raw << (4'd15 - cfr_msb);
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [11:0] cfr_inv_m  = cfr_recip_lut(cfr_r_norm[14:9]);
+
+    // Pipeline registers between Stage 4a (RC win + |z| + recip LUT) and Stage 4b (CFR gain + TX_GAIN)
+    reg               cfr_s1_valid;
+    reg signed [15:0] cfr_s1_i;
+    reg signed [15:0] cfr_s1_q;
+    reg [11:0]        cfr_s1_inv_m;
+    reg [3:0]         cfr_s1_msb;
+    reg               cfr_s1_small;
+    reg               cfr_s1_allow;
+
+    // Stage 4b (Cycle 2): Radial CFR gain cap + Q12 TX gain multiply + saturation
+    wire [26:0] cfr_prod   = cfr_thresh * cfr_s1_inv_m;
+    wire [27:0] cfr_g_sh   = {cfr_prod, 1'b0} >> cfr_s1_msb;
+    wire [15:0] cfr_g_raw  = (cfr_s1_small || (|cfr_g_sh[27:16])) ? 16'hFFFF : cfr_g_sh[15:0];
+    wire [16:0] cfr_g_s17  = {2'b00, tx_gain[15:1]} + {3'b000, cfr_g_raw[15:2]} + {4'b0000, cfr_g_raw[15:3]};
+    wire [15:0] cfr_g_soft = cfr_g_s17[16] ? 16'hFFFF : cfr_g_s17[15:0];
+    wire [15:0] cfr_g_lim  = (cfr_soft && (cfr_g_soft < cfr_g_raw)) ? cfr_g_soft : cfr_g_raw;
+    wire        cfr_en     = (cfr_thresh != 15'd0) && cfr_s1_allow;
+    wire        cfr_hit    = cfr_en && (cfr_g_lim < tx_gain);
+    wire [15:0] eff_gain_u = cfr_hit ? cfr_g_lim : tx_gain;
+
+    wire signed [16:0] gain_s   = $signed({1'b0, eff_gain_u});
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire signed [32:0] sc_i_full = (cfr_s1_i * gain_s) + 33'sd2048;
+    wire signed [32:0] sc_q_full = (cfr_s1_q * gain_s) + 33'sd2048;
     /* verilator lint_on UNUSEDSIGNAL */
     wire signed [20:0] sc_i_21   = sc_i_full[32:12];
     wire signed [20:0] sc_q_21   = sc_q_full[32:12];
@@ -586,12 +689,17 @@ module dvbt_tx_core #(
     reg               underrun_latched;
 
     // ------------------------------------------------------------------------
-    // Stage 4: 57-Tap -67.6 dB Polyphase 3x Upsampler (2.286 -> 6.857 MSPS)
+    // Stage 4: 57-Tap -67.6 dB Polyphase 3x Upsampler -> Optional 2x/4x/8x HB
     // ------------------------------------------------------------------------
+    wire               nb_in_req;
     wire               tx_fir_valid;
     wire               tx_fir_clip;
     wire signed [15:0] tx_fir_i;
     wire signed [15:0] tx_fir_q;
+    wire               tx_nb_valid;
+    wire               tx_nb_clip;
+    wire signed [15:0] tx_nb_i;
+    wire signed [15:0] tx_nb_q;
 
     interp3_fir u_interp3_fir (
         .clk        (clk),
@@ -601,11 +709,26 @@ module dvbt_tx_core #(
         .in_valid   (gi_out_valid),
         .in_i       (gi_out_i),
         .in_q       (gi_out_q),
-        .out_req    (dac_rd_req),
+        .out_req    (nb_in_req),
         .out_valid  (tx_fir_valid),
         .out_i      (tx_fir_i),
         .out_q      (tx_fir_q),
         .out_clip   (tx_fir_clip)
+    );
+
+    nb_interp_hb u_nb_interp_hb (
+        .clk        (clk),
+        .rst_n      (core_rst_n),
+        .nb_div     (nb_div),
+        .in_req     (nb_in_req),
+        .in_valid   (tx_fir_valid),
+        .in_i       (tx_fir_i),
+        .in_q       (tx_fir_q),
+        .out_req    (dac_rd_req),
+        .out_valid  (tx_nb_valid),
+        .out_i      (tx_nb_i),
+        .out_q      (tx_nb_q),
+        .out_clip   (tx_nb_clip)
     );
 
     // ------------------------------------------------------------------------
@@ -682,6 +805,13 @@ module dvbt_tx_core #(
             gi_p1_valid      <= 1'b0;
             gi_p1_zero       <= 1'b1;
             gi_p1_pos        <= 12'd0;
+            cfr_s1_valid     <= 1'b0;
+            cfr_s1_i         <= 16'sd0;
+            cfr_s1_q         <= 16'sd0;
+            cfr_s1_inv_m     <= 12'd2032;
+            cfr_s1_msb       <= 4'd5;
+            cfr_s1_small     <= 1'b1;
+            cfr_s1_allow     <= 1'b0;
             prev_sym_valid   <= 1'b0;
             for (pi = 0; pi < 16; pi = pi + 1) begin
                 prev_post_i[pi] <= 16'sd0;
@@ -695,6 +825,7 @@ module dvbt_tx_core #(
             sym_count        <= 32'd0;
             underrun_count   <= 32'd0;
             clip_count       <= 32'd0;
+            cfr_clip_count   <= 32'd0;
             hdr_err_count    <= 16'd0;
             seq_err_count    <= 16'd0;
         end else begin
@@ -940,13 +1071,15 @@ module dvbt_tx_core #(
                 end
             end
 
-            // Stage 4b: Capture 16-sample cyclic postfix (x[0..15] at gi_p1_pos = gi_len..gi_len+15)
-            // and register windowed + scaled GI output -> interp3_fir
-            gi_out_valid <= gi_p1_valid;
-            gi_out_clip  <= gi_p1_valid && (sc_clip_i || sc_clip_q);
+            // Stage 4a: Capture 16-sample cyclic postfix and register windowed sample + CFR recip LUT
+            cfr_s1_valid <= gi_p1_valid;
             if (gi_p1_valid) begin
-                gi_out_i <= sat16_21(sc_i_21);
-                gi_out_q <= sat16_21(sc_q_21);
+                cfr_s1_i     <= gi_win_i;
+                cfr_s1_q     <= gi_win_q;
+                cfr_s1_inv_m <= cfr_inv_m;
+                cfr_s1_msb   <= cfr_msb;
+                cfr_s1_small <= (cfr_r_raw < 16'd64);
+                cfr_s1_allow <= !gi_p1_zero && !gi_p1_is_p1;
                 if (gi_p1_zero) begin
                     prev_sym_valid <= 1'b0;
                 end else if ((gi_p1_pos >= {2'b0, gi_len}) && (gi_p1_pos < ({2'b0, gi_len} + 12'd16))) begin
@@ -957,9 +1090,19 @@ module dvbt_tx_core #(
                 end
             end
 
-            // Count clipped output samples across baseband gain & 3x polyphase FIR stages
-            if ((gi_out_valid && gi_out_clip) || (interp3_en && tx_fir_clip))
+            // Stage 4b: Register radial-CFR + TX_GAIN scaled GI output -> interp3_fir
+            gi_out_valid <= cfr_s1_valid;
+            gi_out_clip  <= cfr_s1_valid && (sc_clip_i || sc_clip_q);
+            if (cfr_s1_valid) begin
+                gi_out_i <= sat16_21(sc_i_21);
+                gi_out_q <= sat16_21(sc_q_21);
+            end
+
+            // Count clipped output samples across baseband gain, 3x FIR & narrowband HB stages
+            if ((gi_out_valid && gi_out_clip) || (interp3_en && tx_fir_clip) || ((nb_div != 2'd0) && tx_nb_clip))
                 clip_count <= clip_count + 32'd1;
+            if (cfr_s1_valid && cfr_hit)
+                cfr_clip_count <= cfr_clip_count + 32'd1;
         end
     end
 
@@ -967,8 +1110,8 @@ module dvbt_tx_core #(
     assign fifo_underrun = underrun_latched;
 
     // Bypass mux: enable=0 -> stock Tezuka raw IQ TX; enable=1 -> FPGA DVB-T TX
-    assign dac_valid_out = enable ? tx_fir_valid     : upack_rd_valid;
-    assign dac_i_out     = enable ? tx_fir_i         : upack_i_in;
-    assign dac_q_out     = enable ? tx_fir_q         : upack_q_in;
+    assign dac_valid_out = enable ? tx_nb_valid : upack_rd_valid;
+    assign dac_i_out     = enable ? tx_nb_i     : upack_i_in;
+    assign dac_q_out     = enable ? tx_nb_q     : upack_q_in;
 
 endmodule

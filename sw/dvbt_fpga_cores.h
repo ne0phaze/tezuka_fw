@@ -344,7 +344,11 @@ static int fpga_cores_mgr_available(void) {
     return (access(FPGA_MGR_DIR "/firmware", W_OK) == 0) ? 1 : 0;
 }
 
+// Optional in-process hook so dvbt_tx_daemon binds/releases :80/:443 directly without spawning socat
+static void (*g_fpga_web_proxy_hook)(int start) = NULL;
+
 static void fpga_stop_web_proxies(void) {
+    if (g_fpga_web_proxy_hook) g_fpga_web_proxy_hook(0);
     const char* pidfiles[2] = { "/tmp/dvbt_web80.pid", "/tmp/dvbt_web443.pid" };
     for (int i = 0; i < 2; ++i) {
         char buf[32] = {0};
@@ -360,6 +364,10 @@ static void fpga_stop_web_proxies(void) {
 
 static void fpga_start_web_proxies(void) {
     fpga_stop_web_proxies();
+    if (g_fpga_web_proxy_hook) {
+        g_fpga_web_proxy_hook(1);
+        return;
+    }
     fpga_spawn_daemon(
         "echo $$ > /tmp/dvbt_web80.pid; "
         "exec socat TCP-LISTEN:80,reuseaddr,fork,nodelay TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay",
@@ -498,9 +506,9 @@ static int fpga_core_execute_hotswap(const FpgaCoreInfo* target, int set_boot_de
             ? "/usr/bin/dvbt_rx_daemon"
             : ((access("/boot/dvbt/dvbt_rx_daemon", X_OK) == 0) ? "/boot/dvbt/dvbt_rx_daemon" : NULL);
         if (rx_bin) {
-            char cmd[320];
+            char cmd[384];
             snprintf(cmd, sizeof(cmd),
-                     "exec nice -n -10 %s -D -f 0x43C30000 -g 0 -r 1/2 -w %d -W /root/dvbt-web",
+                     "exec nice -n -10 %s -D -f 0x43C30000 -g 0 -r 1/2 -w %d -s 8488 -W /root/dvbt-web",
                      rx_bin, rx_port > 0 ? rx_port : 8088);
             fpga_spawn_daemon(cmd, "/tmp/dvbt_rx.log");
         }

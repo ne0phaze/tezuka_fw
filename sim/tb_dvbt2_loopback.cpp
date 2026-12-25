@@ -151,7 +151,7 @@ public:
             dut.rx_fft_out_tvalid = 0; dut.rx_fft_out_tdata = 0; dut.rx_fft_out_tlast = 0;
         }
 
-        dut.clk = 1; dut.eval();
+        dut.clk = 1; dut.fec_clk = 1; dut.eval();
 
         // Next-cycle upack word
         if (dut.tx_upack_rd_en && !dma_tx_q.empty()) {
@@ -200,7 +200,7 @@ public:
             }
         }
 
-        dut.clk = 0; dut.eval();
+        dut.clk = 0; dut.fec_clk = 0; dut.eval();
     }
 
     void tx_write(uint32_t addr, uint32_t val) {

@@ -18,7 +18,8 @@
 // ============================================================================
 
 module pilot_eq #(
-    parameter integer FFT_IN_BITREV = 0
+    parameter integer FFT_IN_BITREV   = 0,
+    parameter integer USE_EXT_FFT_MEM = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -69,7 +70,14 @@ module pilot_eq #(
     output reg  [15:0] tps_count,
 
     // Closed-loop circular CP wrap step to gi_sync (+1 / -1 / 0 samples per symbol)
-    output reg  signed [1:0] cp_wrap_step
+    output reg  signed [1:0] cp_wrap_step,
+
+    // Optional external shared 4096x32 FFT BRAM (USE_EXT_FFT_MEM=1 shares with DVB-T2 RX)
+    output wire        ext_fft_wr_en,
+    output wire [11:0] ext_fft_wr_addr,
+    output wire [31:0] ext_fft_wr_data,
+    output wire [11:0] ext_fft_rd_addr,
+    input  wire [31:0] ext_fft_rd_data
 );
 
     localparam integer K_MAX = 1704;
@@ -162,16 +170,13 @@ module pilot_eq #(
     `include "dvbt_2k_prbs_init.vh"
 
     // ------------------------------------------------------------------------
-    // Ping-pong FFT symbol buffer (single 4K x 32 Simple Dual-Port BRAM!) + prev_mem + icfo_acc
+    // Ping-pong FFT symbol buffer (internal or shared external 4K x 32 BRAM) + prev_mem + icfo_acc
     // ------------------------------------------------------------------------
-    (* ram_style = "block" *) reg [31:0] fft_mem  [0:4095];
     (* ram_style = "block" *) reg [31:0] prev_mem [0:2047];
     (* ram_style = "block" *) reg [47:0] icfo_acc [0:2047]; // {acc_im[23:0], acc_re[23:0]}
 
     integer init_i;
     initial begin
-        for (init_i = 0; init_i < 4096; init_i = init_i + 1)
-            fft_mem[init_i] = 32'd0;
         for (init_i = 0; init_i < 2048; init_i = init_i + 1) begin
             prev_mem[init_i] = 32'd0;
             icfo_acc[init_i] = 48'd0;
@@ -252,8 +257,8 @@ module pilot_eq #(
     wire signed [15:0] p1_pi = acc_p1_prev_keep[31:16];
 
     // Search/EQ BRAM registered read data (addresses driven combinationally for 1-cycle BRAM latency)
-    reg [47:0] icfo_rd_data;
-    reg [31:0] fft_rd_data;
+    reg  [47:0] icfo_rd_data;
+    wire [31:0] fft_rd_data;
 
     // Shared 4-DSP complex multiplier (ST_ICFO_ACC, ST_RUN_SP slope, and ST_RUN_EQ are mutually exclusive: 0 extra DSPs!)
     reg        eq2_v, eq2_is_data, eq2_sym_last;
@@ -669,13 +674,35 @@ module pilot_eq #(
         endcase
     end
 
+    assign ext_fft_wr_en   = rst_n && gi_locked && s_axis_tvalid;
+    assign ext_fft_wr_addr = {wr_bank, wr_addr};
+    assign ext_fft_wr_data = s_axis_tdata;
+    assign ext_fft_rd_addr = {rd_bank, fft_rd_addr_comb};
+
     // Dedicated reset-free synchronous Block RAM read/write blocks (exact 1-cycle latency)
-    always @(posedge clk) begin
-        if (rst_n && gi_locked && s_axis_tvalid) begin
-            fft_mem[{wr_bank, wr_addr}] <= s_axis_tdata;
+    generate
+        if (USE_EXT_FFT_MEM == 0) begin : gen_int_fft_mem
+            /* verilator lint_off UNUSEDSIGNAL */
+            wire unused_ext_fft_rd = ^ext_fft_rd_data;
+            /* verilator lint_on UNUSEDSIGNAL */
+            (* ram_style = "block" *) reg [31:0] fft_mem [0:4095];
+            integer fft_init_i;
+            initial begin
+                for (fft_init_i = 0; fft_init_i < 4096; fft_init_i = fft_init_i + 1)
+                    fft_mem[fft_init_i] = 32'd0;
+            end
+            reg [31:0] fft_rd_data_int;
+            always @(posedge clk) begin
+                if (ext_fft_wr_en) begin
+                    fft_mem[ext_fft_wr_addr] <= ext_fft_wr_data;
+                end
+                fft_rd_data_int <= fft_mem[ext_fft_rd_addr];
+            end
+            assign fft_rd_data = fft_rd_data_int;
+        end else begin : gen_ext_fft_mem
+            assign fft_rd_data = ext_fft_rd_data;
         end
-        fft_rd_data <= fft_mem[{rd_bank, fft_rd_addr_comb}];
-    end
+    endgenerate
 
     always @(posedge clk) begin
         if (rst_n && gi_locked && s_axis_tvalid && (state == ST_ICFO_ACC)) begin

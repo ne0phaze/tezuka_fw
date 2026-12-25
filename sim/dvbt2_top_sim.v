@@ -2,10 +2,11 @@
 
 module dvbt2_top_sim (
     input  wire        clk,
+    input  wire        fec_clk,
     input  wire        rst_n,
 
     // TX AXI-Lite
-    input  wire [5:0]  tx_awaddr,
+    input  wire [6:0]  tx_awaddr,
     input  wire        tx_awvalid,
     output wire        tx_awready,
     input  wire [31:0] tx_wdata,
@@ -15,7 +16,7 @@ module dvbt2_top_sim (
     output wire [1:0]  tx_bresp,
     output wire        tx_bvalid,
     input  wire        tx_bready,
-    input  wire [5:0]  tx_araddr,
+    input  wire [6:0]  tx_araddr,
     input  wire        tx_arvalid,
     output wire        tx_arready,
     output wire [31:0] tx_rdata,
@@ -158,7 +159,7 @@ module dvbt2_top_sim (
         .s_axi_rresp           (rx_rresp),
         .s_axi_rvalid          (rx_rvalid),
         .s_axi_rready          (rx_rready),
-        .fec_clk_sim           (clk),
+        .fec_clk_sim           (fec_clk),
         .iq_clk                (clk),
         .iq_rst_n              (rst_n),
         .strobe_in             (dac_valid),

@@ -300,11 +300,14 @@ module gi_sync #(
     // ------------------------------------------------------------------------
     // Stage 5: Symbol Timing Acquisition (folded IIR BRAM) & Tracking (9-tap)
     // ------------------------------------------------------------------------
-    // Folded profile BRAM: 2560 x 32-bit signed (covers all GI lengths up to 1/4)
-    (* ram_style = "block" *) reg signed [31:0] prof_ram [0:2559];
+    // Folded profile BRAM: split 2048 + 512 x 32-bit signed = 2.5 RAMB36E1 (vs 4.0 unsplit, -1.5 RAMB36E1!)
+    (* ram_style = "block" *) reg signed [31:0] prof_ram_lo [0:2047];
+    (* ram_style = "block" *) reg signed [31:0] prof_ram_hi [0:511];
     initial begin
-        for (init_i = 0; init_i < 2560; init_i = init_i + 1)
-            prof_ram[init_i] = 32'sd0;
+        for (init_i = 0; init_i < 2048; init_i = init_i + 1)
+            prof_ram_lo[init_i] = 32'sd0;
+        for (init_i = 0; init_i < 512; init_i = init_i + 1)
+            prof_ram_hi[init_i] = 32'sd0;
     end
 
     reg [11:0] sym_cnt;
@@ -339,7 +342,10 @@ module gi_sync #(
     reg [35:0]        s5_pmag, s5_epwr;
     reg signed [31:0] s5_metric;
     reg [11:0]        s5_idx;
-    reg signed [31:0] s5_prof_old;
+    reg signed [31:0] s5_prof_old_lo;
+    reg signed [31:0] s5_prof_old_hi;
+    reg               s5_prof_old_sel;
+    wire signed [31:0] s5_prof_old = s5_prof_old_sel ? s5_prof_old_hi : s5_prof_old_lo;
 
     // Explicitly signed extensions so Verilog NEVER degrades >>> to logical shift!
     wire signed [37:0] s5_pre_ext = $signed({{2{s5_pre[35]}}, s5_pre});
@@ -389,12 +395,21 @@ module gi_sync #(
     wire signed [31:0] s5_prof_old_eff = prof_first_pass ? 32'sd0 : s5_prof_old;
     wire signed [31:0] s5_prof_new     = s5_prof_old_eff - (s5_prof_old_eff >>> 3) + s5_metric;
 
-    // Dedicated reset-free Simple Dual-Port BRAM block for prof_ram (RAMB36E1)
+    // Dedicated reset-free Simple Dual-Port BRAM blocks for prof_ram_lo (2x RAMB36) + prof_ram_hi (1x RAMB18)
     always @(posedge clk) begin
-        if (rst_n && s4_valid)
-            s5_prof_old <= prof_ram[sym_cnt];
-        if (rst_n && s5_valid && !s5_locked)
-            prof_ram[s5_idx] <= s5_prof_new;
+        if (rst_n && s4_valid) begin
+            s5_prof_old_sel <= sym_cnt[11];
+            if (!sym_cnt[11])
+                s5_prof_old_lo <= prof_ram_lo[sym_cnt[10:0]];
+            else
+                s5_prof_old_hi <= prof_ram_hi[sym_cnt[8:0]];
+        end
+        if (rst_n && s5_valid && !s5_locked) begin
+            if (!s5_idx[11])
+                prof_ram_lo[s5_idx[10:0]] <= s5_prof_new;
+            else
+                prof_ram_hi[s5_idx[8:0]] <= s5_prof_new;
+        end
     end
 
     // Pending +/-1 timing adjustment during tracking (executed at sym_cnt == 5)

@@ -98,6 +98,28 @@ static inline void iio_dma_set_normal(void) {
     (void)sched_setscheduler(0, SCHED_OTHER, &sp);
 }
 
+// Pin calling thread to a specific CPU core on multi-core Linux (e.g. Zynq-7020 CPU 0 vs CPU 1).
+// Pass cpu < 0 to unpin across all online CPUs. No-ops safely on 1-core hosts.
+static inline int iio_dma_pin_cpu(int cpu) {
+#if defined(__linux__) && defined(CPU_ZERO)
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 2) return 0;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (cpu < 0) {
+        for (long i = 0; i < ncpu && i < CPU_SETSIZE; ++i) CPU_SET((int)i, &set);
+    } else if (cpu < (int)ncpu && cpu < CPU_SETSIZE) {
+        CPU_SET(cpu, &set);
+    } else {
+        return -1;
+    }
+    return sched_setaffinity(0, sizeof(set), &set);
+#else
+    (void)cpu;
+    return 0;
+#endif
+}
+
 static inline int iio_dma_find_device(const char* target_name) {
     char path[128], name[96];
     for (int i = 0; i < 16; ++i) {

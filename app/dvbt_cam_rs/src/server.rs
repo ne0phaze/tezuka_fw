@@ -779,11 +779,15 @@ fn handle_parsed_request(
                     (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone(), s.cfg.tx_presets.clone())
                 };
                 let mut final_presets = local_presets.clone();
+                let mut final_rx = Json::array();
                 let mut synced_sdr = false;
                 if !ip.is_empty() && is_safe_host(&ip) {
                     let r = sdr_http_request(&ip, 8089, "/api/presets", "GET", "", 1500, &tok);
                     if r.status == 200 {
                         if let Some(j) = Json::parse(&r.body) {
+                            if matches!(j.get("rx"), Json::Arr(_)) {
+                                final_rx = j.get("rx").clone();
+                            }
                             let sdr_tx = sanitize_presets_json(j.get("tx"));
                             if !sdr_tx.is_empty() {
                                 final_presets = sdr_tx;
@@ -804,6 +808,7 @@ fn handle_parsed_request(
                 }
                 let mut out = Json::object();
                 out.set("ok", true);
+                out.set("rx", final_rx);
                 out.set("tx", presets_to_json(&final_presets));
                 out.set("synced_sdr", synced_sdr);
                 send_http_json(&mut client, &out, 200);
@@ -1765,15 +1770,19 @@ fn handle_parsed_request(
                         s.mode == "streaming",
                     )
                 };
-                if ip.is_empty() {
-                    let mut ok = Json::object(); ok.set("ok", true); ok.set("freq_mhz", f);
+                if ip.is_empty() || !is_streaming {
+                    let mut ok = Json::object();
+                    ok.set("ok", true);
+                    ok.set("freq_mhz", f);
+                    ok.set("saved_only", !is_streaming);
                     send_http_json(&mut client, &ok, 200);
                 } else {
                     let mut b = Json::object();
                     b.set("standard", std_s); b.set("t2_pp", t2_pp);
                     b.set("freq_mhz", f); b.set("bw_mhz", bw); b.set("fec_rate", fec);
-                    b.set("gi_sel", gi); b.set("modulation", mod_s); b.set("source", src);
-                    b.set("auto_key", true); b.set("require_heartbeat", is_streaming);
+                    b.set("gi_sel", gi); b.set("modulation", mod_s); b.set("source", src.as_str());
+                    if src == "tcp" { b.set("live_tcp", true); }
+                    b.set("auto_key", true); b.set("require_heartbeat", true);
                     b.set("rf_port", if tx_port == 2 { 2 } else { 1 });
                     relay_resp(&mut client, sdr_http_request(&ip, 8089, "/api/tx/start", "POST", &b.dump(), 2500, &tok));
                 }
@@ -1832,18 +1841,25 @@ fn handle_parsed_request(
                     if cur.status == 200 {
                         if let Some(cj) = Json::parse(&cur.body) {
                             let fh = cj.get("freq_hz").as_num(0.0);
-                            if fh > 0.0 { b.set("freq_mhz", fh / 1e6); }
-                            let bw_cur = cj.get("bw_mhz").as_num(0.0);
-                            if bw_cur >= 0.5 && bw_cur <= 16.0 {
-                                b.set("bw_mhz", bw_cur);
+                            let fm = fh / 1e6;
+                            if fh > 0.0 { b.set("freq_mhz", fm); }
+                            let bw_auto = if cj.has("bw_auto") { cj.get("bw_auto").as_bool(true) } else { true };
+                            b.set("bw_auto", bw_auto);
+                            if bw_auto {
+                                // Start cleanly at the band's primary wideband BW instead of locking onto a mid-scan narrowband tier
+                                b.set("bw_mhz", if fm >= 900.0 { 6 } else { 2 });
                             } else {
-                                b.set("bw_mhz", if cj.get("fpga").get("decim3").as_bool(false) { 2 } else { 6 });
+                                let bw_cur = cj.get("bw_mhz").as_num(0.0);
+                                if bw_cur >= 0.2 && bw_cur <= 16.0 {
+                                    b.set("bw_mhz", bw_cur);
+                                } else {
+                                    b.set("bw_mhz", if cj.get("fpga").get("decim3").as_bool(false) { 2 } else { 6 });
+                                }
                             }
                             let pt = cj.get("pilot_smooth").as_int(0);
                             if pt > 0 { b.set("pilot_smooth", pt); }
                             let fr = cj.get("fec_rate").as_str("");
                             if !fr.is_empty() { b.set("fec_rate", fr); }
-                            b.set("gi_sel", cj.get("gi_sel").as_int(0));
                             let gm = cj.get("gain_mode").as_str("");
                             if !gm.is_empty() { b.set("gain_mode", gm); }
                             b.set("gain_db", cj.get("gain_db").as_int(50));

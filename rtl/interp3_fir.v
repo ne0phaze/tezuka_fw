@@ -99,10 +99,13 @@ module interp3_fir (
     assign in_req = interp3_en ? (out_req && (ph == 2'd0)) : out_req;
 
     // Select current baseband history vector x[0..18] (identical across ph 0, 1, 2)
+    // Bypass pend_i/q when in_valid coincides with ph==0 (exact 3-cycle upstream pipeline match!)
+    wire signed [15:0] cur_in_i = in_valid ? in_i : pend_i;
+    wire signed [15:0] cur_in_q = in_valid ? in_q : pend_q;
     wire signed [15:0] tap_i [0:18];
     wire signed [15:0] tap_q [0:18];
-    assign tap_i[0] = (ph == 2'd0) ? pend_i : sr_i[0];
-    assign tap_q[0] = (ph == 2'd0) ? pend_q : sr_q[0];
+    assign tap_i[0] = (ph == 2'd0) ? cur_in_i : sr_i[0];
+    assign tap_q[0] = (ph == 2'd0) ? cur_in_q : sr_q[0];
     genvar g;
     generate
         for (g = 1; g < 19; g = g + 1) begin : gen_tap_mux
@@ -228,8 +231,8 @@ module interp3_fir (
             if (out_req) begin
                 ph <= (ph == 2'd2) ? 2'd0 : (ph + 2'd1);
                 if (ph == 2'd0) begin
-                    sr_i[0] <= pend_i;
-                    sr_q[0] <= pend_q;
+                    sr_i[0] <= cur_in_i;
+                    sr_q[0] <= cur_in_q;
                     for (k = 1; k < 19; k = k + 1) begin
                         sr_i[k] <= sr_i[k - 1];
                         sr_q[k] <= sr_q[k - 1];

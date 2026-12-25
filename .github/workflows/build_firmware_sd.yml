@@ -51,6 +51,7 @@ jobs:
 
       - name: Cross-compile static ARM Cortex-A9 NEON daemons
         run: |
+          ./scripts/build_mbedtls.sh
           make arm
           cp -f sw/dvbt_rx_daemon_arm sw/dvbt_tx_daemon_arm sw/dvbt_ssdpd_arm firmware/bin/
           ls -lh firmware/bin/

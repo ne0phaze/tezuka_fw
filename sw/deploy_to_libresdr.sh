@@ -157,7 +157,7 @@ fi
 rm -f /root/dvbt-web/* && cp /boot/dvbt/web/* /root/dvbt-web/
 put_file /root/dvbt-web/tx_standalone.html /root/dvbt-web/tx.html 2>/dev/null || true
 put_file /root/dvbt-web/webcam_browser.html /root/dvbt-web/webcam.html 2>/dev/null || true
-rm -rf /root/DVB-T && mkdir -p /root/DVB-T && cp /root/dvbt-web/* /root/DVB-T/
+rm -rf /root/DVB-T && ln -s dvbt-web /root/DVB-T
 if [ -f /boot/dvbt/tezuka_index.html ]; then put_file /boot/dvbt/tezuka_index.html /root/index.html; fi
 
 # Configure boot startup (use native S99dvbt on TEZUKA SD images; autorun.sh on stock Tezuka)
@@ -188,7 +188,7 @@ else
   [ -f /root/dvbt-web/mpegts.js ] || cp -f /root/vendor/mpegts/mpegts.js /root/dvbt-web/mpegts.js 2>/dev/null || true
   cp -f /root/dvbt-web/tx_standalone.html /root/dvbt-web/tx.html 2>/dev/null || true
   cp -f /root/dvbt-web/webcam_browser.html /root/dvbt-web/webcam.html 2>/dev/null || true
-  rm -rf /root/DVB-T && mkdir -p /root/DVB-T && cp -f /root/dvbt-web/* /root/DVB-T/
+  [ -L /root/DVB-T ] || { rm -rf /root/DVB-T && ln -s dvbt-web /root/DVB-T; }
   [ -f /boot/dvbt/tezuka_index.html ] && cp -f /boot/dvbt/tezuka_index.html /root/index.html
   SYS=/sys/bus/iio/devices/iio:device0
   if [ -d "$SYS" ]; then
@@ -202,33 +202,13 @@ else
     echo 1255000000 > "$SYS/out_altvoltage0_RX_LO_frequency" 2>/dev/null || true
     echo slow_attack > "$SYS/in_voltage0_gain_control_mode" 2>/dev/null || true
   fi
-  if [ -f /mnt/jffs2/maia-httpd.crt ] && [ -f /mnt/jffs2/maia-httpd.key ]; then
-    cat > /tmp/dvbt_openssl.cnf << "SSLEOF"
-openssl_conf = openssl_init
-[openssl_init]
-ssl_conf = ssl_sect
-[ssl_sect]
-system_default = system_default_sect
-[system_default_sect]
-Ciphersuites = TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256
-CipherString = ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256
-SSLEOF
-    OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8488,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8088,bind=127.0.0.2,nodelay >/dev/null 2>&1 </dev/null &
-    OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8489,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay >/dev/null 2>&1 </dev/null &
-  fi
   TX_MAGIC=$(devmem 0x43C40004 2>/dev/null)
   if [ "$TX_MAGIC" = "0x44565458" ] && [ -x /usr/bin/dvbt_tx_daemon ]; then
-    /usr/bin/dvbt_tx_daemon -p 8089 -f 0x43C40000 -H /root/dvbt-web/tx_standalone.html -t /boot/dvbt/test_pattern.ts >/tmp/dvbt_tx.log 2>&1 </dev/null &
-  fi
-  if ! pidof maia-httpd >/dev/null 2>&1; then
-    sh -c 'echo $$ > /tmp/dvbt_web80.pid; exec socat TCP-LISTEN:80,reuseaddr,fork,nodelay TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay' >/dev/null 2>&1 </dev/null &
-    if [ -f /mnt/jffs2/maia-httpd.crt ] && [ -f /mnt/jffs2/maia-httpd.key ]; then
-      sh -c 'echo $$ > /tmp/dvbt_web443.pid; OPENSSL_CONF=/tmp/dvbt_openssl.cnf exec socat OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay' >/dev/null 2>&1 </dev/null &
-    fi
+    /usr/bin/dvbt_tx_daemon -p 8089 -s 8489 -L -f 0x43C40000 -H /root/dvbt-web/tx_standalone.html -t /boot/dvbt/test_pattern.ts >/tmp/dvbt_tx.log 2>&1 </dev/null &
   fi
   case "$(tr -d "\000" < /proc/device-tree/model 2>/dev/null)" in *PlutoSky*) RX_MAGIC=$(devmem 0x43C30004 2>/dev/null) ;; *Pluto*) RX_MAGIC=none ;; *) RX_MAGIC=$(devmem 0x43C30004 2>/dev/null) ;; esac
   if [ "$RX_MAGIC" = "0x44564254" ]; then
-    exec nice -n -10 /usr/bin/dvbt_rx_daemon -D -f 0x43C30000 -g 0 -r 1/2 -w 8088 -W /root/dvbt-web \
+    exec nice -n -10 /usr/bin/dvbt_rx_daemon -D -f 0x43C30000 -g 0 -r 1/2 -w 8088 -s 8488 -W /root/dvbt-web \
       >/tmp/dvbt_rx.log 2>&1
   fi
 ) </dev/null >/dev/null 2>&1 &
@@ -349,22 +329,7 @@ rm -rf "$ST"
 sync
 
 # Restart RX + TX daemons live (already safely muted & stopped above)
-echo "=== Starting updated DVB-T/T2 RX & TX daemons live ==="
-
-if [ -f /mnt/jffs2/maia-httpd.crt ] && [ -f /mnt/jffs2/maia-httpd.key ]; then
-    cat > /tmp/dvbt_openssl.cnf << "SSLEOF"
-openssl_conf = openssl_init
-[openssl_init]
-ssl_conf = ssl_sect
-[ssl_sect]
-system_default = system_default_sect
-[system_default_sect]
-Ciphersuites = TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256
-CipherString = ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256
-SSLEOF
-    OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8488,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8088,bind=127.0.0.2,nodelay >/dev/null 2>&1 </dev/null &
-    OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat OPENSSL-LISTEN:8489,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay >/dev/null 2>&1 </dev/null &
-fi
+echo "=== Starting updated DVB-T/T2 RX & TX daemons live (in-process TLS, zero socat) ==="
 
 if [ -x /usr/sbin/iiod ]; then
     /usr/sbin/iiod -D -n 1 >/dev/null 2>&1 </dev/null &
@@ -374,17 +339,11 @@ if [ -x /usr/bin/dvbt_ssdpd ]; then
 fi
 TX_MAGIC=$(devmem 0x43C40004 2>/dev/null || true)
 if [ "$TX_MAGIC" = "0x44565458" ] && [ -x /usr/bin/dvbt_tx_daemon ]; then
-    /usr/bin/dvbt_tx_daemon -p 8089 -f 0x43C40000 -H /root/dvbt-web/tx_standalone.html -t /boot/dvbt/test_pattern.ts >/tmp/dvbt_tx.log 2>&1 </dev/null &
-fi
-if ! pidof maia-httpd >/dev/null 2>&1; then
-    sh -c 'echo $$ > /tmp/dvbt_web80.pid; exec socat TCP-LISTEN:80,reuseaddr,fork,nodelay TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay' >/dev/null 2>&1 </dev/null &
-    if [ -f /mnt/jffs2/maia-httpd.crt ] && [ -f /mnt/jffs2/maia-httpd.key ]; then
-        sh -c 'echo $$ > /tmp/dvbt_web443.pid; OPENSSL_CONF=/tmp/dvbt_openssl.cnf exec socat OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 TCP:127.0.0.1:8089,bind=127.0.0.2,nodelay' >/dev/null 2>&1 </dev/null &
-    fi
+    /usr/bin/dvbt_tx_daemon -p 8089 -s 8489 -L -f 0x43C40000 -H /root/dvbt-web/tx_standalone.html -t /boot/dvbt/test_pattern.ts >/tmp/dvbt_tx.log 2>&1 </dev/null &
 fi
 case "$(tr -d "\000" < /proc/device-tree/model 2>/dev/null)" in *PlutoSky*) RX_MAGIC=$(devmem 0x43C30004 2>/dev/null || true) ;; *Pluto*) RX_MAGIC=none ;; *) RX_MAGIC=$(devmem 0x43C30004 2>/dev/null || true) ;; esac
 if [ "$RX_MAGIC" = "0x44564254" ] && [ -x /usr/bin/dvbt_rx_daemon ]; then
-    nice -n -10 /usr/bin/dvbt_rx_daemon -D -f 0x43C30000 -g 0 -r 1/2 -w 8088 -W /root/dvbt-web \
+    nice -n -10 /usr/bin/dvbt_rx_daemon -D -f 0x43C30000 -g 0 -r 1/2 -w 8088 -s 8488 -W /root/dvbt-web \
       >/tmp/dvbt_rx.log 2>&1 </dev/null &
 fi
 sleep 1

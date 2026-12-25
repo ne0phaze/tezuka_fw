@@ -132,8 +132,10 @@ module dvbt_tx_axi #(
     reg        reg_hw_fec_en;
     reg        reg_t2_mode;
     reg        reg_t2_hw_fec_en;
+    reg [1:0]  reg_nb_div;
     reg [15:0] reg_tx_gain;
     reg [15:0] reg_fft_cfg;
+    reg [15:0] reg_cfr_cfg; // [14:0] cfr_thresh (0=off), [15] cfr_soft (0=hard radial, 1=soft knee)
     // Dedicated HW-FEC DVB-T2 TX configuration & L1 loader (s_axi_aclk domain)
     reg [26:0] reg_t2_tx_cfg;
     reg [12:0] reg_t2_l1_addr;
@@ -143,9 +145,10 @@ module dvbt_tx_axi #(
     wire [31:0] w_t2_tx_frames;
 
     // CDC Control Shadow Registers (s_axi_aclk -> iq_clk req/ack handshake)
-    reg [15:0] cdc_ctrl_shadow;
+    reg [17:0] cdc_ctrl_shadow;
     reg [15:0] cdc_gain_shadow;
     reg [15:0] cdc_fft_shadow;
+    reg [15:0] cdc_cfr_shadow;
     reg        cdc_fft_pulse_shadow;
     reg        cdc_ctrl_req_tog;
     reg        cdc_ctrl_dirty;
@@ -161,6 +164,7 @@ module dvbt_tx_axi #(
     reg [31:0] axi_sym_snap;
     reg [31:0] axi_und_snap;
     reg [31:0] axi_clip_snap;
+    reg [31:0] axi_cfr_snap;
     reg [31:0] axi_err_snap;
 
     // Signals driven from iq_clk domain (declared here for forward visibility)
@@ -170,6 +174,7 @@ module dvbt_tx_axi #(
     reg [31:0] cdc_snap_sym_iq;
     reg [31:0] cdc_snap_und_iq;
     reg [31:0] cdc_snap_clip_iq;
+    reg [31:0] cdc_snap_cfr_iq;
     reg [31:0] cdc_snap_err_iq;
 
     reg        aw_hold;
@@ -212,17 +217,20 @@ module dvbt_tx_axi #(
             reg_hw_fec_en        <= 1'b0;       // Default legacy packed-symbol mode
             reg_t2_mode          <= 1'b0;       // Default DVB-T mode (1 = DVB-T2 2K OFDM + P1)
             reg_t2_hw_fec_en     <= 1'b0;
+            reg_nb_div           <= 2'd0;       // Default 1x (narrowband HB bypassed)
             reg_tx_gain          <= 16'd4096;   // 1.0x Q12
             reg_fft_cfg          <= 16'h0AB4;   // FWD_INV=0 (IFFT), SCALE_SCH=/256
+            reg_cfr_cfg          <= 16'd0;      // CFR bypassed by default
             reg_t2_tx_cfg        <= 27'd0;
             reg_t2_l1_addr       <= 13'd0;
             t2_l1_wr_en_q        <= 1'b0;
             t2_l1_wr_addr_q      <= 13'd0;
             t2_l1_wr_data_q      <= 2'd0;
 
-            cdc_ctrl_shadow      <= 16'h0030;   // t2_hw=0, t2=0, hw_fec=0, chan2=0, mod=QPSK, win=00, fec=001, interp3=1, enable=0
+            cdc_ctrl_shadow      <= 18'h00030;  // nb_div=0, t2_hw=0, t2=0, hw_fec=0, chan2=0, mod=QPSK, win=00, fec=001, interp3=1, enable=0
             cdc_gain_shadow      <= 16'd4096;
             cdc_fft_shadow       <= 16'h0AB4;
+            cdc_cfr_shadow       <= 16'd0;
             cdc_fft_pulse_shadow <= 1'b0;
             cdc_ctrl_req_tog     <= 1'b0;
             cdc_ctrl_dirty       <= 1'b0;
@@ -237,6 +245,7 @@ module dvbt_tx_axi #(
             axi_sym_snap         <= 32'd0;
             axi_und_snap         <= 32'd0;
             axi_clip_snap        <= 32'd0;
+            axi_cfr_snap         <= 32'd0;
             axi_err_snap         <= 32'd0;
         end else begin
             // Default 1-cycle pulse clear for L1 RAM writer
@@ -250,9 +259,10 @@ module dvbt_tx_axi #(
 
             // Launch coalesced control shadow transfer when previous req has been acked
             if ((cdc_ctrl_req_tog == cdc_ctrl_ack_s2) && cdc_ctrl_dirty) begin
-                cdc_ctrl_shadow      <= {reg_t2_hw_fec_en, reg_t2_mode, reg_hw_fec_en, reg_chan2, reg_mod_sel, reg_win_sel, reg_fec_code, reg_interp3, reg_soft_rst, reg_gi_sel, reg_enable};
+                cdc_ctrl_shadow      <= {reg_nb_div, reg_t2_hw_fec_en, reg_t2_mode, reg_hw_fec_en, reg_chan2, reg_mod_sel, reg_win_sel, reg_fec_code, reg_interp3, reg_soft_rst, reg_gi_sel, reg_enable};
                 cdc_gain_shadow      <= reg_tx_gain;
                 cdc_fft_shadow       <= reg_fft_cfg;
+                cdc_cfr_shadow       <= reg_cfr_cfg;
                 cdc_fft_pulse_shadow <= cdc_fft_dirty;
                 cdc_ctrl_req_tog     <= ~cdc_ctrl_req_tog;
                 cdc_ctrl_dirty       <= 1'b0;
@@ -265,6 +275,7 @@ module dvbt_tx_axi #(
                 axi_sym_snap     <= cdc_snap_sym_iq;
                 axi_und_snap     <= cdc_snap_und_iq;
                 axi_clip_snap    <= cdc_snap_clip_iq;
+                axi_cfr_snap     <= cdc_snap_cfr_iq;
                 axi_err_snap     <= cdc_snap_err_iq;
                 cdc_snap_req_axi <= ~cdc_snap_req_axi;
             end
@@ -303,7 +314,10 @@ module dvbt_tx_axi #(
                             reg_t2_mode      <= wr_data_eff[14];
                             reg_t2_hw_fec_en <= (ENABLE_T2_HWFEC != 0) ? wr_data_eff[15] : 1'b0;
                         end
-                        if (wr_strb_eff[0] || wr_strb_eff[1]) begin
+                        if (wr_strb_eff[2]) begin
+                            reg_nb_div       <= wr_data_eff[17:16];
+                        end
+                        if (wr_strb_eff[0] || wr_strb_eff[1] || wr_strb_eff[2]) begin
                             cdc_ctrl_dirty <= 1'b1;
                             if (wr_strb_eff[0]) cdc_fft_dirty <= 1'b1;
                         end
@@ -339,6 +353,11 @@ module dvbt_tx_axi #(
                             reg_t2_l1_addr  <= reg_t2_l1_addr + 13'd1;
                         end
                     end
+                    5'h0E: begin // 0x38 TX_CFR_CFG: [14:0]=cfr_thresh (0=off), [15]=cfr_soft
+                        if (wr_strb_eff[0]) reg_cfr_cfg[7:0]  <= wr_data_eff[7:0];
+                        if (wr_strb_eff[1]) reg_cfr_cfg[15:8] <= wr_data_eff[15:8];
+                        if (wr_strb_eff[0] || wr_strb_eff[1]) cdc_ctrl_dirty <= 1'b1;
+                    end
                     default: ;
                 endcase
             end
@@ -354,7 +373,7 @@ module dvbt_tx_axi #(
                 s_axi_rvalid  <= 1'b1;
                 s_axi_rresp   <= 2'b00;
                 case (s_axi_araddr[6:2])
-                    5'h00: s_axi_rdata <= {16'd0, reg_t2_hw_fec_en, reg_t2_mode, reg_hw_fec_en, reg_chan2, reg_mod_sel, reg_win_sel, reg_fec_code, reg_interp3, reg_soft_rst, reg_gi_sel, reg_enable};
+                    5'h00: s_axi_rdata <= {14'd0, reg_nb_div, reg_t2_hw_fec_en, reg_t2_mode, reg_hw_fec_en, reg_chan2, reg_mod_sel, reg_win_sel, reg_fec_code, reg_interp3, reg_soft_rst, reg_gi_sel, reg_enable};
                     5'h01: s_axi_rdata <= CORE_MAGIC;
                     5'h02: s_axi_rdata <= {11'd0, axi_stat_snap};
                     5'h03: s_axi_rdata <= axi_sym_snap;
@@ -367,6 +386,8 @@ module dvbt_tx_axi #(
                     5'h0A: s_axi_rdata <= {5'd0, reg_t2_tx_cfg};
                     5'h0B: s_axi_rdata <= {19'd0, reg_t2_l1_addr};
                     5'h0D: s_axi_rdata <= w_t2_tx_frames;
+                    5'h0E: s_axi_rdata <= {16'd0, reg_cfr_cfg};
+                    5'h0F: s_axi_rdata <= axi_cfr_snap;
                     default: s_axi_rdata <= 32'd0;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin
@@ -384,9 +405,10 @@ module dvbt_tx_axi #(
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq1;
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq2;
 
-    reg [15:0] iq_ctrl;
-    reg [15:0] iq_gain;
+    reg [17:0] iq_ctrl;
+    (* dont_touch = "true" *) reg [15:0] iq_gain;
     reg [15:0] iq_fft_cfg;
+    (* dont_touch = "true" *) reg [15:0] iq_cfr;
 
     wire       iq_enable        = iq_ctrl[0];
     wire [1:0] iq_gi_sel        = iq_ctrl[2:1];
@@ -399,6 +421,7 @@ module dvbt_tx_axi #(
     wire       iq_hw_fec_en     = iq_ctrl[13];
     wire       iq_t2_mode       = iq_ctrl[14];
     wire       iq_t2_hw_fec_en  = iq_ctrl[15];
+    wire [1:0] iq_nb_div        = iq_ctrl[17:16];
 
     // Hold Xilinx xfft_dvbt_tx_2k in reset whenever disabled or soft_reset=1!
     assign fft_aresetn = iq_rst_n && iq_enable && !iq_soft_rst;
@@ -416,6 +439,7 @@ module dvbt_tx_axi #(
     wire [31:0] w_sym_count;
     wire [31:0] w_underrun_count;
     wire [31:0] w_clip_count;
+    wire [31:0] w_cfr_clip_count;
     wire [15:0] w_hdr_err_count;
     wire [15:0] w_seq_err_count;
 
@@ -583,12 +607,15 @@ module dvbt_tx_axi #(
         .enable            (iq_enable),
         .gi_sel            (iq_gi_sel),
         .interp3_en        (iq_interp3),
+        .nb_div            (iq_nb_div),
         .fec_code          (iq_fec_code),
         .win_sel           (iq_win_sel),
         .mod_sel           (iq_mod_sel),
         .hw_fec_en         (iq_hw_fec_en),
         .t2_mode           (iq_t2_mode),
         .tx_gain           (iq_gain),
+        .cfr_thresh        (iq_cfr[14:0]),
+        .cfr_soft          (iq_cfr[15]),
         .upack_rd_en       (core_upack_rd_en),
         .upack_rd_valid    (core_upack_rd_valid),
         .upack_i_in        (core_feed_i),
@@ -612,6 +639,7 @@ module dvbt_tx_axi #(
         .sym_count         (w_sym_count),
         .underrun_count    (w_underrun_count),
         .clip_count        (w_clip_count),
+        .cfr_clip_count    (w_cfr_clip_count),
         .hdr_err_count     (w_hdr_err_count),
         .seq_err_count     (w_seq_err_count)
     );
@@ -623,9 +651,10 @@ module dvbt_tx_axi #(
             cdc_ctrl_req_iq1      <= 1'b0;
             cdc_ctrl_req_iq2      <= 1'b0;
             cdc_ctrl_ack_iq       <= 1'b0;
-            iq_ctrl               <= 16'h0030; // t2_hw=0, t2=0, hw_fec=0, chan2=0, mod=QPSK, win=00, fec=001, interp3=1, enable=0
+            iq_ctrl               <= 18'h00030; // nb_div=0, t2_hw=0, t2=0, hw_fec=0, chan2=0, mod=QPSK, win=00, fec=001, interp3=1, enable=0
             iq_gain               <= 16'd4096;
             iq_fft_cfg            <= 16'h0AB4;
+            iq_cfr                <= 16'd0;
             m_axis_fft_cfg_tvalid <= 1'b1;
             m_axis_fft_cfg_tdata  <= 16'h0AB4;
 
@@ -636,6 +665,7 @@ module dvbt_tx_axi #(
             cdc_snap_sym_iq       <= 32'd0;
             cdc_snap_und_iq       <= 32'd0;
             cdc_snap_clip_iq      <= 32'd0;
+            cdc_snap_cfr_iq       <= 32'd0;
             cdc_snap_err_iq       <= 32'd0;
         end else begin
             // 2-FF sync request toggles from s_axi_aclk
@@ -657,6 +687,7 @@ module dvbt_tx_axi #(
                 iq_ctrl         <= cdc_ctrl_shadow;
                 iq_gain         <= cdc_gain_shadow;
                 iq_fft_cfg      <= cdc_fft_shadow;
+                iq_cfr          <= cdc_cfr_shadow;
                 cdc_ctrl_ack_iq <= cdc_ctrl_req_iq2;
                 if (cdc_fft_pulse_shadow) begin
                     m_axis_fft_cfg_tvalid <= 1'b1;
@@ -670,6 +701,7 @@ module dvbt_tx_axi #(
                 cdc_snap_sym_iq  <= w_sym_count;
                 cdc_snap_und_iq  <= w_underrun_count;
                 cdc_snap_clip_iq <= w_clip_count;
+                cdc_snap_cfr_iq  <= w_cfr_clip_count;
                 cdc_snap_err_iq  <= {w_seq_err_count, w_hdr_err_count};
                 cdc_snap_ack_iq  <= cdc_snap_req_iq2;
             end

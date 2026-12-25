@@ -170,102 +170,169 @@ fn decode_optical_bar_rgb24(rgb: &[u8], w: usize, h: usize) -> Option<i64> {
     if rgb.len() < w * h * 3 || w < 64 || h < 48 {
         return None;
     }
-    let y_lim = h.min(88);
-    let mut c_sum_y = 0.0f64;
-    let mut c_cnt = 0usize;
-    let mut c_max_x = 0usize;
-    let mut m_sum_y = 0.0f64;
-    let mut m_cnt = 0usize;
-    let mut m_min_x = w;
+    let is_cyan = |r: i32, g: i32, b: i32| g > 110 && b > 110 && (g - r) > 42 && (b - r) > 42;
+    let is_mag = |r: i32, g: i32, b: i32| r > 110 && b > 110 && (r - g) > 42 && (b - g) > 42;
 
-    for y in 0..y_lim {
+    // Pass 1: Row-by-row anchor-pair scan so stray cyan/magenta objects elsewhere in the frame
+    // (shirts, LEDs, monitors, repeater OSDs) can never corrupt the barcode bounding box.
+    #[derive(Clone, Copy)]
+    struct RowPair {
+        y: usize,
+        x_l: usize,
+        x_r: usize,
+    }
+    let mut row_pairs: Vec<RowPair> = Vec::new();
+    for y in 0..h {
         let row = y * w * 3;
-        for x in 0..w {
+        let mut c_runs: Vec<(usize, usize)> = Vec::new();
+        let mut m_runs: Vec<(usize, usize)> = Vec::new();
+        let mut x = 0usize;
+        while x < w {
             let i = row + x * 3;
-            let r = rgb[i] as i32;
-            let g = rgb[i + 1] as i32;
-            let b = rgb[i + 2] as i32;
-            if g > 145 && b > 145 && (g - r) > 65 && (b - r) > 65 {
-                c_sum_y += y as f64;
-                c_cnt += 1;
-                if x > c_max_x {
-                    c_max_x = x;
+            let (r, g, b) = (rgb[i] as i32, rgb[i + 1] as i32, rgb[i + 2] as i32);
+            if is_cyan(r, g, b) {
+                let x0 = x;
+                while x + 1 < w {
+                    let j = row + (x + 1) * 3;
+                    if is_cyan(rgb[j] as i32, rgb[j + 1] as i32, rgb[j + 2] as i32) { x += 1; } else { break; }
                 }
-            } else if r > 145 && b > 145 && (r - g) > 65 && (b - g) > 65 {
-                m_sum_y += y as f64;
-                m_cnt += 1;
-                if x < m_min_x {
-                    m_min_x = x;
+                if x >= x0 + 1 { c_runs.push((x0, x)); }
+            } else if is_mag(r, g, b) {
+                let x0 = x;
+                while x + 1 < w {
+                    let j = row + (x + 1) * 3;
+                    if is_mag(rgb[j] as i32, rgb[j + 1] as i32, rgb[j + 2] as i32) { x += 1; } else { break; }
+                }
+                if x >= x0 + 1 { m_runs.push((x0, x)); }
+            }
+            x += 1;
+        }
+        if c_runs.is_empty() || m_runs.is_empty() {
+            continue;
+        }
+        let mut best: Option<(usize, usize, i64)> = None;
+        for &(c0, c1) in &c_runs {
+            let c_len = (c1 - c0 + 1) as i64;
+            for &(m0, m1) in &m_runs {
+                if m0 <= c1 + 24 { continue; }
+                let m_len = (m1 - m0 + 1) as i64;
+                let span = (m0 - c1 - 1) as i64;
+                let min_len = c_len.min(m_len).max(2);
+                let max_len = c_len.max(m_len);
+                if span < min_len * 8 || span > max_len * 32 { continue; }
+                // Prefer pairs near expected 18x cell ratio and closer to the right edge
+                let avg_len = (c_len + m_len) as f64 * 0.5;
+                let ratio_err = ((span as f64) / avg_len - 18.0).abs();
+                let score = (m1 as i64) * 4 - (ratio_err * 25.0) as i64;
+                if best.map(|b| score > b.2).unwrap_or(true) {
+                    best = Some((c1 + 1, m0 - 1, score));
                 }
             }
         }
+        if let Some((x_l, x_r, _)) = best {
+            row_pairs.push(RowPair { y, x_l, x_r });
+        }
     }
-    if c_cnt < 3 || m_cnt < 3 {
+    if row_pairs.is_empty() {
         return None;
     }
-    let cy = c_sum_y / (c_cnt as f64);
-    let my = m_sum_y / (m_cnt as f64);
-    if (cy - my).abs() > 10.0 {
-        return None;
-    }
-    let x_l = c_max_x + 1;
-    let x_r = m_min_x.saturating_sub(1);
-    if x_r <= x_l || (x_r - x_l) < 28 {
-        return None;
-    }
-    let mid_y = ((cy + my) * 0.5).round() as isize;
-    let span = (x_r - x_l) as f64;
-    let mut lumas = [0.0f64; 18];
-    let mut lo = 255.0f64;
-    let mut hi = 0.0f64;
-    for b_idx in 0..18 {
-        let bx = ((x_l as f64) + (((b_idx as f64) + 0.5) / 18.0) * span).round() as isize;
-        let mut sum = 0.0f64;
-        let mut n = 0usize;
-        for dy in -1..=1 {
-            let py = mid_y + dy;
-            if py < 0 || (py as usize) >= h {
-                continue;
-            }
-            for dx in -1..=1 {
-                let px = bx + dx;
-                if px < 0 || (px as usize) >= w {
-                    continue;
+
+    // Group contiguous/nearby matching rows with consistent x_l/x_r into vertical bands
+    let mut bands: Vec<Vec<RowPair>> = Vec::new();
+    for rp in row_pairs {
+        let mut placed = false;
+        for b in &mut bands {
+            if let Some(last) = b.last() {
+                if rp.y <= last.y + 3
+                    && (rp.x_l as isize - last.x_l as isize).abs() <= 6
+                    && (rp.x_r as isize - last.x_r as isize).abs() <= 6
+                {
+                    b.push(rp);
+                    placed = true;
+                    break;
                 }
-                let i = ((py as usize) * w + (px as usize)) * 3;
-                let r = rgb[i] as f64;
-                let g = rgb[i + 1] as f64;
-                let b = rgb[i + 2] as f64;
-                sum += 0.299 * r + 0.587 * g + 0.114 * b;
-                n += 1;
             }
         }
-        let l = if n > 0 { sum / (n as f64) } else { 0.0 };
-        lumas[b_idx] = l;
-        if l < lo { lo = l; }
-        if l > hi { hi = l; }
+        if !placed {
+            bands.push(vec![rp]);
+        }
     }
-    if (hi - lo) < 42.0 {
-        return None;
-    }
-    let thr = (hi + lo) * 0.5;
-    let mut bits18: u32 = 0;
-    for &l in &lumas {
-        bits18 = (bits18 << 1) | if l >= thr { 1 } else { 0 };
-    }
-    let t10 = (bits18 >> 4) & 0x3FFF;
-    let chk = bits18 & 0xF;
-    let exp = ((t10 ^ (t10 >> 4) ^ (t10 >> 8) ^ (t10 >> 12)) ^ 0x5) & 0xF;
-    if chk != exp {
-        return None;
-    }
+    // Try thickest / rightmost bands first
+    bands.sort_by(|a, b| {
+        b.len().cmp(&a.len()).then_with(|| {
+            let ax = a[a.len() / 2].x_r;
+            let bx = b[b.len() / 2].x_r;
+            bx.cmp(&ax)
+        })
+    });
+
     let now10 = ((unix_ms() / 10) as u32) & 0x3FFF;
-    let delta_ms = (((now10 + 0x4000 - t10) & 0x3FFF) as i64) * 10;
-    if (50..=60000).contains(&delta_ms) {
-        Some(delta_ms)
-    } else {
+    let try_decode = |mid_y: isize, x_l: usize, x_r: usize| -> Option<i64> {
+        if x_r <= x_l || (x_r - x_l) < 24 { return None; }
+        let span = (x_r - x_l) as f64;
+        let mut lumas = [0.0f64; 18];
+        let mut lo = 255.0f64;
+        let mut hi = 0.0f64;
+        for b_idx in 0..18 {
+            let bx = ((x_l as f64) + (((b_idx as f64) + 0.5) / 18.0) * span).round() as isize;
+            let mut sum = 0.0f64;
+            let mut n = 0usize;
+            for dy in -1..=1 {
+                let py = mid_y + dy;
+                if py < 0 || (py as usize) >= h { continue; }
+                for dx in -1..=1 {
+                    let px = bx + dx;
+                    if px < 0 || (px as usize) >= w { continue; }
+                    let i = ((py as usize) * w + (px as usize)) * 3;
+                    sum += 0.299 * (rgb[i] as f64) + 0.587 * (rgb[i + 1] as f64) + 0.114 * (rgb[i + 2] as f64);
+                    n += 1;
+                }
+            }
+            let l = if n > 0 { sum / (n as f64) } else { 0.0 };
+            lumas[b_idx] = l;
+            if l < lo { lo = l; }
+            if l > hi { hi = l; }
+        }
+        if (hi - lo) < 34.0 {
+            return None;
+        }
+        for &alpha in &[0.50f64, 0.45, 0.55] {
+            let thr = lo + (hi - lo) * alpha;
+            let mut bits18: u32 = 0;
+            for &l in &lumas {
+                bits18 = (bits18 << 1) | if l >= thr { 1 } else { 0 };
+            }
+            let t10 = (bits18 >> 4) & 0x3FFF;
+            let chk = bits18 & 0xF;
+            let exp = ((t10 ^ (t10 >> 4) ^ (t10 >> 8) ^ (t10 >> 12)) ^ 0x5) & 0xF;
+            if chk == exp {
+                let delta_ms = (((now10 + 0x4000 - t10) & 0x3FFF) as i64) * 10;
+                if (20..=60000).contains(&delta_ms) {
+                    return Some(delta_ms);
+                }
+            }
+        }
         None
+    };
+
+    for band in &bands {
+        let mid = band[band.len() / 2];
+        let mut xs_l: Vec<usize> = band.iter().map(|p| p.x_l).collect();
+        let mut xs_r: Vec<usize> = band.iter().map(|p| p.x_r).collect();
+        xs_l.sort_unstable();
+        xs_r.sort_unstable();
+        let xl = xs_l[xs_l.len() / 2];
+        let xr = xs_r[xs_r.len() / 2];
+        if let Some(ms) = try_decode(mid.y as isize, xl, xr) {
+            return Some(ms);
+        }
+        for rp in band {
+            if let Some(ms) = try_decode(rp.y as isize, rp.x_l, rp.x_r) {
+                return Some(ms);
+            }
+        }
     }
+    None
 }
 
 fn count_green_ping_rgb24(rgb: &[u8], w: usize, h: usize) -> i32 {
@@ -626,6 +693,7 @@ pub struct TxPreset {
     pub fec_rate: String,
     pub gi_sel: i32,
     pub modulation: String,
+    pub standard: String,
 }
 
 impl TxPreset {
@@ -638,6 +706,15 @@ impl TxPreset {
         let fec = normalize_fec_rate(&j.get("fec_rate").as_str("2/3"));
         let gi = normalize_gi_sel(j.get("gi_sel").as_int(0) as i32);
         let modulation = normalize_modulation(&j.get("modulation").as_str("QPSK"));
+        let standard = if j.has("standard") {
+            normalize_tx_standard(&j.get("standard").as_str("dvbt"))
+        } else if j.has("tx_standard") {
+            normalize_tx_standard(&j.get("tx_standard").as_str("dvbt"))
+        } else if modulation == "256QAM" || fec == "3/5" || fec == "4/5" || gi > 3 {
+            "dvbt2".to_string()
+        } else {
+            "dvbt".to_string()
+        };
         let raw_lbl = j.get("label").as_str("");
         let trimmed = raw_lbl.trim();
         let label: String = if trimmed.is_empty() {
@@ -645,7 +722,7 @@ impl TxPreset {
         } else {
             trimmed.chars().take(47).collect()
         };
-        Some(Self { label, freq_mhz: freq_r, bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation })
+        Some(Self { label, freq_mhz: freq_r, bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation, standard })
     }
 
     pub fn to_json(&self) -> Json {
@@ -656,6 +733,7 @@ impl TxPreset {
         o.set("fec_rate", self.fec_rate.as_str());
         o.set("gi_sel", self.gi_sel);
         o.set("modulation", self.modulation.as_str());
+        o.set("standard", self.standard.as_str());
         o
     }
 }
@@ -694,6 +772,7 @@ pub struct AppConfig {
     pub width: i32,
     pub height: i32,
     pub fps: String,
+    pub res_manual: bool,
     pub profile: String,
     pub encoder: String,
     pub bw_mhz: f64,
@@ -743,6 +822,7 @@ impl Default for AppConfig {
             width: 1920,
             height: 1080,
             fps: "30".to_string(),
+            res_manual: false,
             profile: "high_quality".to_string(),
             encoder: "auto".to_string(),
             bw_mhz: 2.0,
@@ -853,6 +933,7 @@ impl AppConfig {
         if j.has("width") { self.width = j.get("width").as_int(self.width as i64) as i32; }
         if j.has("height") { self.height = j.get("height").as_int(self.height as i64) as i32; }
         if j.has("fps") { self.fps = j.get("fps").as_str(&self.fps); }
+        if j.has("res_manual") { self.res_manual = j.get("res_manual").as_bool(self.res_manual); }
         if j.has("profile") { self.profile = j.get("profile").as_str(&self.profile); }
         if j.has("encoder") { self.encoder = j.get("encoder").as_str(&self.encoder); }
         if j.has("bw_mhz") { self.bw_mhz = j.get("bw_mhz").as_num(self.bw_mhz); }
@@ -915,6 +996,7 @@ impl AppConfig {
         j.set("width", self.width);
         j.set("height", self.height);
         j.set("fps", self.fps.as_str());
+        j.set("res_manual", self.res_manual);
         j.set("profile", self.profile.as_str());
         j.set("encoder", self.encoder.as_str());
         j.set("bw_mhz", self.bw_mhz);
@@ -3655,8 +3737,8 @@ impl CamEngine {
     }
 
     fn rx_optical_watch_loop(&self) {
-        const W: usize = 320;
-        const H: usize = 136;
+        const W: usize = 480;
+        const H: usize = 160;
         const FRAME_BYTES: usize = W * H * 3;
         while !self.stop_bg.load(Ordering::Relaxed) {
             let gen_before = *self.opt_wake.0.lock().unwrap();
@@ -3705,7 +3787,7 @@ impl CamEngine {
             }
             cmd.args([
                 "-i", &url,
-                "-vf", "crop=iw*0.36:ih*0.30:iw*0.64:ih*0.04,scale=320:136:flags=fast_bilinear,format=rgb24",
+                "-vf", "crop=iw*0.80:ih*0.36:iw*0.20:ih*0.02,scale=480:160:flags=fast_bilinear,format=rgb24",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
             ])
             .stdin(Stdio::null())
@@ -5203,18 +5285,23 @@ impl CamEngine {
                 let tx_fs = tx_fs.max(16);
                 let tx_pad = (((s.cfg.height as f64) * 0.011).round() as i32).max(6);
                 let tx_y = ((s.cfg.height as f64) * 0.066).round() as i32;
-                // Multiple of 8 so embedded barcode.ttf advance (5/8 em) yields exact integer cell_w
-                let bar_fs = ((((s.cfg.height as f64) * 0.024 / 8.0).round() as i32) * 8).max(16);
-                let bar_y = tx_y + tx_fs + tx_pad * 2 + 2;
+                // Multiple of 16 so embedded barcode.ttf advance (5/8 em) yields exact EVEN integer cell_w
+                // (16 -> 10px, 32 -> 20px), keeping 4:2:0 H.264/H.265 Cyan/Magenta anchors 100% aligned.
+                let bar_fs = ((((s.cfg.height as f64) * 0.024 / 16.0).round() as i32) * 16).max(16);
+                let bar_y = (tx_y + tx_fs + tx_pad * 2 + 4) & !1;
                 let cell_w = (bar_fs * 5) / 8;
                 let bar_px_w = 18 * cell_w;
-                let bar_h = bar_fs;
-                let mag_x = s.cfg.width - cell_w;
-                let txt_x = mag_x - bar_px_w;
-                let cyn_x = (txt_x - cell_w).max(0);
+                let bar_h = bar_fs & !1;
+                let mag_x = (s.cfg.width - cell_w) & !1;
+                let txt_x = (mag_x - bar_px_w).max(0) & !1;
+                let cyn_x = (txt_x - cell_w).max(0) & !1;
+                let halo_x = (cyn_x - 2).max(0) & !1;
+                let halo_y = (bar_y - 2).max(0) & !1;
+                let halo_w = (s.cfg.width - halo_x).max(0);
+                let halo_h = bar_h + 4;
                 overlay_chain = format!(
                     ",drawtext={fa}textfile='{cf}':reload=1:x=w-tw-{tp}:y={ty}:fontsize={tf}:fontcolor=0xEBEBEB@0.96:box=1:boxcolor=black@0.50:boxborderw={tp}\
-                     ,drawbox=x={cx}:y={by}:w={bw}:h={bh}:color=black@1.0:t=fill\
+                     ,drawbox=x={hx}:y={hy}:w={hw}:h={hh}:color=black@1.0:t=fill\
                      ,drawtext={bfa}textfile='{bf}':reload=1:x={tx}:y={by}:fontsize={bf_s}:fontcolor=white@1.0:box=0\
                      ,drawbox=x={cx}:y={by}:w={cw}:h={bh}:color=0x00FFFF@1.0:t=fill\
                      ,drawbox=x={mx}:y={by}:w={cw}:h={bh}:color=0xFF00FF@1.0:t=fill\
@@ -5223,7 +5310,8 @@ impl CamEngine {
                     bfa = bar_font_arg,
                     cf = ff_filter_path(&self.clock_file),
                     tp = tx_pad, ty = tx_y, tf = tx_fs,
-                    cx = cyn_x, by = bar_y, bw = s.cfg.width - cyn_x, bh = bar_h,
+                    hx = halo_x, hy = halo_y, hw = halo_w, hh = halo_h,
+                    cx = cyn_x, by = bar_y, bh = bar_h,
                     bf = ff_filter_path(&self.bar_file),
                     tx = txt_x, bf_s = bar_fs, cw = cell_w, mx = mag_x,
                     pf = ff_filter_path(&self.ping_file),
@@ -6832,7 +6920,10 @@ mod tests {
                 set_rect(&mut rgb, x0, 36, x0 + 7, 48, [245, 245, 245]);
             }
         }
-        let decoded = decode_optical_bar_rgb24(&rgb, W, H).expect("should decode optical barcode");
+        // Also inject bright cyan & magenta distractor patches elsewhere in the ROI to verify immunity
+        set_rect(&mut rgb, 20, 10, 80, 26, [0, 250, 250]);
+        set_rect(&mut rgb, 100, 90, 150, 110, [250, 0, 250]);
+        let decoded = decode_optical_bar_rgb24(&rgb, W, H).expect("should decode optical barcode despite distractors");
         assert!((decoded - target_delta_ms).abs() <= 30, "decoded={} expected={}", decoded, target_delta_ms);
 
         // No green PING yet

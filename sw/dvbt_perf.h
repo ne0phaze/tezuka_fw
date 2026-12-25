@@ -701,16 +701,11 @@ static void perf_start(PerfTxJsonFn tx_json, volatile int* stop_flag) {
     if (pthread_create(&tid, NULL, perf_thread_fn, NULL) == 0) pthread_detach(tid);
 }
 
+#include "dvbt_tls.h"
+
 // ---- HTTP -----------------------------------------------------------------------------------------
-static int perf_send_all(int fd, const char* b, size_t n) {
-    while (n > 0) {
-        ssize_t w = send(fd, b, n, MSG_NOSIGNAL);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) return -1;
-        b += w;
-        n -= (size_t)w;
-    }
-    return 0;
+static int perf_send_all(DvbtConn* c, const char* b, size_t n) {
+    return dvbt_conn_send_all(c, b, n);
 }
 
 static int perf_query_int(const char* raw_path, const char* key, int def) {
@@ -723,7 +718,7 @@ static int perf_query_int(const char* raw_path, const char* key, int def) {
 }
 
 // GET /api/perf[?history=N]
-static void perf_handle_get(int fd, const char* raw_path) {
+static void perf_handle_get(DvbtConn* fd, const char* raw_path) {
     int nh = perf_query_int(raw_path, "history", 0);
     if (nh > PERF_HIST) nh = PERF_HIST;
     size_t cap = (size_t)(nh > 0 ? nh : 1) * PERF_SLOT + 256;
@@ -754,31 +749,31 @@ static void perf_handle_get(int fd, const char* raw_path) {
                       "Referrer-Policy: no-referrer\r\nCache-Control: no-store\r\n"
                       "Content-Length: %zu\r\nConnection: close\r\n\r\n", pos);
     struct timeval stv = {2, 0};
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+    setsockopt(fd->fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
     if (hl > 0 && (size_t)hl < sizeof(hdr) && perf_send_all(fd, hdr, (size_t)hl) == 0) (void)perf_send_all(fd, body, pos);
     free(body);
 }
 
-typedef struct { int fd; int history; } PerfSseArg;
+typedef struct { DvbtConn conn; int history; } PerfSseArg;
 
-static int perf_sse_event(int fd, uint64_t id, const char* json) {
+static int perf_sse_event(DvbtConn* c, uint64_t id, const char* json) {
     char head[48];
     int hl = snprintf(head, sizeof(head), "id: %llu\nevent: perf\ndata: ", (unsigned long long)id);
-    if (perf_send_all(fd, head, (size_t)hl) != 0) return -1;
-    if (perf_send_all(fd, json, strlen(json)) != 0) return -1;
-    return perf_send_all(fd, "\n\n", 2);
+    if (perf_send_all(c, head, (size_t)hl) != 0) return -1;
+    if (perf_send_all(c, json, strlen(json)) != 0) return -1;
+    return perf_send_all(c, "\n\n", 2);
 }
 
 static void* perf_sse_thread(void* arg) {
     PerfSseArg a = *(PerfSseArg*)arg;
     free(arg);
     struct timeval stv = {5, 0};
-    setsockopt(a.fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+    setsockopt(a.conn.fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
     const char* hdr =
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\n"
         "Access-Control-Allow-Origin: *\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\nretry: 2000\n\n";
     char* buf = (char*)malloc(PERF_SLOT);
-    int ok = buf && perf_send_all(a.fd, hdr, strlen(hdr)) == 0;
+    int ok = buf && perf_send_all(&a.conn, hdr, strlen(hdr)) == 0;
     uint64_t sent = 0;
     if (ok) {
         pthread_mutex_lock(&g_perf.lock);
@@ -804,24 +799,24 @@ static void* perf_sse_thread(void* arg) {
         if (have) memcpy(buf, g_perf.hist[sent % PERF_HIST], PERF_SLOT);
         pthread_mutex_unlock(&g_perf.lock);
         if (have) {
-            if (perf_sse_event(a.fd, sent, buf) != 0) break;
+            if (perf_sse_event(&a.conn, sent, buf) != 0) break;
             sent++;
             last_tx = perf_now_s();
         } else if (perf_now_s() - last_tx > 15.0) {
-            if (perf_send_all(a.fd, ": ping\n\n", 8) != 0) break;
+            if (perf_send_all(&a.conn, ": ping\n\n", 8) != 0) break;
             last_tx = perf_now_s();
         }
     }
     free(buf);
-    close(a.fd);
+    dvbt_conn_close(&a.conn);
     pthread_mutex_lock(&g_perf.lock);
     g_perf.sse_clients--;
     pthread_mutex_unlock(&g_perf.lock);
     return NULL;
 }
 
-// GET /api/perf/stream[?history=N] (default N = PERF_HIST). Returns 1 if the fd was handed to the stream thread.
-static int perf_handle_stream(int fd, const char* raw_path) {
+// GET /api/perf/stream[?history=N] (default N = PERF_HIST). Returns 1 if the conn was handed to the stream thread.
+static int perf_handle_stream(DvbtConn* fd, const char* raw_path) {
     pthread_mutex_lock(&g_perf.lock);
     int busy = (g_perf.sse_clients >= PERF_MAX_SSE);
     if (!busy) g_perf.sse_clients++;
@@ -837,10 +832,10 @@ static int perf_handle_stream(int fd, const char* raw_path) {
     PerfSseArg* a = (PerfSseArg*)malloc(sizeof(PerfSseArg));
     pthread_t tid;
     if (a) {
-        a->fd = fd;
+        a->conn = *fd;
         a->history = perf_query_int(raw_path, "history", PERF_HIST);
         struct timeval tv0 = {0, 0};
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
+        setsockopt(fd->fd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
         if (pthread_create(&tid, NULL, perf_sse_thread, a) == 0) {
             pthread_detach(tid);
             return 1;
