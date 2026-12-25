@@ -198,10 +198,10 @@
   };
 
   HevcWasmRxPlayer.prototype._extractOpticalRoi = function (w, h, yuv) {
-    const sx = Math.floor(w * 0.25);
-    const sy = Math.floor(h * 0.03);
+    const sx = Math.floor(w * 0.20);
+    const sy = Math.floor(h * 0.02);
     const sw = Math.max(1, w - sx);
-    const sh = Math.max(32, Math.min(h - sy, Math.floor(h * 0.30)));
+    const sh = Math.max(36, Math.min(h - sy, Math.floor(h * 0.36)));
     const dw = Math.min(480, sw);
     const dh = Math.min(160, sh);
     const out = new Uint8ClampedArray(dw * dh * 4);
@@ -215,13 +215,12 @@
       const dRow = dy * dw * 4;
       for (let dx = 0; dx < dw; dx++) {
         const xx = sx + Math.floor((dx * sw) / dw);
-        const c = yuv[yRow + xx] - 16;
+        const y = (yuv[yRow + xx] - 16) * 1.16438356;
         const u = yuv[uBase + uvRow + (xx >> 1)] - 128;
         const v = yuv[vBase + uvRow + (xx >> 1)] - 128;
-        const c298 = 298 * c;
-        let r = (c298 + 459 * v + 128) >> 8;
-        let g = (c298 - 55 * u - 136 * v + 128) >> 8;
-        let b = (c298 + 541 * u + 128) >> 8;
+        const r = Math.round(y + 1.792741 * v);
+        const g = Math.round(y - 0.213249 * u - 0.532909 * v);
+        const b = Math.round(y + 2.112402 * u);
         const p = dRow + (dx << 2);
         out[p]     = r < 0 ? 0 : (r > 255 ? 255 : r);
         out[p + 1] = g < 0 ? 0 : (g > 255 ? 255 : g);
@@ -229,7 +228,7 @@
         out[p + 3] = 255;
       }
     }
-    this.lastOpticalRoi = { w: dw, h: dh, data: out, ts: performance.now() };
+    this.lastOpticalRoi = { w: dw, h: dh, data: out, ts: performance.now(), wallMs: Date.now() };
   };
 
   HevcWasmRxPlayer.prototype._ensureAudio = function () {

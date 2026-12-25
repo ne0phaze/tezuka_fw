@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tezuka · DVB-T Webcam v1.15.0</title>
+<title>Tezuka · DVB-T Webcam v1.16.0</title>
 <style>
   :root {
     color-scheme: dark;
@@ -362,7 +362,7 @@
 <header>
   <h1>Tezuka &middot; DVB-T Webcam</h1>
   <div class="badges">
-    <span class="badge" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--accent);border-color:color-mix(in oklab, var(--accent) 45%, transparent);" title="Tezuka dvbt-cam Desktop Studio Version">v1.15.0</span>
+    <span class="badge" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--accent);border-color:color-mix(in oklab, var(--accent) 45%, transparent);" title="Tezuka dvbt-cam Desktop Studio Version">v1.16.0</span>
     <span id="b-cam" class="badge">WEBCAM: IDLE</span>
     <span id="b-tx" class="badge">SDR TX: --</span>
     <span id="b-rx" class="badge">SDR RX: --</span>
@@ -457,7 +457,7 @@
         </div>
         <span id="rx-pill" class="vid-pill">SDR RX · NO SIGNAL</span>
         <button type="button" id="btn-rx-wasm-audio" class="vid-pill" style="display:none;top:auto;bottom:10px;left:10px;cursor:pointer;border:1px solid rgba(255,255,255,0.35);background:rgba(15,23,42,0.82);color:#f8fafc;z-index:4;" title="Toggle RX monitor audio">🔇 Unmute Audio</button>
-        <span id="rx-lat-pill" class="vid-pill" style="left:auto;right:10px;top:auto;bottom:38px;display:none;background:rgba(0,0,0,0.68);color:#fff;"></span>
+        <span id="rx-lat-pill" class="vid-pill" style="left:auto;right:10px;top:auto;bottom:38px;display:none;background:rgba(0,0,0,0.68);color:#fff;z-index:4;pointer-events:none;"></span>
       </div>
     </div>
   </div>
@@ -1215,11 +1215,12 @@
       <div class="row">
         <label><span>TX Frequency (MHz)</span><span class="mono" id="lbl-tx-freq">-- MHz</span></label>
         <div class="btns" style="align-items:center;">
-          <input type="number" id="f-tx-freq" step="0.001" min="70" max="6000" placeholder="MHz" style="width:112px;" title="TX Frequency (MHz)">
+          <input type="number" id="f-tx-freq" step="0.001" min="70" max="6000" placeholder="MHz" style="width:112px;" title="Manual TX Frequency (MHz)">
+          <button type="button" class="sm primary" id="btn-set-tx-freq" title="Apply and save manual TX frequency">Set</button>
         </div>
         <div class="presets" id="tx-preset-bar"></div>
         <div class="preset-add">
-          <input type="text" id="f-preset-name" placeholder="Optional custom preset name">
+          <input type="text" id="f-preset-name" placeholder="Optional custom preset name (saves freq/std/BW/Mod/FEC/GI)">
           <button type="button" class="sm" id="btn-add-preset">+ Add Pill</button>
         </div>
       </div>
@@ -1599,6 +1600,11 @@ let fpgaHasT2HwFec = false;
 let fpgaHasNtscTx = false;
 let savedModWanted = 'QPSK';
 let savedStdWanted = 'dvbt';
+let savedBwWanted = null;
+let savedFecWanted = null;
+let savedGiWanted = null;
+let savedT2PpWanted = null;
+let savedVbWanted = null;
 let savedModApplied = false;
 function syncTxStdUi() {
   const curS = $('f-std')?.value || 'dvbt';
@@ -1673,13 +1679,22 @@ function syncFpgaModSupport(hasV5, hasT2, hasT2HwFec = false, hasNtscTx = false)
   syncTxStdUi();
   const sel = $('f-mod');
   if (!sel) return;
-  if ((fpgaHasV5 || fpgaHasT2) && !savedModApplied && savedModWanted &&
-      [...sel.options].some(o => o.value === savedModWanted && !o.disabled)) {
-    sel.value = savedModWanted;
+  if ((fpgaHasV5 || fpgaHasT2) && !savedModApplied) {
+    if (savedT2PpWanted != null && $('f-t2pp')) $('f-t2pp').value = String(savedT2PpWanted);
+    if (savedBwWanted != null && [...$('f-bw').options].some(o => o.value === String(savedBwWanted) && !o.disabled)) {
+      $('f-bw').value = String(savedBwWanted);
+      syncTxStdUi();
+    }
+    if (savedFecWanted && [...$('f-fec').options].some(o => o.value === savedFecWanted && !o.disabled)) $('f-fec').value = savedFecWanted;
+    if (savedGiWanted != null && [...$('f-gi').options].some(o => o.value === String(savedGiWanted) && !o.disabled)) $('f-gi').value = String(savedGiWanted);
+    if (savedModWanted && [...sel.options].some(o => o.value === savedModWanted && !o.disabled)) {
+      sel.value = savedModWanted;
+    }
     savedModApplied = true;
     updateBitrateBounds(false);
-    if (state && state.cfg && state.cfg.vbitrate_kbps) {
-      $('f-vb').value = String(Math.min(Number($('f-vb').max), state.cfg.vbitrate_kbps));
+    const wantVb = savedVbWanted || (state && state.cfg && state.cfg.vbitrate_kbps);
+    if (wantVb) {
+      $('f-vb').value = String(Math.min(Number($('f-vb').max), wantVb));
     }
     updateActiveButtons(collectCfg());
   } else if (!fpgaHasV5 && !fpgaHasT2 && sel.value !== 'QPSK') {
@@ -1770,6 +1785,7 @@ function collectCfg() {
     width: parseInt($('f-w').value, 10) || 1920,
     height: parseInt($('f-h').value, 10) || 1080,
     fps: document.querySelector('.fps-btn.active')?.dataset.fps || '30',
+    res_manual: !!($('f-res-manual') && $('f-res-manual').checked),
     profile: document.querySelector('.prof-btn.active')?.dataset.prof || 'high_quality',
     encoder: $('f-enc').value || 'auto',
     bw_mhz: parseFloat($('f-bw').value) || 2.0,
@@ -1908,14 +1924,20 @@ function applyStatus(st, firstLoad = false) {
       renderTxPresets();
     }
     savedStdWanted = ['dvbt2', 'ntsc_am', 'ntsc_fm'].includes(cfg.tx_standard) ? cfg.tx_standard : 'dvbt';
+    savedBwWanted = cfg.bw_mhz != null ? cfg.bw_mhz : 2;
+    savedFecWanted = cfg.fec_rate || '2/3';
+    savedGiWanted = cfg.gi_sel != null ? cfg.gi_sel : 0;
+    savedT2PpWanted = cfg.t2_pp || 0;
+    savedVbWanted = cfg.vbitrate_kbps || 1350;
     if ($('f-std')) $('f-std').value = (savedStdWanted === 'dvbt2' && !fpgaHasT2) ? 'dvbt' : savedStdWanted;
-    if ($('f-t2pp')) $('f-t2pp').value = String(cfg.t2_pp || 0);
+    if ($('f-t2pp')) $('f-t2pp').value = String(savedT2PpWanted);
     syncTxStdUi();
-    $('f-bw').value = String(cfg.bw_mhz != null ? cfg.bw_mhz : 2);
-    $('f-fec').value = cfg.fec_rate || '2/3';
-    $('f-gi').value = String(cfg.gi_sel != null ? cfg.gi_sel : 0);
+    $('f-bw').value = String(savedBwWanted);
+    $('f-fec').value = savedFecWanted;
+    $('f-gi').value = String(savedGiWanted);
     savedModWanted = cfg.modulation || 'QPSK';
     $('f-mod').value = (fpgaHasV5 || fpgaHasT2) ? savedModWanted : 'QPSK';
+    if ($('f-res-manual')) $('f-res-manual').checked = !!cfg.res_manual;
     $('f-w').value = cfg.width || 1920;
     $('f-h').value = cfg.height || 1080;
     $('f-ab').value = String(cfg.abitrate_kbps || 192);
@@ -2417,6 +2439,7 @@ document.querySelectorAll('.prof-btn').forEach(b => b.addEventListener('click', 
   scheduleLiveApply();
 }));
 $('f-std')?.addEventListener('change', () => {
+  savedModApplied = true;
   const st = $('f-std')?.value || 'dvbt';
   const fe = $('f-tx-freq');
   if (fe) {
@@ -2430,6 +2453,7 @@ $('f-std')?.addEventListener('change', () => {
   scheduleLiveApply();
 });
 ['f-bw', 'f-mod', 'f-fec', 'f-gi', 'f-t2pp'].forEach(id => $(id)?.addEventListener('change', () => {
+  savedModApplied = true;
   if (id === 'f-bw') syncTxStdUi();
   updateBitrateBounds(true);
   updateActiveButtons(collectCfg());
@@ -3352,16 +3376,23 @@ $('f-iqg').addEventListener('input', () => {
 
 async function applyTxFreq(f) {
   if (!isFinite(f) || f < 70 || f > 6000) return;
-  freqDirtyUntil = Date.now() + 2500;
+  freqDirtyUntil = Date.now() + 4000;
   $('f-tx-freq').value = f.toFixed(3);
   document.querySelectorAll('.freq-btn').forEach(x => {
     x.classList.toggle('active', Math.abs(parseFloat(x.dataset.freq) - f) < 0.05);
+  });
+  document.querySelectorAll('#tx-preset-bar .preset-chip').forEach(c => {
+    c.classList.toggle('active', Math.abs(parseFloat(c.dataset.freq) - f) < 0.05);
   });
   $('lbl-tx-freq').textContent = `${f.toFixed(3)} MHz`;
   syncCalTargetFromFreq(f);
   const c = collectCfg();
   c.tx_freq_mhz = f;
   await apiPost('/api/config', c).catch(() => {});
+  if (!(state && state.mode === 'streaming')) {
+    setUiError('');
+    return;
+  }
   const r = await apiPost('/proxy/tx/freq', {
     standard: c.tx_standard,
     t2_pp: c.t2_pp,
@@ -3388,11 +3419,13 @@ function sanitizeTxPresets(arr) {
     const freq = Number(p.freq_mhz);
     if (!isFinite(freq) || freq < 70 || freq > 6000) continue;
     const bw = Number(p.bw_mhz) || 2;
-    const fec = ['1/2', '2/3', '3/4', '5/6', '7/8'].includes(p.fec_rate) ? p.fec_rate : '2/3';
-    const gi = (parseInt(p.gi_sel, 10) || 0) & 3;
-    const mod = ['QPSK', '16QAM', '64QAM'].includes(p.modulation) ? p.modulation : 'QPSK';
+    const fec = ['1/2', '3/5', '2/3', '3/4', '4/5', '5/6', '7/8'].includes(p.fec_rate) ? p.fec_rate : '2/3';
+    const giRaw = parseInt(p.gi_sel, 10);
+    const gi = (isFinite(giRaw) && giRaw >= 0 && giRaw <= 6) ? giRaw : 0;
+    const mod = ['QPSK', '16QAM', '64QAM', '256QAM'].includes(p.modulation) ? p.modulation : 'QPSK';
+    const std = (p.standard === 'dvbt2' || mod === '256QAM' || fec === '3/5' || fec === '4/5' || gi > 3) ? 'dvbt2' : 'dvbt';
     const label = String(p.label || '').trim().slice(0, 47) || `${freq.toFixed(2)} MHz`;
-    out.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation: mod });
+    out.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation: mod, standard: std });
     if (out.length >= 24) break;
   }
   return out;
@@ -3449,8 +3482,23 @@ function renderRxPresetPills(activeMhz) {
     o.selected = true;
     sel.insertBefore(o, sel.firstChild);
   }
+  const oCust = document.createElement('option');
+  oCust.value = '__custom';
+  oCust.textContent = 'Custom MHz...';
+  sel.appendChild(oCust);
 }
 $('f-rx-ch')?.addEventListener('change', () => {
+  if ($('f-rx-ch').value === '__custom') {
+    const defM = (lastRxTunedMhz > 10 ? lastRxTunedMhz : 435.25).toFixed(3);
+    const ans = window.prompt('Tune SDR RX frequency (MHz, 70–6000):', defM);
+    const f = parseFloat(ans);
+    if (isFinite(f) && f >= 70 && f <= 6000) {
+      tuneRxPresetPill({ label: `${f.toFixed(2)}`, freq_mhz: Number(f.toFixed(3)), bw_mhz: 2, bw_auto: true });
+    } else {
+      renderRxPresetPills(lastRxTunedMhz);
+    }
+    return;
+  }
   const idx = parseInt($('f-rx-ch').value, 10);
   if (isFinite(idx) && rxChPresetsList[idx]) tuneRxPresetPill(rxChPresetsList[idx]);
 });
@@ -3508,15 +3556,24 @@ function renderTxPresets() {
     chip.dataset.freq = String(p.freq_mhz);
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz} MHz · ${p.modulation || 'QPSK'} · FEC ${p.fec_rate}`;
+    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.standard === 'dvbt2' ? 'T2 ' : ''}${p.bw_mhz} MHz · ${p.modulation || 'QPSK'} · FEC ${p.fec_rate}`;
     btn.textContent = p.label;
     btn.addEventListener('click', () => {
-      if (p.bw_mhz && [...$('f-bw').options].some(o => o.value === String(p.bw_mhz))) $('f-bw').value = String(p.bw_mhz);
-      if (p.fec_rate && [...$('f-fec').options].some(o => o.value === p.fec_rate)) $('f-fec').value = p.fec_rate;
-      if (p.gi_sel != null && [...$('f-gi').options].some(o => o.value === String(p.gi_sel))) $('f-gi').value = String(p.gi_sel);
+      if (p.standard && $('f-std') && [...$('f-std').options].some(o => o.value === p.standard && !o.disabled)) {
+        $('f-std').value = p.standard;
+        syncTxStdUi();
+      }
+      if (p.bw_mhz && [...$('f-bw').options].some(o => o.value === String(p.bw_mhz) && !o.disabled)) {
+        $('f-bw').value = String(p.bw_mhz);
+        syncTxStdUi();
+      }
+      if (p.fec_rate && [...$('f-fec').options].some(o => o.value === p.fec_rate && !o.disabled)) $('f-fec').value = p.fec_rate;
+      if (p.gi_sel != null && [...$('f-gi').options].some(o => o.value === String(p.gi_sel) && !o.disabled)) $('f-gi').value = String(p.gi_sel);
       if (p.modulation && [...$('f-mod').options].some(o => o.value === p.modulation && !o.disabled)) $('f-mod').value = p.modulation;
       updateBitrateBounds(false);
+      updateActiveButtons(collectCfg());
       applyTxFreq(p.freq_mhz);
+      scheduleLiveApply();
     });
     chip.appendChild(btn);
     const del = document.createElement('button');
@@ -3539,6 +3596,9 @@ renderRxPresetPills(0);
 
 document.querySelectorAll('.freq-btn').forEach(b => b.addEventListener('click', () => applyTxFreq(parseFloat(b.dataset.freq))));
 $('f-tx-freq').addEventListener('change', () => applyTxFreq(parseFloat($('f-tx-freq').value)));
+$('f-tx-freq').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); applyTxFreq(parseFloat($('f-tx-freq').value)); } });
+$('btn-set-tx-freq')?.addEventListener('click', () => applyTxFreq(parseFloat($('f-tx-freq').value)));
+$('f-preset-name')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('btn-add-preset')?.click(); } });
 $('btn-add-preset')?.addEventListener('click', () => {
   const f = parseFloat($('f-tx-freq')?.value);
   if (!isFinite(f) || f < 70 || f > 6000) {
@@ -3550,7 +3610,7 @@ $('btn-add-preset')?.addEventListener('click', () => {
   const nameInput = $('f-preset-name');
   const label = (nameInput?.value || '').trim() || `${f.toFixed(2)} MHz`;
   const next = txPresets.slice();
-  next.push({ label, freq_mhz: Number(f.toFixed(3)), bw_mhz: c.bw_mhz, fec_rate: c.fec_rate, gi_sel: c.gi_sel, modulation: c.modulation });
+  next.push({ label, freq_mhz: Number(f.toFixed(3)), bw_mhz: c.bw_mhz, fec_rate: c.fec_rate, gi_sel: c.gi_sel, modulation: c.modulation, standard: c.tx_standard });
   if (nameInput) nameInput.value = '';
   pushTxPresets(next);
 });
@@ -4991,8 +5051,8 @@ async function startRxMonitor() {
         const hp = new window.HevcWasmRxPlayer({
           canvas: cvs,
           url: rawStreamUrl,
-          wasmUrl: `${window.location.origin}/hevc_dec.wasm`,
-          workerUrl: `${window.location.origin}/hevc_dec_worker.js`,
+          wasmUrl: `${window.location.origin}/hevc_dec.wasm?v=1`,
+          workerUrl: `${window.location.origin}/hevc_dec_worker.js?v=2`,
           muted: rxHevcWasmMuted,
           onInfo: (info) => {
             if (rxHevcWasm !== hp) return;
@@ -5014,6 +5074,8 @@ async function startRxMonitor() {
         });
         rxHevcWasm = hp;
         rxHevcWasmFrames = 0;
+        rxLastFrameSeen = -1;
+        rxStallTicks = 0;
         rxPlayerTranscoding = false;
         hp.start();
         $('rx-pill').textContent = 'SDR RX · H.265 WASM CONNECTING...';
@@ -5607,7 +5669,7 @@ function getActiveRxSource() {
     if (rxHevcWasm.frames > 0 || rxHevcWasmFrames > 0) {
       const roi = (typeof rxHevcWasm.requestOpticalRoi === 'function') ? rxHevcWasm.requestOpticalRoi() : null;
       if (roi && roi.data && (performance.now() - roi.ts) < 2500) {
-        return { roiData: roi.data, w: roi.w, h: roi.h };
+        return { roiData: roi.data, w: roi.w, h: roi.h, ts: roi.ts, wallMs: roi.wallMs };
       }
     }
     return null;
@@ -5640,6 +5702,7 @@ optFrameCanvas.width = 640; optFrameCanvas.height = 360;
 const optFrameCtx = optFrameCanvas.getContext('2d', { willReadFrequently: true });
 let optLastScanMs = 0;
 let optLastValidMs = 0;
+let optLastRoiTs = 0;
 let optSamples = [];
 let pingMaxGreenHits = 0;
 let pingSampledFrames = 0;
@@ -5658,17 +5721,18 @@ let optCanvasBlankStrikes = 0;
 
 function isCanvasBlankYuvZero(px) {
   if (!px || px.length < 400) return false;
-  let blank = 0, total = 0;
+  let yuvGreen = 0, black = 0, total = 0;
   // Sample every 16th pixel for negligible cost: macOS WKWebView MSE drawImage returns solid
   // Y=0,U=0,V=0 -> RGB(0,135,0) or all-black (0,0,0) when CoreVideo hides hardware surfaces.
   for (let i = 0; i < px.length; i += 64) {
     const r = px[i], g = px[i + 1], b = px[i + 2];
-    const isYuvZeroGreen = (r < 16 && b < 16 && g >= 110 && g <= 160);
-    const isZeroBlack = (r < 6 && g < 6 && b < 6);
-    if (isYuvZeroGreen || isZeroBlack) blank++;
+    if (r < 16 && b < 16 && g >= 110 && g <= 160) yuvGreen++;
+    else if (r < 6 && g < 6 && b < 6) black++;
     total++;
   }
-  return total > 0 && (blank / total) > 0.90;
+  if (total <= 0) return false;
+  // On non-macOS browsers, dark scenes can be >90% black — only treat CoreVideo YUV-zero green as blank
+  return IS_MAC_WEBKIT ? ((yuvGreen + black) / total) > 0.90 : (yuvGreen / total) > 0.90;
 }
 
 function ensureServerOpticalWatch() {
@@ -5701,17 +5765,18 @@ function applyServerOpticalMetrics(nowMs, rbuf) {
 
 function decodeOpticalLatencyFromSource(src) {
   if (!src) return null;
-  let d, sw, sh;
+  let d, sw, sh, refWallMs;
   if (src.roiData) {
     d = src.roiData;
     sw = src.w;
     sh = src.h;
+    refWallMs = src.wallMs || Date.now();
   } else {
     if (!drawFullRxFrame(src)) return null;
-    // Crop right 75% x top 3..33% of the 640x360 canvas so strips at every resolution (240p..1440p) are captured
+    // Crop right 80% x top 2..38% of the 640x360 canvas so strips at every resolution (240p..1440p) are captured
     const fw = optFrameCanvas.width, fh = optFrameCanvas.height;
-    const sx = Math.floor(fw * 0.25), sy = Math.floor(fh * 0.03);
-    sw = fw - sx; sh = Math.max(36, Math.floor(fh * 0.30));
+    const sx = Math.floor(fw * 0.20), sy = Math.floor(fh * 0.02);
+    sw = fw - sx; sh = Math.max(44, Math.min(fh - sy, Math.floor(fh * 0.36)));
     try {
       d = optFrameCtx.getImageData(sx, sy, sw, sh).data;
     } catch (e) {
@@ -5726,70 +5791,124 @@ function decodeOpticalLatencyFromSource(src) {
       return null;
     }
     optCanvasBlankStrikes = 0;
+    refWallMs = Date.now();
   }
 
-  // Locate Cyan anchor (G & B strongly dominant over R) and Magenta anchor (R & B strongly dominant over G).
-  // Relative chroma dominance works across BT.709 sRGB, H.265 4:2:0, and macOS Display P3 rendering.
-  let cSumX = 0, cSumY = 0, cCnt = 0, cMaxX = -1;
-  let mSumX = 0, mSumY = 0, mCnt = 0, mMinX = sw;
+  const isCyan = (r, g, b) => g > 110 && b > 110 && (g - r) > 42 && (b - r) > 42;
+  const isMag  = (r, g, b) => r > 110 && b > 110 && (r - g) > 42 && (b - g) > 42;
+
+  // Row-by-row horizontal anchor-pair scan: immune to stray cyan/magenta objects in scene
+  const rowPairs = [];
   for (let y = 0; y < sh; y++) {
     const rowOff = y * sw * 4;
+    const cRuns = [], mRuns = [];
     for (let x = 0; x < sw; x++) {
-      const i = rowOff + x * 4;
+      const i = rowOff + (x << 2);
       const r = d[i], g = d[i + 1], b = d[i + 2];
-      if (g > 130 && b > 130 && r < 120 && (g - r) > 55 && (b - r) > 55) {
-        cSumX += x; cSumY += y; cCnt++;
-        if (x > cMaxX) cMaxX = x;
-      } else if (r > 130 && b > 130 && g < 120 && (r - g) > 55 && (b - g) > 55) {
-        mSumX += x; mSumY += y; mCnt++;
-        if (x < mMinX) mMinX = x;
+      if (isCyan(r, g, b)) {
+        const x0 = x;
+        while (x + 1 < sw) {
+          const j = rowOff + ((x + 1) << 2);
+          if (isCyan(d[j], d[j + 1], d[j + 2])) x++; else break;
+        }
+        if (x >= x0 + 1) cRuns.push([x0, x]);
+      } else if (isMag(r, g, b)) {
+        const x0 = x;
+        while (x + 1 < sw) {
+          const j = rowOff + ((x + 1) << 2);
+          if (isMag(d[j], d[j + 1], d[j + 2])) x++; else break;
+        }
+        if (x >= x0 + 1) mRuns.push([x0, x]);
       }
     }
-  }
-  if (cCnt < 3 || mCnt < 3) return null;
-  const cy = cSumY / cCnt, my = mSumY / mCnt;
-  if (Math.abs(cy - my) > 10) return null;
-  const xL = cMaxX + 1, xR = mMinX - 1;
-  if (xR - xL < 28) return null;
-  const midY = Math.round((cy + my) * 0.5);
-
-  // Sample 18 evenly spaced bit cells between xL and xR (3x3 average at each cell center)
-  const lumas = new Float32Array(18);
-  let lo = 255, hi = 0;
-  for (let bIdx = 0; bIdx < 18; bIdx++) {
-    const bx = Math.round(xL + ((bIdx + 0.5) / 18) * (xR - xL));
-    let sum = 0, n = 0;
-    for (let dy = -1; dy <= 1; dy++) {
-      const py = midY + dy;
-      if (py < 0 || py >= sh) continue;
-      for (let dx = -1; dx <= 1; dx++) {
-        const px = bx + dx;
-        if (px < 0 || px >= sw) continue;
-        const i = (py * sw + px) * 4;
-        sum += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-        n++;
+    if (!cRuns.length || !mRuns.length) continue;
+    let best = null;
+    for (let ci = 0; ci < cRuns.length; ci++) {
+      const [c0, c1] = cRuns[ci], cLen = c1 - c0 + 1;
+      for (let mi = 0; mi < mRuns.length; mi++) {
+        const [m0, m1] = mRuns[mi];
+        if (m0 <= c1 + 24) continue;
+        const mLen = m1 - m0 + 1;
+        const span = m0 - c1 - 1;
+        const minLen = Math.max(2, Math.min(cLen, mLen));
+        const maxLen = Math.max(cLen, mLen);
+        if (span < minLen * 8 || span > maxLen * 32) continue;
+        const ratioErr = Math.abs(span / ((cLen + mLen) * 0.5) - 18.0);
+        const score = m1 * 4 - ratioErr * 25;
+        if (!best || score > best.score) best = { y, xL: c1 + 1, xR: m0 - 1, score };
       }
     }
-    const l = n ? (sum / n) : 0;
-    lumas[bIdx] = l;
-    if (l < lo) lo = l;
-    if (l > hi) hi = l;
+    if (best) rowPairs.push(best);
   }
-  if (hi - lo < 42) return null;
-  const thr = (hi + lo) * 0.5;
-  let bits18 = 0;
-  for (let bIdx = 0; bIdx < 18; bIdx++) {
-    bits18 = (bits18 << 1) | (lumas[bIdx] >= thr ? 1 : 0);
-  }
-  const t10 = (bits18 >>> 4) & 0x3FFF;
-  const chk = bits18 & 0xF;
-  const exp = ((t10 ^ (t10 >> 4) ^ (t10 >> 8) ^ (t10 >> 12)) ^ 0x5) & 0xF;
-  if (chk !== exp) return null;
+  if (!rowPairs.length) return null;
 
-  const now10 = Math.floor(Date.now() / 10) & 0x3FFF;
-  const deltaMs = ((now10 - t10 + 0x4000) & 0x3FFF) * 10;
-  if (deltaMs < 50 || deltaMs > 60000) return null;
-  return deltaMs;
+  const bands = [];
+  for (const rp of rowPairs) {
+    let placed = false;
+    for (const b of bands) {
+      const last = b[b.length - 1];
+      if (rp.y <= last.y + 3 && Math.abs(rp.xL - last.xL) <= 6 && Math.abs(rp.xR - last.xR) <= 6) {
+        b.push(rp);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) bands.push([rp]);
+  }
+  bands.sort((a, b) => (b.length - a.length) || (b[b.length >> 1].xR - a[a.length >> 1].xR));
+
+  const now10 = Math.floor(refWallMs / 10) & 0x3FFF;
+  const tryDecode = (midY, xL, xR) => {
+    if (xR - xL < 24) return null;
+    const lumas = new Float32Array(18);
+    let lo = 255, hi = 0;
+    for (let bIdx = 0; bIdx < 18; bIdx++) {
+      const bx = Math.round(xL + ((bIdx + 0.5) / 18) * (xR - xL));
+      let sum = 0, n = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const py = midY + dy;
+        if (py < 0 || py >= sh) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const px = bx + dx;
+          if (px < 0 || px >= sw) continue;
+          const i = (py * sw + px) * 4;
+          sum += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+          n++;
+        }
+      }
+      const l = n ? (sum / n) : 0;
+      lumas[bIdx] = l;
+      if (l < lo) lo = l;
+      if (l > hi) hi = l;
+    }
+    if (hi - lo < 34) return null;
+    for (const alpha of [0.50, 0.45, 0.55]) {
+      const thr = lo + (hi - lo) * alpha;
+      let bits18 = 0;
+      for (let bIdx = 0; bIdx < 18; bIdx++) bits18 = (bits18 << 1) | (lumas[bIdx] >= thr ? 1 : 0);
+      const t10 = (bits18 >>> 4) & 0x3FFF;
+      const chk = bits18 & 0xF;
+      const exp = ((t10 ^ (t10 >> 4) ^ (t10 >> 8) ^ (t10 >> 12)) ^ 0x5) & 0xF;
+      if (chk === exp) {
+        const deltaMs = ((now10 - t10 + 0x4000) & 0x3FFF) * 10;
+        if (deltaMs >= 20 && deltaMs <= 60000) return deltaMs;
+      }
+    }
+    return null;
+  };
+
+  for (const band of bands) {
+    const mid = band[band.length >> 1];
+    const xsL = band.map(p => p.xL).sort((a, b) => a - b);
+    const xsR = band.map(p => p.xR).sort((a, b) => a - b);
+    const ms = tryDecode(mid.y, xsL[xsL.length >> 1], xsR[xsR.length >> 1]);
+    if (ms !== null) return ms;
+    for (const rp of band) {
+      const ms2 = tryDecode(rp.y, rp.xL, rp.xR);
+      if (ms2 !== null) return ms2;
+    }
+  }
+  return null;
 }
 
 let lastRxBufTxt = '';
@@ -5864,7 +5983,7 @@ function clockAndPingLoop() {
   const nowMs = Date.now();
   const rxSrc = getActiveRxSource();
   const rxPopped = document.body.classList.contains('rx-popped-out');
-  const wantOpt = !!(pingWaiting || (state && state.cfg && state.cfg.latency_overlay));
+  const wantOpt = !!(pingWaiting || ($('f-lat-ovl') && $('f-lat-ovl').checked) || (state && state.cfg && state.cfg.latency_overlay));
   if (wantOpt && (nowMs - optLastScanMs >= 300)) {
     optLastScanMs = nowMs;
     const pill = $('rx-lat-pill');
@@ -5875,8 +5994,10 @@ function clockAndPingLoop() {
         optSamples = [];
       }
     } else if (rxSrc) {
-      const dMs = decodeOpticalLatencyFromSource(rxSrc);
+      const dupRoi = !!(rxSrc.roiData && rxSrc.ts && rxSrc.ts === optLastRoiTs);
+      const dMs = dupRoi ? null : decodeOpticalLatencyFromSource(rxSrc);
       if (dMs !== null) {
+        if (rxSrc.roiData && rxSrc.ts) optLastRoiTs = rxSrc.ts;
         optLastValidMs = nowMs;
         optSamples.push(dMs);
         if (optSamples.length > 5) optSamples.shift();
@@ -6235,6 +6356,7 @@ $('btn-header-log-dir')?.addEventListener('click', async () => {
 });
 
 let txPortPendingUntil = 0;
+let rxPortPendingUntil = 0;
 function syncRfPortSelect(selId, pfx, supported, activePort) {
   const sel = $(selId);
   if (!sel) return;
@@ -6245,7 +6367,9 @@ function syncRfPortSelect(selId, pfx, supported, activePort) {
   }
   if (!supported) {
     sel.value = '1';
-  } else if ((activePort === 1 || activePort === 2) && document.activeElement !== sel && !(selId === 'f-tx-port' && Date.now() < txPortPendingUntil)) {
+  } else if ((activePort === 1 || activePort === 2) && document.activeElement !== sel &&
+             !(selId === 'f-tx-port' && Date.now() < txPortPendingUntil) &&
+             !(selId === 'f-rx-port' && Date.now() < rxPortPendingUntil)) {
     sel.value = String(activePort);
   }
 }
@@ -6259,7 +6383,8 @@ $('f-tx-port')?.addEventListener('change', async () => {
   if (state.mode === 'streaming') scheduleLiveApply();
 });
 $('f-rx-port')?.addEventListener('change', async () => {
-  const p = parseInt($('f-rx-port').value, 10) || 1;
+  const p = parseInt($('f-rx-port').value, 10) === 2 ? 2 : 1;
+  rxPortPendingUntil = Date.now() + 3000;
   await apiPost('/api/config', collectCfg()).catch(() => {});
   await apiPost('/proxy/rx/port', { rf_port: p }).catch(() => {});
 });
@@ -6507,12 +6632,15 @@ async function pollLoop() {
             $('lbl-iqg').textContent = `${ig >= 0 ? '+' : ''}${ig.toFixed(1)} dB${clips > 0 ? ' · ' + clips + ' clips' : ''}`;
             $('lbl-iqg').style.color = clips > 0 ? 'var(--accent)' : '';
           }
-          if (t.freq_mhz != null && isFinite(fmNum) && Date.now() > freqDirtyUntil) {
+          if (t.on_air && t.freq_mhz != null && isFinite(fmNum) && Date.now() > freqDirtyUntil) {
             if (document.activeElement !== $('f-tx-freq')) {
               $('f-tx-freq').value = fmNum.toFixed(3);
             }
             document.querySelectorAll('.freq-btn').forEach(b => {
               b.classList.toggle('active', Math.abs(parseFloat(b.dataset.freq) - fmNum) < 0.05);
+            });
+            document.querySelectorAll('#tx-preset-bar .preset-chip').forEach(c => {
+              c.classList.toggle('active', Math.abs(parseFloat(c.dataset.freq) - fmNum) < 0.05);
             });
             $('lbl-tx-freq').textContent = `${fmNum.toFixed(3)} MHz`;
             syncCalTargetFromFreq(fmNum);
@@ -6563,7 +6691,8 @@ async function pollLoop() {
             if (r.bw_mhz && Number(r.bw_mhz) >= 0.2 && Number(r.bw_mhz) <= 16) rxLastDvbtBwMhz = Number(r.bw_mhz);
             if (Math.abs(rxFreqMhzNow - lastRxTunedMhz) > 0.02) renderRxPresetPills(rxFreqMhzNow);
             const modTag = (r.ts_locked && r.decoder && r.decoder.modulation) ? ` ${r.decoder.modulation}` : '';
-            const bwDisp = `${Number(rxLastDvbtBwMhz.toFixed(1))}M${r.bw_auto ? ' Auto' : ''}`;
+            const bwFmt = rxLastDvbtBwMhz < 0.95 ? `${Math.round(rxLastDvbtBwMhz * 1000)}k` : `${Number(rxLastDvbtBwMhz.toFixed(1))}M`;
+            const bwDisp = `${bwFmt}${r.bw_auto ? ' Auto' : ''}`;
             if ($('lbl-rx-tuned')) $('lbl-rx-tuned').textContent = `${rxFreqMhzNow.toFixed(2)} MHz · ${bwDisp}${modTag}`;
           } else if (isNtscRx && !IS_RX_POPOUT) {
             const nt = r.ntsc || {};
@@ -6644,7 +6773,8 @@ async function pollLoop() {
                     rxLastFrameSeen = curF;
                     rxStallTicks = 0;
                   } else if (curF === rxLastFrameSeen) {
-                    if (++rxStallTicks >= 7) { rxStallTicks = 0; startRxMonitor(); }
+                    const limit = (curF === 0) ? 4 : 7;
+                    if (++rxStallTicks >= limit) { rxStallTicks = 0; startRxMonitor(); }
                   } else {
                     rxLastFrameSeen = curF;
                     rxStallTicks = 0;

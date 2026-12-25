@@ -173,6 +173,7 @@ module dvbt_rx_axi #(
     reg        reg_t2_rx_en;
     reg [2:0]  reg_t2_gi_sel;
     reg        reg_t2_hw_fec_en;
+    reg [1:0]  reg_nb_div;
     reg [15:0] reg_fft_cfg;
     // Dedicated HW-FEC DVB-T2 RX configuration & telemetry (s_axi_aclk domain)
     reg [29:0] reg_t2_rx_cfg;
@@ -193,7 +194,7 @@ module dvbt_rx_axi #(
     wire [31:0] w_t2_ts_pkts;
 
     // CDC Control Shadow Registers (s_axi_aclk -> iq_clk req/ack handshake)
-    reg [20:0] cdc_ctrl_shadow;
+    reg [22:0] cdc_ctrl_shadow;
     reg [15:0] cdc_fft_shadow;
     reg        cdc_fft_pulse_shadow;
     reg        cdc_ctrl_req_tog;
@@ -288,11 +289,12 @@ module dvbt_rx_axi #(
             reg_t2_rx_en         <= 1'b0;       // Default DVB-T RX (1 = DVB-T2 2K FFT streamer)
             reg_t2_gi_sel        <= 3'd0;       // Default T2 GI 1/32
             reg_t2_hw_fec_en     <= 1'b0;
+            reg_nb_div           <= 2'd0;       // Default 1x (narrowband HB bypassed)
             reg_fft_cfg          <= 16'h0AAB;   // FWD=1, SCALE_SCH=12'h555 (/64)
             reg_t2_rx_cfg        <= 30'd0;
             reg_t2_l1_addr       <= 12'd0;
 
-            cdc_ctrl_shadow      <= 21'd0;
+            cdc_ctrl_shadow      <= 23'd0;
             cdc_fft_shadow       <= 16'h0AAB;
             cdc_fft_pulse_shadow <= 1'b0;
             cdc_ctrl_req_tog     <= 1'b0;
@@ -330,7 +332,7 @@ module dvbt_rx_axi #(
 
             // Launch coalesced control shadow transfer when previous req has been acked
             if ((cdc_ctrl_req_tog == cdc_ctrl_ack_s2) && cdc_ctrl_dirty) begin
-                cdc_ctrl_shadow      <= {reg_t2_hw_fec_en, reg_t2_gi_sel, reg_t2_rx_en, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
+                cdc_ctrl_shadow      <= {reg_nb_div, reg_t2_hw_fec_en, reg_t2_gi_sel, reg_t2_rx_en, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
                                          reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
                 cdc_fft_shadow       <= reg_fft_cfg;
                 cdc_fft_pulse_shadow <= cdc_fft_dirty;
@@ -404,6 +406,7 @@ module dvbt_rx_axi #(
                             reg_t2_rx_en     <= wr_data_eff[16];
                             reg_t2_gi_sel    <= wr_data_eff[19:17];
                             reg_t2_hw_fec_en <= (ENABLE_T2_HWFEC != 0) ? wr_data_eff[20] : 1'b0;
+                            reg_nb_div       <= wr_data_eff[22:21];
                             cdc_ctrl_dirty   <= 1'b1;
                         end
                     end
@@ -441,7 +444,7 @@ module dvbt_rx_axi #(
                 s_axi_rvalid  <= 1'b1;
                 s_axi_rresp   <= 2'b00;
                 case (s_axi_araddr[6:2])
-                    5'h00: s_axi_rdata <= {11'd0, reg_t2_hw_fec_en, reg_t2_gi_sel, reg_t2_rx_en, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23,
+                    5'h00: s_axi_rdata <= {9'd0, reg_nb_div, reg_t2_hw_fec_en, reg_t2_gi_sel, reg_t2_rx_en, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23,
                                           reg_hw_fec_en, reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
                     5'h01: s_axi_rdata <= CORE_MAGIC;
                     5'h02: s_axi_rdata <= {5'd0, axi_stat_snap};
@@ -491,7 +494,7 @@ module dvbt_rx_axi #(
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq1;
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq2;
 
-    reg [20:0] iq_ctrl;
+    reg [22:0] iq_ctrl;
     reg [15:0] iq_fft_cfg;
 
     wire       iq_enable        = iq_ctrl[0];
@@ -508,6 +511,7 @@ module dvbt_rx_axi #(
     wire       iq_t2_rx_en      = iq_ctrl[16];
     wire [2:0] iq_t2_gi_sel     = iq_ctrl[19:17];
     wire       iq_t2_hw_fec_en  = iq_ctrl[20];
+    wire [1:0] iq_nb_div        = iq_ctrl[22:21];
 
     // Cleanly pulse xfft aresetn for 4 iq_clk cycles whenever switching between DVB-T and DVB-T2
     // so partial symbols from gi_sync or t2f never shift xfft's 2048-sample frame boundary.
@@ -586,6 +590,7 @@ module dvbt_rx_axi #(
         .enable            (iq_enable),
         .gi_sel            (iq_gi_sel),
         .decim3_en         (iq_decim3),
+        .nb_div            (iq_nb_div),
         .sp_smooth         (iq_sp_smooth),
         .hw_fec_en         (iq_hw_fec_en),
         .fec_code          (iq_fec_code),
@@ -674,7 +679,7 @@ module dvbt_rx_axi #(
 
             dvbt_async_fifo #(
                 .W         (32),
-                .AW        (9),
+                .AW        (10), // 1,024 words (1.0 RAMB36): absorbs ~115 us P2 eq stall at 8 MHz GI 1/32 & 1/128
                 .BLOCK_RAM (1)
             ) u_t2_rx_in_fifo (
                 .wclk    (iq_clk),
@@ -797,7 +802,7 @@ module dvbt_rx_axi #(
             cdc_ctrl_req_iq1      <= 1'b0;
             cdc_ctrl_req_iq2      <= 1'b0;
             cdc_ctrl_ack_iq       <= 1'b0;
-            iq_ctrl               <= 21'd0;
+            iq_ctrl               <= 23'd0;
             iq_fft_cfg            <= 16'h0AAB;
             m_axis_fft_cfg_tvalid <= 1'b1; // send initial config on reset release
             m_axis_fft_cfg_tdata  <= 16'h0AAB;

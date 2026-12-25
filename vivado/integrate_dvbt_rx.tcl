@@ -27,6 +27,7 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
     set t2_hwfec [expr {$t2_repeater || ([info exists ::env(DVBT2_HWFEC)] && $::env(DVBT2_HWFEC) eq "1")}]
     # 1. Add Verilog RTL sources + Verilog header (.vh) files
     set rx_files [list \
+        "${dvbt_rtl_dir}/nb_decim_hb.v" \
         "${dvbt_rtl_dir}/decim3_fir.v" \
         "${dvbt_rtl_dir}/dvbt2_p1_sync.v" \
         "${dvbt_rtl_dir}/dvbt_rx_axi.v" \

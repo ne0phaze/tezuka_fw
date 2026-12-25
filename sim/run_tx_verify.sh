@@ -5,16 +5,16 @@
 set -uo pipefail
 R="$(cd "$(dirname "$0")/.." && pwd)"; T="${TMPDIR:-/tmp}/tx_verify"; mkdir -p "$T"; cd "$R"
 V="verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style -Irtl -CFLAGS -O2 -CFLAGS -I$R/sw"
-TX="rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v"
+TX="rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/nb_interp_hb.v"
 fail=0; ok() { echo "PASS  $1"; }; bad() { echo "FAIL  $1"; fail=1; }
 
 verilator --lint-only -Wall -Irtl $TX && ok "lint TX (HW FEC on)" || bad "lint TX (HW FEC on)"
 verilator --lint-only -Wall -Irtl -GENABLE_HW_FEC=0 $TX && ok "lint TX (HW FEC off)" || bad "lint TX (HW FEC off)"
-verilator --lint-only -Wall -Irtl rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v \
-  rtl/sym_deinterleaver.v rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v \
-  rtl/dvbt_rx_rs204.v && ok "lint RX" || bad "lint RX"
+verilator --lint-only -Wall -Irtl rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/dvbt2_p1_sync.v rtl/nb_decim_hb.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v \
+  rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v \
+  rtl/dvbt_rx_rs204.v rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v && ok "lint RX" || bad "lint RX"
 
-$V --Mdir "$T/core" --top-module dvbt_tx_core rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v \
+$V --Mdir "$T/core" --top-module dvbt_tx_core rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/nb_interp_hb.v \
   "$R/sim/tb_tx_core.cpp" -o tb >/dev/null || bad "build tb_tx_core"
 $V --Mdir "$T/fec" --top-module dvbt_tx_fec rtl/dvbt_tx_fec.v "$R/sim/tb_dvbt_tx_fec.cpp" -o tb >/dev/null || bad "build tb_dvbt_tx_fec"
 "$T/fec/tb" > "$T/fec.log" 2>&1 && ok "tb_dvbt_tx_fec (HW TX FEC bit-exact)" || { bad "tb_dvbt_tx_fec"; tail -3 "$T/fec.log"; }

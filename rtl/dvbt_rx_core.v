@@ -30,6 +30,7 @@ module dvbt_rx_core #(
     input  wire        enable,       // 0 = raw IQ bypass, 1 = DVB-T RX
     input  wire [1:0]  gi_sel,       // 00=1/32, 01=1/16, 10=1/8, 11=1/4
     input  wire        decim3_en,    // 0 = 1x (6 MHz @ 6.857M), 1 = 3x FIR (2 MHz @ 2.286M)
+    input  wire [1:0]  nb_div,       // 0=1x, 1=2x, 2=4x, 3=8x HB decimator ahead of decim3_fir
     input  wire [1:0]  sp_smooth,    // pilot channel-estimate smoothing: 0=off, 1/2/3 = 3/5/7 taps
     input  wire        hw_fec_en,    // 0 = soft-bit DMA, 1 = HW FEC 188B MPEG-TS DMA
     input  wire [2:0]  fec_code,     // 0..4 = Rate 1/2, 2/3, 3/4, 5/6, 7/8
@@ -95,6 +96,23 @@ module dvbt_rx_core #(
 
     wire        core_rst_n = rst_n & enable;
 
+    // Optional narrowband 2x/4x/8x Half-Band decimator (0 BRAM, 6 DSP) ahead of 3x FIR
+    wire               nb_out_valid;
+    wire signed [15:0] nb_out_i;
+    wire signed [15:0] nb_out_q;
+
+    nb_decim_hb u_nb_decim_hb (
+        .clk       (clk),
+        .rst_n     (core_rst_n),
+        .nb_div    (nb_div),
+        .in_valid  (in_valid),
+        .in_i      (in_i),
+        .in_q      (in_q),
+        .out_valid (nb_out_valid),
+        .out_i     (nb_out_i),
+        .out_q     (nb_out_q)
+    );
+
     // Optional inline 41-tap symmetric 3x FIR decimator (6.857 -> 2.286 MSPS)
     wire        gi_in_valid;
     wire signed [15:0] gi_in_i;
@@ -104,9 +122,9 @@ module dvbt_rx_core #(
         .clk       (clk),
         .rst_n     (core_rst_n),
         .decim3_en (decim3_en),
-        .in_valid  (in_valid),
-        .in_i      (in_i),
-        .in_q      (in_q),
+        .in_valid  (nb_out_valid),
+        .in_i      (nb_out_i),
+        .in_q      (nb_out_q),
         .out_valid (gi_in_valid),
         .out_i     (gi_in_i),
         .out_q     (gi_in_q)
@@ -243,15 +261,27 @@ module dvbt_rx_core #(
     reg        t2_rd_p1_hdr;
     reg [31:0] t2_rd_p1_hdr_word;
 
+    wire        peq_fft_wr_en;
+    wire [11:0] peq_fft_wr_addr;
+    wire [31:0] peq_fft_wr_data;
+    wire [11:0] peq_fft_rd_addr;
+
     wire [10:0] t2_rd_bin = (t2_rd_k + 11'd172) ^ 11'd1024;
     wire        t2_fft_wr_done = t2_rx_en && s_axis_fft_tvalid && (s_axis_fft_tlast || (t2_wr_cnt == 11'd2047));
     wire        t2_rd_done     = t2_rd_active && (t2_rd_k == 11'd1705);
 
+    // Single shared 4096x32 FFT output BRAM (-4 RAMB36): DVB-T pilot_eq (t2_rx_en=0) & DVB-T2 (t2_rx_en=1)
+    wire        shared_fft_wr_en   = t2_rx_en ? (core_rst_n && s_axis_fft_tvalid) : peq_fft_wr_en;
+    wire [11:0] shared_fft_wr_addr = t2_rx_en ? {t2_wr_bank, t2_wr_bin}           : peq_fft_wr_addr;
+    wire [31:0] shared_fft_wr_data = t2_rx_en ? s_axis_fft_tdata                  : peq_fft_wr_data;
+    wire [11:0] shared_fft_rd_addr = t2_rx_en ? {t2_rd_bank, t2_rd_bin}           : peq_fft_rd_addr;
+    wire        shared_fft_rd_en   = t2_rx_en ? (core_rst_n && t2_rd_active && (t2_rd_k < 11'd1705)) : 1'b1;
+
     always @(posedge clk) begin
-        if (core_rst_n && t2_rx_en && s_axis_fft_tvalid)
-            t2_fft_mem[{t2_wr_bank, t2_wr_bin}] <= s_axis_fft_tdata;
-        if (core_rst_n && t2_rx_en && t2_rd_active && (t2_rd_k < 11'd1705))
-            t2_mem_rd_data <= t2_fft_mem[{t2_rd_bank, t2_rd_bin}];
+        if (shared_fft_wr_en)
+            t2_fft_mem[shared_fft_wr_addr] <= shared_fft_wr_data;
+        if (shared_fft_rd_en)
+            t2_mem_rd_data <= t2_fft_mem[shared_fft_rd_addr];
     end
 
     always @(posedge clk) begin
@@ -466,7 +496,8 @@ module dvbt_rx_core #(
             /* verilator lint_on UNUSEDSIGNAL */
 
             pilot_eq #(
-                .FFT_IN_BITREV (FFT_IN_BITREV)
+                .FFT_IN_BITREV   (FFT_IN_BITREV),
+                .USE_EXT_FFT_MEM (1)
             ) u_pilot_eq (
                 .clk           (clk),
                 .rst_n         (core_rst_n & ~t2_rx_en),
@@ -495,7 +526,12 @@ module dvbt_rx_core #(
                 .tps_bits      (tps_bits),
                 .tps_weak      (tps_weak),
                 .tps_count     (tps_count),
-                .cp_wrap_step  (eq_cp_wrap_step)
+                .cp_wrap_step  (eq_cp_wrap_step),
+                .ext_fft_wr_en   (peq_fft_wr_en),
+                .ext_fft_wr_addr (peq_fft_wr_addr),
+                .ext_fft_wr_data (peq_fft_wr_data),
+                .ext_fft_rd_addr (peq_fft_rd_addr),
+                .ext_fft_rd_data (t2_mem_rd_data)
             );
 
             sym_deinterleaver #(
@@ -520,6 +556,10 @@ module dvbt_rx_core #(
             /* verilator lint_off UNUSEDSIGNAL */
             wire unused_demod_cfg = (^sp_smooth) ^ (^constel);
             /* verilator lint_on UNUSEDSIGNAL */
+            assign peq_fft_wr_en   = 1'b0;
+            assign peq_fft_wr_addr = 12'd0;
+            assign peq_fft_wr_data = 32'd0;
+            assign peq_fft_rd_addr = 12'd0;
             assign soft_out_valid  = 1'b0;
             assign soft_out_i      = 16'd0;
             assign soft_out_q      = 16'd0;

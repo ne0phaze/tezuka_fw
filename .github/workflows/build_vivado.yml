@@ -32,13 +32,28 @@ on:
         required: false
         default: false
         type: boolean
+      unified_t2:
+        description: 'Build Unified 100% HW-FEC DVB-T + DVB-T2 Core (sets DVBT_T2_UNIFIED=1 & DISABLE_MAIA=1)'
+        required: false
+        default: false
+        type: boolean
+      inspect_logs:
+        description: 'Skip build and print tail of last Vivado/timing/utilization logs from runner cache'
+        required: false
+        default: false
+        type: boolean
+      publish_cached:
+        description: 'Skip build and package/publish cached libre.sdk/system_top.xsa to vivado-staging release'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: build-vivado
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   vivado-build:
@@ -50,7 +65,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          MAIA_DIR="${MAIA_DIR:-${HOME}/maia-sdr-ci}"
+          if [ -d /runner-work ] && [ -w /runner-work ]; then
+            MAIA_DIR="/runner-work/maia-sdr"
+          else
+            MAIA_DIR="${HOME}/maia-sdr-ci"
+          fi
           echo "MAIA_DIR=${MAIA_DIR}" >> "$GITHUB_ENV"
 
           if [ "${{ inputs.clean_maia }}" = "true" ] && [ -d "${MAIA_DIR}" ]; then
@@ -66,12 +85,9 @@ jobs:
           git -C "${MAIA_DIR}" submodule update --init --recursive --quiet
 
           python3 -m pip install --no-deps -e "${MAIA_DIR}/maia-hdl"
-          if [ -n "${VIVADO_BIN:-}" ] && [ -d "${VIVADO_BIN}" ]; then
-            echo "${VIVADO_BIN}" >> "$GITHUB_PATH"
-            export PATH="${VIVADO_BIN}:$PATH"
-          elif [ -d "/tools/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" ]; then
-            echo "/tools/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" >> "$GITHUB_PATH"
-            export PATH="/tools/Xilinx/Vivado/${{ inputs.vivado_version }}/bin:$PATH"
+          if [ -d "/runner-work/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" ]; then
+            echo "/runner-work/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" >> "$GITHUB_PATH"
+            export PATH="/runner-work/Xilinx/Vivado/${{ inputs.vivado_version }}/bin:$PATH"
           elif [ -d "/opt/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" ]; then
             echo "/opt/Xilinx/Vivado/${{ inputs.vivado_version }}/bin" >> "$GITHUB_PATH"
             export PATH="/opt/Xilinx/Vivado/${{ inputs.vivado_version }}/bin:$PATH"
@@ -79,14 +95,108 @@ jobs:
           which vivado bootgen python3
           vivado -version | head -n 2
 
+      - name: Inspect cached Vivado logs (inspect_logs=true)
+        if: inputs.inspect_logs == true
+        shell: bash
+        run: |
+          PROJ="${MAIA_DIR}/maia-hdl/projects/tezuka"
+          echo "=== ERRORS in libre_vivado.log ==="
+          grep -nE "^ERROR:|CRITICAL WARNING:|Timing constraints are not met|WNS|TNS|WHS" "${PROJ}/libre_vivado.log" 2>/dev/null | tail -n 60 || true
+          echo "=== TAIL libre_vivado.log ==="
+          tail -n 60 "${PROJ}/libre_vivado.log" 2>/dev/null || true
+          echo "=== timing_impl.log (WNS & worst failing paths) ==="
+          grep -n -A 18 "Design Timing Summary" "${PROJ}/timing_impl.log" 2>/dev/null | head -n 30 || true
+          grep -n -A 35 "VIOLATED" "${PROJ}/timing_impl.log" 2>/dev/null | head -n 120 || true
+          echo "=== utilization_placed.rpt ==="
+          PLACED="$(find "${PROJ}/libre.runs/impl_1" -maxdepth 1 -name '*utilization_placed.rpt' 2>/dev/null | head -n 1 || true)"
+          [ -n "${PLACED}" ] && grep -E "Slice LUTs|Slice Registers|Block RAM Tile|DSPs" "${PLACED}" | head -n 20 || true
+          echo "=== impl_1/runme.log tail ==="
+          tail -n 50 "${PROJ}/libre.runs/impl_1/runme.log" 2>/dev/null || true
+
+      - name: Package & publish cached bitstream (publish_cached=true)
+        if: inputs.publish_cached == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
+          PUB_BOARD: ${{ inputs.board == 'plutoskyr2' && 'plutoskyr2' || 'libre' }}
+        run: |
+          set -euo pipefail
+          PROJ="${MAIA_DIR}/maia-hdl/projects/tezuka"
+          OUT_DIR="build/bitstream"
+          mkdir -p "${OUT_DIR}"
+          XSA="${PROJ}/${PUB_BOARD}.sdk/system_top.xsa"
+          test -f "${XSA}"
+          python3 - "${XSA}" "${OUT_DIR}" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              open(sys.argv[2] + "/system_top.bit", "wb").write(z.read("system_top.bit"))
+          PY
+          echo "img : {system_top.bit}" > "${OUT_DIR}/system.bif"
+          ( cd "${OUT_DIR}" && rm -f system_top.bit.bin && bootgen -image system.bif -arch zynq -process_bitstream bin -w >/dev/null )
+          SFX=""
+          [ "${PUB_BOARD}" = "plutoskyr2" ] && SFX="_plutoskyr2"
+          BIN_OUT="${OUT_DIR}/system_top${SFX}.bin"
+          UTIL_OUT="${OUT_DIR}/fpga_util${SFX}.json"
+          TIM_OUT="${OUT_DIR}/timing_impl${SFX}.log"
+          mv -f "${OUT_DIR}/system_top.bit.bin" "${BIN_OUT}"
+          cp -f "${PROJ}/timing_impl.log" "${TIM_OUT}" 2>/dev/null || true
+          PLACED_RPT="$(find "${PROJ}/${PUB_BOARD}.runs/impl_1" -maxdepth 1 -name '*utilization_placed.rpt' | head -n 1 || true)"
+          ROUTED_DCP="$(find "${PROJ}/${PUB_BOARD}.runs/impl_1" -maxdepth 1 -name '*_routed.dcp' | head -n 1 || true)"
+          if [ -n "${PLACED_RPT}" ] && [ -f "${PLACED_RPT}" ]; then
+            if [ -n "${ROUTED_DCP}" ] && [ -f "${ROUTED_DCP}" ]; then
+              vivado -mode batch -nojournal -nolog -source scripts/fpga_util_hier.tcl -tclargs "${ROUTED_DCP}" "${OUT_DIR}/hier_util.rpt" || true
+            fi
+            if [ -f "${OUT_DIR}/hier_util.rpt" ]; then
+              python3 scripts/fpga_util_json.py "${PLACED_RPT}" "${BIN_OUT}" "${UTIL_OUT}" --hier "${OUT_DIR}/hier_util.rpt"
+            else
+              python3 scripts/fpga_util_json.py "${PLACED_RPT}" "${BIN_OUT}" "${UTIL_OUT}"
+            fi
+          fi
+          sha256sum "${BIN_OUT}"
+          grep -n -A 8 "Design Timing Summary" "${TIM_OUT}" 2>/dev/null || true
+          python3 - "${BIN_OUT}" "${UTIL_OUT}" "${TIM_OUT}" <<'PY'
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["GH_REPO"]
+          tag = "vivado-staging"
+          hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+          def api(method, url, data=None, ctype="application/json"):
+              h = dict(hdrs)
+              if data is not None: h["Content-Type"] = ctype
+              req = urllib.request.Request(url, data=data, headers=h, method=method)
+              with urllib.request.urlopen(req) as r:
+                  body = r.read()
+                  return json.loads(body.decode()) if body else {}
+          try:
+              rel = api("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
+          except urllib.error.HTTPError as e:
+              if e.code != 404: raise
+              rel = api("POST", f"https://api.github.com/repos/{repo}/releases",
+                        json.dumps({"tag_name": tag, "name": tag, "prerelease": True,
+                                    "body": "Rolling Vivado self-hosted runner build artifacts"}).encode())
+          upload_base = rel["upload_url"].split("{")[0]
+          existing = {a["name"]: a["id"] for a in rel.get("assets", [])}
+          for path in sys.argv[1:]:
+              if not os.path.isfile(path): continue
+              name = os.path.basename(path)
+              if name in existing:
+                  api("DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{existing[name]}")
+              raw = open(path, "rb").read()
+              api("POST", f"{upload_base}?name={urllib.parse.quote(name)}", raw, "application/octet-stream")
+              print(f"Uploaded {name} ({len(raw)} bytes) to {tag}")
+          PY
+
       - name: Build LibreSDR FPGA bitstream
-        if: inputs.board == 'libre' || inputs.board == 'both'
+        if: inputs.inspect_logs != true && inputs.publish_cached != true && (inputs.board == 'libre' || inputs.board == 'both')
         shell: bash
         env:
           BOARD: libre
           REQUIRED_VIVADO_VERSION: ${{ inputs.vivado_version }}
           MAIA_REF: ${{ inputs.maia_ref }}
-          DISABLE_MAIA: ${{ inputs.disable_maia && '1' || '0' }}
+          DISABLE_MAIA: ${{ (inputs.disable_maia || inputs.unified_t2) && '1' || '0' }}
+          DVBT_T2_UNIFIED: ${{ inputs.unified_t2 && '1' || '0' }}
         run: |
           set -euo pipefail
           [ -f /lib/x86_64-linux-gnu/libudev.so.1 ] && export LD_PRELOAD="/lib/x86_64-linux-gnu/libudev.so.1${LD_PRELOAD:+:$LD_PRELOAD}"
@@ -113,8 +223,64 @@ jobs:
             [ -f "${OUT_DIR}/fpga_util.json" ] && cat "${OUT_DIR}/fpga_util.json"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Dump Vivado failure diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          PROJ="${MAIA_DIR}/maia-hdl/projects/tezuka"
+          echo "=== ERRORS in ${PROJ}/libre_vivado.log ==="
+          grep -nE "^ERROR:|CRITICAL WARNING:|Timing constraints are not met|WNS|TNS|WHS" "${PROJ}/libre_vivado.log" 2>/dev/null | tail -n 60 || true
+          echo "=== TAIL libre_vivado.log ==="
+          tail -n 60 "${PROJ}/libre_vivado.log" 2>/dev/null || true
+          echo "=== timing_impl.log (WNS & worst failing paths) ==="
+          grep -n -A 18 "Design Timing Summary" "${PROJ}/timing_impl.log" 2>/dev/null | head -n 30 || true
+          grep -n -A 35 "VIOLATED" "${PROJ}/timing_impl.log" 2>/dev/null | head -n 120 || true
+          echo "=== impl_1/runme.log tail ==="
+          tail -n 50 "${PROJ}/libre.runs/impl_1/runme.log" 2>/dev/null || true
+
+      - name: Publish LibreSDR bitstream to vivado-staging release
+        if: inputs.inspect_logs != true && inputs.publish_cached != true && (inputs.board == 'libre' || inputs.board == 'both')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - build/bitstream/system_top.bin build/bitstream/fpga_util.json build/bitstream/timing_impl.log <<'PY'
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["GH_REPO"]
+          tag = "vivado-staging"
+          hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+          def api(method, url, data=None, ctype="application/json"):
+              h = dict(hdrs)
+              if data is not None: h["Content-Type"] = ctype
+              req = urllib.request.Request(url, data=data, headers=h, method=method)
+              with urllib.request.urlopen(req) as r:
+                  body = r.read()
+                  return json.loads(body.decode()) if body else {}
+          try:
+              rel = api("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
+          except urllib.error.HTTPError as e:
+              if e.code != 404: raise
+              rel = api("POST", f"https://api.github.com/repos/{repo}/releases",
+                        json.dumps({"tag_name": tag, "name": tag, "prerelease": True,
+                                    "body": "Rolling Vivado self-hosted runner build artifacts"}).encode())
+          upload_base = rel["upload_url"].split("{")[0]
+          existing = {a["name"]: a["id"] for a in rel.get("assets", [])}
+          for path in sys.argv[1:]:
+              if not os.path.isfile(path): continue
+              name = os.path.basename(path)
+              if name in existing:
+                  api("DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{existing[name]}")
+              raw = open(path, "rb").read()
+              api("POST", f"{upload_base}?name={urllib.parse.quote(name)}", raw, "application/octet-stream")
+              print(f"Uploaded {name} ({len(raw)} bytes) to {tag}")
+          PY
+
       - name: Upload LibreSDR bitstream artifact
-        if: inputs.board == 'libre' || inputs.board == 'both'
+        if: inputs.inspect_logs != true && inputs.publish_cached != true && (inputs.board == 'libre' || inputs.board == 'both')
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: bitstream-libre
@@ -125,13 +291,14 @@ jobs:
             build/bitstream/timing_impl.log
 
       - name: Build PlutoSky R2 FPGA bitstream
-        if: inputs.board == 'plutoskyr2' || inputs.board == 'both'
+        if: inputs.inspect_logs != true && inputs.publish_cached != true && (inputs.board == 'plutoskyr2' || inputs.board == 'both')
         shell: bash
         env:
           BOARD: plutoskyr2
           REQUIRED_VIVADO_VERSION: ${{ inputs.vivado_version }}
           MAIA_REF: ${{ inputs.maia_ref }}
-          DISABLE_MAIA: ${{ inputs.disable_maia && '1' || '0' }}
+          DISABLE_MAIA: ${{ (inputs.disable_maia || inputs.unified_t2) && '1' || '0' }}
+          DVBT_T2_UNIFIED: ${{ inputs.unified_t2 && '1' || '0' }}
         run: |
           set -euo pipefail
           [ -f /lib/x86_64-linux-gnu/libudev.so.1 ] && export LD_PRELOAD="/lib/x86_64-linux-gnu/libudev.so.1${LD_PRELOAD:+:$LD_PRELOAD}"
@@ -158,8 +325,51 @@ jobs:
             [ -f "${OUT_DIR}/fpga_util_plutoskyr2.json" ] && cat "${OUT_DIR}/fpga_util_plutoskyr2.json"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Publish PlutoSky R2 bitstream to vivado-staging release
+        if: inputs.inspect_logs != true && inputs.publish_cached != true && (inputs.board == 'plutoskyr2' || inputs.board == 'both')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cp -f build/bitstream-plutoskyr2/system_top.bin build/bitstream-plutoskyr2/system_top_plutoskyr2.bin
+          cp -f build/bitstream-plutoskyr2/timing_impl.log build/bitstream-plutoskyr2/timing_impl_plutoskyr2.log 2>/dev/null || true
+          python3 - build/bitstream-plutoskyr2/system_top_plutoskyr2.bin build/bitstream-plutoskyr2/fpga_util_plutoskyr2.json build/bitstream-plutoskyr2/timing_impl_plutoskyr2.log <<'PY'
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["GH_REPO"]
+          tag = "vivado-staging"
+          hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+          def api(method, url, data=None, ctype="application/json"):
+              h = dict(hdrs)
+              if data is not None: h["Content-Type"] = ctype
+              req = urllib.request.Request(url, data=data, headers=h, method=method)
+              with urllib.request.urlopen(req) as r:
+                  body = r.read()
+                  return json.loads(body.decode()) if body else {}
+          try:
+              rel = api("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
+          except urllib.error.HTTPError as e:
+              if e.code != 404: raise
+              rel = api("POST", f"https://api.github.com/repos/{repo}/releases",
+                        json.dumps({"tag_name": tag, "name": tag, "prerelease": True,
+                                    "body": "Rolling Vivado self-hosted runner build artifacts"}).encode())
+          upload_base = rel["upload_url"].split("{")[0]
+          existing = {a["name"]: a["id"] for a in rel.get("assets", [])}
+          for path in sys.argv[1:]:
+              if not os.path.isfile(path): continue
+              name = os.path.basename(path)
+              if name in existing:
+                  api("DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{existing[name]}")
+              raw = open(path, "rb").read()
+              api("POST", f"{upload_base}?name={urllib.parse.quote(name)}", raw, "application/octet-stream")
+              print(f"Uploaded {name} ({len(raw)} bytes) to {tag}")
+          PY
+
       - name: Upload PlutoSky R2 bitstream artifact
-        if: inputs.board == 'plutoskyr2' || inputs.board == 'both'
+        if: inputs.inspect_logs != true && inputs.publish_cached != true && (inputs.board == 'plutoskyr2' || inputs.board == 'both')
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: bitstream-plutoskyr2

@@ -22,6 +22,37 @@ static inline int ad9361_needs_fir4(long target_fs_hz) {
     return (target_fs_hz > 0L && target_fs_hz < AD9361_NO_FIR_MIN_FS_HZ) ? 1 : 0;
 }
 
+// Pass 2B narrowband hardware 2x/4x/8x Half-Band stage selector (paired with 3x FIR):
+//   nb_div=3 (24x): 250 kHz       -> 6.857143 MSPS (full-duplex!)
+//   nb_div=2 (12x): 333 / 500 kHz -> 4.571M / 6.857143 MSPS (500 kHz full-duplex!)
+//   nb_div=1 ( 6x): 750k / 1.0 MHz-> 5.143M / 6.857143 MSPS (1.0 MHz full-duplex!)
+//   nb_div=0 (3x/1x): >= 1.5 MHz  -> unchanged (2.0 & 6.0 MHz full-duplex!)
+// Returns 0 on legacy bitstreams without CTRL nb_div support (auto-falls back to AD9361 4x FIR).
+static inline int dvbt_nb_div_for_bw(double bw_mhz, int have_nb_hb) {
+    if (!have_nb_hb) return 0;
+    if (bw_mhz <= 0.29) return 3;
+    if (bw_mhz <= 0.56) return 2;
+    if (bw_mhz <= 1.15) return 1;
+    return 0;
+}
+
+static inline int dvbt_bw_is_duplex_nb(double bw_mhz, int have_nb_hb) {
+    if (fabs(bw_mhz - 2.0) < 0.05 || fabs(bw_mhz - 6.0) < 0.05) return 1;
+    if (have_nb_hb) {
+        if (fabs(bw_mhz - 1.0)  < 0.05)  return 1; // 6x  @ 6.857143 MSPS
+        if (fabs(bw_mhz - 0.5)  < 0.025) return 1; // 12x @ 6.857143 MSPS
+        if (fabs(bw_mhz - 0.25) < 0.015) return 1; // 24x @ 6.857143 MSPS
+    }
+    return 0;
+}
+
+static inline long dvbt_bw_target_fs_hz_nb(double bw_mhz, int use_3x, int have_nb_hb) {
+    if (dvbt_bw_is_duplex_nb(bw_mhz, have_nb_hb)) return 6857143L;
+    int nb_div = use_3x ? dvbt_nb_div_for_bw(bw_mhz, have_nb_hb) : 0;
+    double mult = (use_3x ? 3.0 : 1.0) * (double)(1 << nb_div);
+    return (long)(bw_mhz * (8000000.0 / 7.0) * mult + 0.5);
+}
+
 // Analog RF baseband filter width for a DVB-T / DVB-T2 channel:
 //   - >= 1.0 MHz: bw + 0.5 MHz (preserves existing 1..8 MHz behavior)
 //   - <  1.0 MHz: bw + 0.5 MHz, clamped >= 800 kHz (avoids 3rd-order analog

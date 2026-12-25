@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tezuka · DVB-T Receiver v1.15.0</title>
+<title>Tezuka · DVB-T Receiver v1.16.0</title>
 <style>
   :root {
     --bg: oklch(0.165 0.004 80);
@@ -307,7 +307,7 @@
 <header>
   <h1 id="rx-page-title">Tezuka &middot; DVB-T Receiver</h1>
   <div class="badges">
-    <span class="badge" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--accent);border-color:color-mix(in oklab, var(--accent) 45%, transparent);" title="Tezuka DVB-T Firmware Version">v1.15.0</span>
+    <span class="badge" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--accent);border-color:color-mix(in oklab, var(--accent) 45%, transparent);" title="Tezuka DVB-T Firmware Version">v1.16.0</span>
     <span id="b-hybrid" class="badge ok" style="display:none;font-weight:700;border-color:rgba(74,222,128,0.6);" title="Combined DVB-T + DVB-T2 Hybrid FPGA Core">HYBRID DVB-T / T2 v1.0</span>
     <span id="b-vcodec" class="badge" style="display:none;font-weight:700;"></span>
     <span id="b-netlock" class="badge warn" style="display:none;">NET LOCK (ADMIN ONLY)</span>
@@ -1216,7 +1216,7 @@ function startPlayerInternal() {
       credentials: sameOriginRx ? 'same-origin' : 'omit',
       headers: sameOriginRx ? authHeaders() : {},
       wasmUrl: new URL('hevc_dec.wasm?v=1', baseDir).href,
-      workerUrl: new URL('hevc_dec_worker.js?v=1', baseDir).href,
+      workerUrl: new URL('hevc_dec_worker.js?v=2', baseDir).href,
       muted: video.muted,
       onInfo: (info) => {
         if (hevcWasmPlayer !== hp) return;
@@ -1460,7 +1460,12 @@ async function applyConfig(bwHintOverride = null) {
     msg.textContent = 'Request failed: ' + e.message;
   }
 }
-document.getElementById('btn-apply').addEventListener('click', applyConfig);
+let rxPortDirtyUntil = 0;
+document.getElementById('f-rx-port')?.addEventListener('change', () => {
+  rxPortDirtyUntil = Date.now() + 3000;
+  applyConfig();
+});
+document.getElementById('btn-apply').addEventListener('click', () => applyConfig());
 
 function setBadge(id, text, cls) {
   const el = document.getElementById(id);
@@ -1691,7 +1696,7 @@ async function pollStatus() {
         opt2.textContent = ok2 ? 'RX2' : (s.rx2_hw === false ? 'RX2 (1R1T — enable 2R2T in Admin)' : 'RX2 (FPGA)');
       }
       if (!ok2) rxPortSel.value = '1';
-      else if ((s.rf_port === 1 || s.rf_port === 2) && document.activeElement !== rxPortSel) {
+      else if ((s.rf_port === 1 || s.rf_port === 2) && document.activeElement !== rxPortSel && Date.now() > rxPortDirtyUntil) {
         rxPortSel.value = String(s.rf_port);
       }
     }
@@ -1707,16 +1712,16 @@ async function pollStatus() {
 
     if (s.freq_hz > 0) {
       document.getElementById('lbl-cur-freq').textContent = `${(s.freq_hz/1e6).toFixed(3)} MHz`;
-      const d3Tag = (s.fpga && s.fpga.decim3) ? ' (3x FIR)' : '';
+      const d3Tag = (s.fpga && s.fpga.decim3) ? (s.fpga.nb_div ? ` (${3 * (1 << s.fpga.nb_div)}x FIR)` : ' (3x FIR)') : '';
       document.getElementById('lbl-cur-fs').textContent = `${(s.fs_hz/1e6).toFixed(3)} MSPS${d3Tag}`;
       document.getElementById('s-rf').textContent = `${s.rssi_db.toFixed(1)} / ${s.gain_db.toFixed(0)} dB`;
-      const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fs_hz}|${s.fec_rate}|${s.fpga && s.fpga.decim3 ? 1 : 0}`;
+      const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fs_hz}|${s.fec_rate}|${s.fpga && s.fpga.decim3 ? 1 : 0}|${s.fpga && s.fpga.nb_div ? s.fpga.nb_div : 0}`;
       const editingFreq = (document.activeElement && (document.activeElement.id === 'f-freq' || document.activeElement.id === 'f-bw-custom'));
       if (!initializedForm || (window.__lastHwKey && window.__lastHwKey !== curHwKey && !editingFreq)) {
         document.getElementById('f-freq').value = (s.freq_hz / 1e6).toFixed(3);
-        const effBw = isFinite(Number(s.bw_mhz)) && Number(s.bw_mhz) >= 0.5
+        const effBw = isFinite(Number(s.bw_mhz)) && Number(s.bw_mhz) >= 0.2
           ? Number(s.bw_mhz)
-          : (((s.fpga && s.fpga.decim3) ? (s.fs_hz / 3.0) : s.fs_hz) * 7.0 / 8000000.0);
+          : (((s.fpga && s.fpga.decim3) ? (s.fs_hz / (3.0 * (1 << ((s.fpga && s.fpga.nb_div) || 0)))) : s.fs_hz) * 7.0 / 8000000.0);
         setSelectedBwMhz(s.bw_auto ? 'auto' : effBw);
         if (s.fec_rate) document.getElementById('f-fec').value = s.fec_rate;
         if (!initializedForm) {

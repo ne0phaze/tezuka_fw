@@ -41,6 +41,7 @@ proc add_dvbt_tx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt_tx_fec.v" \
         "${dvbt_rtl_dir}/dvbt_tx_tps.v" \
         "${dvbt_rtl_dir}/interp3_fir.v" \
+        "${dvbt_rtl_dir}/nb_interp_hb.v" \
         "${dvbt_rtl_dir}/dvbt_async_fifo.v" \
     ]
     if {$t2_hwfec} {

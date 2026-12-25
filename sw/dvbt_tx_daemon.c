@@ -50,8 +50,10 @@
 #include "dvbt_devname.h"
 #include "dvbt_stream_key.h"
 #include "iio_dma.h"
+#include "dvbt_tls.h"
 #include "dvbt_perf.h"
 #include "dvbt_mux.h"
+#include "dvbt_ws_pacer.h"
 #include "dvbt_fpga_cores.h"
 #include "dvbt_core_arbiter.h"
 #include "ntsc_tx_core.h"
@@ -158,6 +160,8 @@ static void iio_dev_set_rate(const char* dev_name, const char* attr, long rate_h
 #define TX_REG_T2_L1_ADDR (0x2C / 4)
 #define TX_REG_T2_L1_DATA (0x30 / 4)
 #define TX_REG_T2_FRAMES  (0x34 / 4)
+#define TX_REG_CFR_CFG    (0x38 / 4)
+#define TX_REG_CFR_CLIPS  (0x3C / 4)
 #define DVBT_TX_MAGIC     0x44565458U // "DVTX"
 
 typedef struct {
@@ -166,7 +170,11 @@ typedef struct {
     uint32_t base;
     uint32_t cap_ver; // 0 on v3, 0x00040007 on v4, 0x0005000F on v5 (16-QAM/64-QAM)
     int chan_sel_ok;  // bitstream has CTRL[12] (TX1/TX2 channel select): read-back probe
+    int cfr_ok;       // bitstream has 0x38 radial OFDM CFR register: read-back probe
+    int nb_hb_ok;     // bitstream has CTRL[17:16] 2x/4x/8x narrowband HB interpolator: read-back probe
+    int nb_div;       // active CTRL[17:16] value (0=1x, 1=2x, 2=4x, 3=8x)
 } TxFpga;
+static volatile int g_tx_nb_hb_ok = 0;
 
 static int tx_fpga_has_v5(const TxFpga* f) {
     return (f && f->regs && (((f->cap_ver >> 16) >= 5U) || ((f->cap_ver & 8U) != 0U))) ? 1 : 0;
@@ -249,36 +257,47 @@ static int tx_fpga_open(TxFpga* f, uint32_t base) {
     // Channel-select probe (enable=0: bypass is unaffected by CTRL[12]; v5 mod_sel uses CTRL[11:10])
     f->regs[TX_REG_CTRL] = 1U << 12;
     f->chan_sel_ok = ((f->regs[TX_REG_CTRL] >> 12) & 1U) ? 1 : 0;
+    // Narrowband 2x/4x/8x HB interpolator probe: CTRL[17:16] read back on Pass 2B+ bitstreams
+    f->regs[TX_REG_CTRL] = 3U << 16;
+    f->nb_hb_ok = (((f->regs[TX_REG_CTRL] >> 16) & 3U) == 3U) ? 1 : 0;
+    __atomic_store_n(&g_tx_nb_hb_ok, f->nb_hb_ok, __ATOMIC_RELEASE);
     f->regs[TX_REG_CTRL] = 0U; // Boot safe in bypass/off
     f->regs[TX_REG_TX_GAIN] = 12128U; // 2.961x Q12 -> 6000 LSB RMS (-14.7 dBFS, exact match to sw/dvbt_tx.py)
+    // Radial CFR probe (0x38 returns 0 on older bitstreams, readback matches on CFR-enabled cores)
+    f->regs[TX_REG_CFR_CFG] = 1U;
+    f->cfr_ok = ((f->regs[TX_REG_CFR_CFG] & 0xFFFFU) == 1U) ? 1 : 0;
+    f->regs[TX_REG_CFR_CFG] = 0U; // Default CFR bypassed until explicitly configured
     const char* ver_tag = (tx_fpga_has_hw_fec(f) && tx_fpga_has_t2_hw_fec(f)) ? " Unified 100% HW-FEC DVB-T + DVB-T2 Core v1.0" :
                           tx_fpga_has_t2_hw_fec(f) ? " Dedicated HW-FEC DVB-T2 Core v1.0" :
                           tx_fpga_has_t2(f) ? " Hybrid DVB-T/T2 Core v1.0" :
                           tx_fpga_has_hw_fec(f) ? " v6 (QPSK/16/64-QAM + HW TX FEC)" :
                           tx_fpga_has_v5(f) ? " v5 (QPSK/16-QAM/64-QAM)" :
                           ((f->cap_ver != 0U) ? " v4" : " v3");
-    fprintf(stderr, "[tx_fpga] Found DVB-T TX core at 0x%08X (MAGIC=DVTX, cap=0x%08X%s%s)\n",
-            base, f->cap_ver, ver_tag, f->chan_sel_ok ? ", TX1/TX2 select" : "");
+    fprintf(stderr, "[tx_fpga] Found DVB-T TX core at 0x%08X (MAGIC=DVTX, cap=0x%08X%s%s%s%s)\n",
+            base, f->cap_ver, ver_tag, f->chan_sel_ok ? ", TX1/TX2 select" : "",
+            f->cfr_ok ? ", Radial CFR" : "", f->nb_hb_ok ? ", NB-HB 2x/4x/8x" : "");
     return 0;
 }
 
-static void tx_fpga_enable_ex(TxFpga* f, int gi_sel, int interp3, int fec_code, int mod_code, uint16_t gain_q12, int hw_fec_en, int t2_mode) {
+static void tx_fpga_enable_ex(TxFpga* f, int gi_sel, int interp3, int nb_div, int fec_code, int mod_code, uint16_t gain_q12, int hw_fec_en, int t2_mode) {
     if (!f->regs) return;
     f->regs[TX_REG_TX_GAIN] = gain_q12;
+    f->nb_div = (f->nb_hb_ok && interp3) ? (nb_div & 3) : 0;
+    uint32_t nb_bits  = ((uint32_t)(f->nb_div & 3) << 16);
     uint32_t port_bit = (uint32_t)(g_tx_port_live == 2 && f->chan_sel_ok) << 12;
     uint32_t ctrl;
     if (t2_mode && tx_fpga_has_t2(f)) {
-        // DVB-T2 2K mode: CTRL[14]=1, CTRL[15]=hw_fec_en (Dedicated HW-FEC T2 core), CTRL[9:8]=RC win, CTRL[4]=interp3, CTRL[12]=chan2, CTRL[0]=enable
+        // DVB-T2 2K mode: CTRL[17:16]=nb_div, CTRL[14]=1, CTRL[15]=hw_fec_en, CTRL[9:8]=RC win, CTRL[4]=interp3, CTRL[12]=chan2, CTRL[0]=enable
         uint32_t win_sel = (f->cap_ver & 1U) ? ((gi_sel == 4) ? 1U : 2U) : 0U;
         uint32_t t2_hw_bit = (hw_fec_en && tx_fpga_has_t2_hw_fec(f)) ? (1U << 15) : 0U;
-        ctrl = t2_hw_bit | (1U << 14) | port_bit | (win_sel << 8) | ((uint32_t)(interp3 ? 1 : 0) << 4) | 1U;
+        ctrl = nb_bits | t2_hw_bit | (1U << 14) | port_bit | (win_sel << 8) | ((uint32_t)(interp3 ? 1 : 0) << 4) | 1U;
     } else {
         // On v4+ bitstream (cap_ver bit 0 = RC windowing), enable 16-sample raised-cosine edge window (CTRL[9:8]=2)
         uint32_t win_sel  = (f->cap_ver & 1U) ? 2U : 0U;
         // On v5+ bitstream (cap_ver bit 3 = QAM16/64), set CTRL[11:10] = mod_sel (0=QPSK, 1=16QAM, 2=64QAM)
         uint32_t mod_bits = tx_fpga_has_v5(f) ? ((uint32_t)(mod_code & 3) << 10) : 0U;
         uint32_t fec_bit  = (uint32_t)(hw_fec_en && tx_fpga_has_hw_fec(f)) << 13;
-        ctrl = fec_bit | port_bit | mod_bits |
+        ctrl = nb_bits | fec_bit | port_bit | mod_bits |
                (win_sel << 8) |
                ((uint32_t)(fec_code & 7) << 5) |
                ((uint32_t)(interp3 ? 1 : 0) << 4) |
@@ -341,8 +360,8 @@ static void tx_fpga_load_t2_hwfec_cfg(TxFpga* f, const dvbt2_tx_t* t2) {
     }
 }
 
-static void tx_fpga_enable(TxFpga* f, int gi_sel, int interp3, int fec_code, int mod_code, uint16_t gain_q12, int hw_fec_en) {
-    tx_fpga_enable_ex(f, gi_sel, interp3, fec_code, mod_code, gain_q12, hw_fec_en, 0);
+static void tx_fpga_enable(TxFpga* f, int gi_sel, int interp3, int nb_div, int fec_code, int mod_code, uint16_t gain_q12, int hw_fec_en) {
+    tx_fpga_enable_ex(f, gi_sel, interp3, nb_div, fec_code, mod_code, gain_q12, hw_fec_en, 0);
 }
 
 #define DVBT_RX_BASE      0x43C30000U
@@ -453,13 +472,11 @@ static int dvbt_bw_uses_interp3(double bw_mhz) {
 }
 
 static int dvbt_bw_is_duplex(double bw_mhz) {
-    return (fabs(bw_mhz - 2.0) < 0.05 || fabs(bw_mhz - 6.0) < 0.05) ? 1 : 0;
+    return dvbt_bw_is_duplex_nb(bw_mhz, __atomic_load_n(&g_tx_nb_hb_ok, __ATOMIC_ACQUIRE));
 }
 
 static long dvbt_bw_target_fs_hz(double bw_mhz) {
-    if (dvbt_bw_is_duplex(bw_mhz)) return 6857143L;
-    double mult = dvbt_bw_uses_interp3(bw_mhz) ? 3.0 : 1.0;
-    return (long)(bw_mhz * (8000000.0 / 7.0) * mult + 0.5);
+    return dvbt_bw_target_fs_hz_nb(bw_mhz, dvbt_bw_uses_interp3(bw_mhz), __atomic_load_n(&g_tx_nb_hb_ok, __ATOMIC_ACQUIRE));
 }
 
 static int parse_fec_code(const char* s, int def_code) {
@@ -718,6 +735,12 @@ static int rf_tx_prepare_muted(double freq_mhz, double bw_mhz) {
     long long freq_hz = (long long)(freq_mhz * 1e6 + 0.5);
     snprintf(buf, sizeof(buf), "%ld", bw_hz);
     (void)sysfs_write_str("out_voltage_rf_bandwidth", buf);
+    // While TX is still muted at -89 dB, widen RX analog filter if narrower than TX channel (e.g. 7/8 MHz!)
+    // so local same-LO RX monitoring never gets outer carriers clipped by a 6.5 MHz RX analog filter.
+    long long cur_in_bw = 0;
+    if (bw_hz > 6500000L && sysfs_read_ll("in_voltage_rf_bandwidth", &cur_in_bw) == 0 && cur_in_bw < bw_hz) {
+        (void)sysfs_write_str("in_voltage_rf_bandwidth", buf);
+    }
     snprintf(buf, sizeof(buf), "%lld", freq_hz);
     if (sysfs_write_str("out_altvoltage1_TX_LO_frequency", buf) != 0) return -1;
     // 2. Power up TX LO while still at -89 dB and let PLL settle 80 ms (caller unmutes only after FPGA modulation active)
@@ -792,6 +815,7 @@ static void ts_ring_init(TsInRing* r) {
 static void ts_ring_clear(TsInRing* r) {
     pthread_mutex_lock(&r->mtx);
     r->rd = r->wr = r->count = 0;
+    r->awaiting_first = 1;
     pthread_mutex_unlock(&r->mtx);
 }
 
@@ -847,7 +871,7 @@ static void ts_ring_push_batch_capped(TsInRing* r, const uint8_t* pkts, int n_pk
     ts_ring_push_batch_capped_src(r, pkts, n_pkts, max_pkts, count_drop, 0);
 }
 
-static void ts_ring_push_capped(TsInRing* r, const uint8_t pkt[188], int max_pkts, int count_drop) {
+static inline void ts_ring_push_capped(TsInRing* r, const uint8_t pkt[188], int max_pkts, int count_drop) {
     ts_ring_push_batch_capped(r, pkt, 1, max_pkts, count_drop);
 }
 
@@ -861,7 +885,7 @@ static void ts_ring_trim_newest(TsInRing* r, int keep_pkts) {
     pthread_mutex_unlock(&r->mtx);
 }
 
-static void ts_ring_push(TsInRing* r, const uint8_t pkt[188], int count_drop) {
+static inline void ts_ring_push(TsInRing* r, const uint8_t pkt[188], int count_drop) {
     ts_ring_push_capped(r, pkt, TS_RING_PKTS, count_drop);
 }
 
@@ -1009,6 +1033,8 @@ typedef struct {
     double   atten_db;     // -89 .. 0 (persisted in /boot/dvbt/tx_rf.json)
     double   iq_gain_db;   // -12 .. +20 dB digital IQ drive (maps to Q12 TX_REG_GAIN)
     uint16_t tx_gain_q12;  // default 12128 (+9.42 dB)
+    uint16_t cfr_thresh;   // 0 = bypassed, 1..32767 = radial CFR ceiling in DAC LSBs
+    int      cfr_soft;     // 0 = hard radial limit (optimal before FIR), 1 = soft knee
     int      allow_remote_gain; // 0 = block Cloudflare non-admin gain changes (amp protection, default OFF)
     char     rtmp_key[48];      // Configurable OBS RTMP stream key (CSPRNG on first boot, persisted in tx_rf.json)
     int      rtmp_key_generated; // 1 if auto-generated on first boot / via generator
@@ -1080,6 +1106,8 @@ typedef struct {
     uint64_t ws_frames;
     int      ws_active;
     int      ws_remux_active;
+    int      ws_direct_pacer;
+    uint32_t ws_pacer_gen;
     int      ws_remux_exits;
     int      ws_last_muxrate;
 
@@ -1255,7 +1283,7 @@ static void* net_ingest_thread(void* arg) {
         //   - UDP: shed incoming PID 0x1FFF null padding (~75 ms) with burst ceiling
         int pkts_per_s   = cur_mux / (188 * 8);
         int tcp_cap      = (pkts_per_s * 60) / 1000;
-        if (tcp_cap < 64)   tcp_cap = 64;
+        if (tcp_cap < 16)   tcp_cap = 16;
         if (tcp_cap > 2048) tcp_cap = 2048;
         int udp_soft_cap = (tcp_cap * 5) / 4;
         int udp_hard_cap = (tcp_cap * 8 > 512) ? (tcp_cap * 8) : 512;
@@ -1655,6 +1683,7 @@ static int t2_dma_push_checked(IioDma* dma, const void* buf, uint32_t len, TxDae
 
 static void* t2_tx_pusher_fn(void* arg) {
     T2TxPusher* p = (T2TxPusher*)arg;
+    (void)iio_dma_pin_cpu(1);
     iio_dma_set_realtime(55);
     const uint32_t cb = T2_TX_CHUNK_WORDS * (uint32_t)sizeof(uint32_t);
     int primed = 0;
@@ -1773,10 +1802,11 @@ static int t2_tx_pusher_enqueue(T2TxPusher* p, const uint32_t* chunk_words) {
     return 0;
 }
 
-// Main TX modulator worker thread (feeds 96-word symbols into FPGA via direct IIO MMAP DMA)
+// Main TX modulator worker thread (feeds 96-word symbols / 188B HW-FEC TS into FPGA via direct IIO MMAP DMA)
 static void* tx_mod_thread(void* arg) {
     TxDaemon* d = (TxDaemon*)arg;
-    // Elevate modulator to SCHED_FIFO real-time so 14.8 ms direct DMA blocks never underrun
+    // Pin modulator to CPU 1 (dedicated from RX DMA on CPU 0) at SCHED_FIFO 50 so DMA never underruns
+    (void)iio_dma_pin_cpu(1);
     iio_dma_set_realtime(50);
 
     static DvbtTxFec fec;
@@ -1815,6 +1845,8 @@ static void* tx_mod_thread(void* arg) {
     int      retune_mute_batches = 0;
     int      mux_on = 0;          // mux mode latched at key-up
     int64_t  mux_t0 = 0, mux_k = 0;  // CBR slot clock: slot k leaves at mux_t0 + k * 1504 / muxrate
+    static WsTsPacer ws_pacer;
+    uint32_t ws_pacer_last_gen = 0;
     FILE*    mux_file = NULL;     // test card in mux mode: paced by its own bit rate into source 0
     double   mux_file_bps = 0.0;
     int64_t  mux_file_t0 = 0;
@@ -2175,7 +2207,9 @@ static void* tx_mod_thread(void* arg) {
                     tx_fpga_load_t2_hwfec_cfg(d->fpga, t2_tx);
                 }
             } else {
-                tx_fpga_enable(d->fpga, gi, dvbt_bw_uses_interp3(bw), fec_c, mod_c, gn, use_hw_tx_fec);
+                int i3 = dvbt_bw_uses_interp3(bw);
+                int nbd = i3 ? dvbt_nb_div_for_bw(bw, d->fpga ? d->fpga->nb_hb_ok : 0) : 0;
+                tx_fpga_enable(d->fpga, gi, i3, nbd, fec_c, mod_c, gn, use_hw_tx_fec);
             }
             und_win_base = 0;
             und_win_t0 = 0.0;
@@ -2243,7 +2277,11 @@ static void* tx_mod_thread(void* arg) {
             }
             if (std_live) {
                 // Enable FPGA TX core AFTER DMA open so soft_rst clears in_fifo & hdr_err_count cleanly
-                tx_fpga_enable_ex(d->fpga, t2_gi, dvbt_bw_uses_interp3(bw), t2_cod, t2_mod, gn, use_hw_t2_tx, 1);
+                {
+                    int i3 = dvbt_bw_uses_interp3(bw);
+                    int nbd = i3 ? dvbt_nb_div_for_bw(bw, d->fpga ? d->fpga->nb_hb_ok : 0) : 0;
+                    tx_fpga_enable_ex(d->fpga, t2_gi, i3, nbd, t2_cod, t2_mod, gn, use_hw_t2_tx, 1);
+                }
                 t2_tx_pusher_stop(&t2_pusher);
                 if (!use_hw_t2_tx) {
                     if (t2_tx_pusher_start(&t2_pusher, d, &tx_dma, use_direct_dma, wfd) != 0) {
@@ -2454,7 +2492,48 @@ static void* tx_mod_thread(void* arg) {
                     got_pkt = 1;
                 }
             } else {
-                got_pkt = ts_ring_pop(&d->ring, pkt);
+                int ws_direct = __atomic_load_n(&d->ws_direct_pacer, __ATOMIC_ACQUIRE);
+                if (ws_direct) {
+                    uint32_t wgen = __atomic_load_n(&d->ws_pacer_gen, __ATOMIC_ACQUIRE);
+                    if (!ws_pacer.active || wgen != ws_pacer_last_gen) {
+                        ws_pacer_reset(&ws_pacer, wgen);
+                        ws_pacer.active = 1;
+                        ws_pacer_last_gen = wgen;
+                    }
+                    int cur_mr = (std_live && t2_tx) ? (int)(t2_tx->fp.ts_bitrate_bps + 0.5)
+                                                     : dvbt_muxrate_bps(bw, fec_c, gi, mod_c);
+                    int64_t t_slot = ws_pacer_advance_slot(&ws_pacer, cur_mr, mux_now_ns());
+                    int due = ws_pacer_step_due(&ws_pacer, pkt, t_slot);
+                    if (due == 1) {
+                        got_pkt = 2;
+                    } else if (due == 2) {
+                        build_nul_padded_sdt_packet(pkt, cur_call, ws_pacer.sid, ws_pacer.tsid, ws_pacer.tsid, sdt_cc++, sdt_ver);
+                        ws_pacer_stamp_cc(&ws_pacer, pkt);
+                        got_pkt = 2;
+                    } else if (ts_ring_pop(&d->ring, pkt)) {
+                        if (pkt[0] == 0x47) {
+                            uint16_t pid = (uint16_t)(((pkt[1] & 0x1F) << 8) | pkt[2]);
+                            if (pid == 0x0011) {
+                                build_nul_padded_sdt_packet(pkt, cur_call, ws_pacer.sid, ws_pacer.tsid, ws_pacer.tsid, sdt_cc++, sdt_ver);
+                                ws_pacer_stamp_cc(&ws_pacer, pkt);
+                            } else {
+                                ws_pacer_process_pkt(&ws_pacer, pkt, t_slot);
+                                cur_tsid = ws_pacer.tsid;
+                                cur_sid  = ws_pacer.sid;
+                            }
+                        }
+                        got_pkt = 2;
+                    } else {
+                        memcpy(pkt, null_pkt, 188);
+                        pthread_mutex_lock(&d->ring.mtx);
+                        d->ring.total_null_pkts++;
+                        pthread_mutex_unlock(&d->ring.mtx);
+                        got_pkt = 2;
+                    }
+                } else {
+                    if (ws_pacer.active) ws_pacer.active = 0;
+                    got_pkt = ts_ring_pop(&d->ring, pkt);
+                }
             }
             if (got_pkt == 2) {
                 // mux mode: the multiplexer produced this packet (PSI/SI, media or null)
@@ -2564,9 +2643,15 @@ static void* tx_mod_thread(void* arg) {
                                     uint32_t cb_reopen = t2_chunk_words * (uint32_t)sizeof(uint32_t);
                                     (void)iio_dma_open_ch(&tx_dma, "cf-ad9361-dds-core-lpc", 1, cb_reopen, 8U,
                                                           g_tx_port_live == 2 ? 2 : 0);
-                                    tx_fpga_enable_ex(d->fpga, t2_gi, dvbt_bw_uses_interp3(bw), t2_cod, t2_mod, gn, 0, 1);
+                                    {
+                                        int i3 = dvbt_bw_uses_interp3(bw);
+                                        int nbd = i3 ? dvbt_nb_div_for_bw(bw, d->fpga ? d->fpga->nb_hb_ok : 0) : 0;
+                                        tx_fpga_enable_ex(d->fpga, t2_gi, i3, nbd, t2_cod, t2_mod, gn, 0, 1);
+                                    }
                                 } else {
-                                    tx_fpga_enable_ex(d->fpga, t2_gi, dvbt_bw_uses_interp3(bw), t2_cod, t2_mod, gn, 0, 1);
+                                    int i3 = dvbt_bw_uses_interp3(bw);
+                                    int nbd = i3 ? dvbt_nb_div_for_bw(bw, d->fpga ? d->fpga->nb_hb_ok : 0) : 0;
+                                    tx_fpga_enable_ex(d->fpga, t2_gi, i3, nbd, t2_cod, t2_mod, gn, 0, 1);
                                 }
                                 t2_chunk_fill = 0;
                                 (void)t2_tx_pusher_start(&t2_pusher, d, &tx_dma, use_direct_dma, wfd);
@@ -2589,7 +2674,11 @@ static void* tx_mod_thread(void* arg) {
                             (void)iio_dma_open_ch(&tx_dma, "cf-ad9361-dds-core-lpc", 1, cb_reopen, 8U,
                                                   g_tx_port_live == 2 ? 2 : 0);
                         }
-                        tx_fpga_enable_ex(d->fpga, t2_gi, dvbt_bw_uses_interp3(bw), t2_cod, t2_mod, gn, 0, 1);
+                        {
+                            int i3 = dvbt_bw_uses_interp3(bw);
+                            int nbd = i3 ? dvbt_nb_div_for_bw(bw, d->fpga ? d->fpga->nb_hb_ok : 0) : 0;
+                            tx_fpga_enable_ex(d->fpga, t2_gi, i3, nbd, t2_cod, t2_mod, gn, 0, 1);
+                        }
                         t2_chunk_fill = 0;
                         (void)t2_tx_pusher_start(&t2_pusher, d, &tx_dma, use_direct_dma, wfd);
                         rf_unmuted = 0;
@@ -2909,11 +2998,12 @@ static void sanitize_rtmp_key(const char* in, char* out, size_t out_sz) {
 }
 
 static void tx_rf_prefs_save(const TxDaemon* d) {
-    char buf[384];
+    char buf[512];
     const char* rk = d->rtmp_key;
     int n = snprintf(buf, sizeof(buf),
-                     "{\"atten_db\":%.2f,\"iq_gain_db\":%.2f,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\",\"rf_port\":%d,\"deadman_sec\":%d,\"max_tx_sec\":%d}\n",
-                     d->atten_db, d->iq_gain_db, d->allow_remote_gain ? "true" : "false", rk,
+                     "{\"atten_db\":%.2f,\"iq_gain_db\":%.2f,\"cfr_thresh\":%u,\"cfr_soft\":%s,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\",\"rf_port\":%d,\"deadman_sec\":%d,\"max_tx_sec\":%d}\n",
+                     d->atten_db, d->iq_gain_db, (unsigned)d->cfr_thresh, d->cfr_soft ? "true" : "false",
+                     d->allow_remote_gain ? "true" : "false", rk,
                      g_tx_rf_port == 2 ? 2 : 1, d->deadman_sec, d->max_tx_sec);
     if (n > 0 && (size_t)n < sizeof(buf)) {
         (void)dvbt_atomic_write_file(tx_rf_prefs_path(), 0600, buf, (size_t)n);
@@ -2924,12 +3014,12 @@ static void tx_rf_prefs_load(TxDaemon* d) {
     FILE* f = fopen("/boot/dvbt/tx_rf.json", "r");
     if (!f) f = fopen("/tmp/dvbt_tx_rf.json", "r");
     if (!f) return;
-    char buf[384] = {0};
+    char buf[512] = {0};
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
     fclose(f);
     buf[n] = '\0';
-    double att = d->atten_db, iqg = d->iq_gain_db;
-    int rem = d->allow_remote_gain;
+    double att = d->atten_db, iqg = d->iq_gain_db, cfr_t = (double)d->cfr_thresh;
+    int rem = d->allow_remote_gain, cfr_s = d->cfr_soft;
     char rk[48] = "";
     if (json_get_double(buf, "atten_db", &att) == 0) {
         if (att > 0.0) att = -att;
@@ -2941,6 +3031,14 @@ static void tx_rf_prefs_load(TxDaemon* d) {
         if (iqg > 20.0)  iqg = 20.0;
         d->iq_gain_db  = iqg;
         d->tx_gain_q12 = iq_gain_db_to_q12(iqg);
+    }
+    if (json_get_double(buf, "cfr_thresh", &cfr_t) == 0 && isfinite(cfr_t)) {
+        if (cfr_t < 0.0) cfr_t = 0.0;
+        if (cfr_t > 32767.0) cfr_t = 32767.0;
+        d->cfr_thresh = (uint16_t)(cfr_t + 0.5);
+    }
+    if (json_get_bool(buf, "cfr_soft", &cfr_s) == 0) {
+        d->cfr_soft = cfr_s ? 1 : 0;
     }
     if (json_get_bool(buf, "allow_remote_gain", &rem) == 0) {
         d->allow_remote_gain = rem ? 1 : 0;
@@ -2976,6 +3074,7 @@ typedef struct {
     char   fec_rate[8];
     int    gi_sel;
     char   modulation[12];
+    char   standard[12];
 } DvbtPreset;
 
 static DvbtPreset g_rx_presets[DVBT_MAX_PRESETS];
@@ -3040,22 +3139,45 @@ static int presets_parse_array(const char* body, const char* key, DvbtPreset* ds
 
         char fec_raw[16] = "";
         if (json_get_str(obuf, "fec_rate", fec_raw, sizeof(fec_raw)) == 0 && fec_raw[0]) {
-            int fc = parse_fec_code(fec_raw, (strcmp(key, "rx") == 0) ? DVBT_FEC_12 : DVBT_FEC_23);
-            snprintf(pr.fec_rate, sizeof(pr.fec_rate), "%s", fec_code_to_str(fc));
+            if (strcmp(fec_raw, "3/5") == 0) {
+                snprintf(pr.fec_rate, sizeof(pr.fec_rate), "3/5");
+            } else if (strcmp(fec_raw, "4/5") == 0) {
+                snprintf(pr.fec_rate, sizeof(pr.fec_rate), "4/5");
+            } else {
+                int fc = parse_fec_code(fec_raw, (strcmp(key, "rx") == 0) ? DVBT_FEC_12 : DVBT_FEC_23);
+                snprintf(pr.fec_rate, sizeof(pr.fec_rate), "%s", fec_code_to_str(fc));
+            }
         } else {
             snprintf(pr.fec_rate, sizeof(pr.fec_rate), "%s", (strcmp(key, "rx") == 0) ? "1/2" : "2/3");
         }
 
         double gi_d = 0.0;
-        if (json_get_double(obuf, "gi_sel", &gi_d) == 0 && isfinite(gi_d)) pr.gi_sel = ((int)gi_d) & 3;
-        else pr.gi_sel = 0;
+        if (json_get_double(obuf, "gi_sel", &gi_d) == 0 && isfinite(gi_d)) {
+            int gv = (int)gi_d;
+            pr.gi_sel = (gv >= 0 && gv <= 6) ? gv : 0;
+        } else {
+            pr.gi_sel = 0;
+        }
 
         char mod_raw[16] = "";
         if (json_get_str(obuf, "modulation", mod_raw, sizeof(mod_raw)) == 0 && mod_raw[0]) {
-            int mc = parse_mod_code(mod_raw, DVBT_MOD_QPSK);
-            snprintf(pr.modulation, sizeof(pr.modulation), "%s", mod_code_to_str(mc));
+            if (strcasecmp(mod_raw, "256QAM") == 0 || strcasecmp(mod_raw, "256-QAM") == 0 || strcmp(mod_raw, "3") == 0) {
+                snprintf(pr.modulation, sizeof(pr.modulation), "256QAM");
+            } else {
+                int mc = parse_mod_code(mod_raw, DVBT_MOD_QPSK);
+                snprintf(pr.modulation, sizeof(pr.modulation), "%s", mod_code_to_str(mc));
+            }
         } else {
             snprintf(pr.modulation, sizeof(pr.modulation), "QPSK");
+        }
+
+        char std_raw[16] = "";
+        if (json_get_str(obuf, "standard", std_raw, sizeof(std_raw)) == 0 && strcasecmp(std_raw, "dvbt2") == 0) {
+            snprintf(pr.standard, sizeof(pr.standard), "dvbt2");
+        } else if (strcmp(pr.modulation, "256QAM") == 0 || strcmp(pr.fec_rate, "3/5") == 0 || strcmp(pr.fec_rate, "4/5") == 0 || pr.gi_sel > 3) {
+            snprintf(pr.standard, sizeof(pr.standard), "dvbt2");
+        } else {
+            snprintf(pr.standard, sizeof(pr.standard), "dvbt");
         }
 
         char lbl_raw[64] = "";
@@ -3080,12 +3202,13 @@ static size_t presets_build_json_locked(char* out, size_t sz) {
                                 (i > 0) ? "," : "", p->label, p->freq_mhz, p->bw_mhz, p->fec_rate, p->gi_sel);
     }
     pos += (size_t)snprintf(out + pos, sz - pos, "],\"tx\":[");
-    for (int i = 0; i < g_tx_preset_cnt && pos + 220 < sz; ++i) {
+    for (int i = 0; i < g_tx_preset_cnt && pos + 240 < sz; ++i) {
         const DvbtPreset* p = &g_tx_presets[i];
         pos += (size_t)snprintf(out + pos, sz - pos,
-                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.3g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"modulation\":\"%s\"}",
+                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.3g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"modulation\":\"%s\",\"standard\":\"%s\"}",
                                 (i > 0) ? "," : "", p->label, p->freq_mhz, p->bw_mhz, p->fec_rate, p->gi_sel,
-                                p->modulation[0] ? p->modulation : "QPSK");
+                                p->modulation[0] ? p->modulation : "QPSK",
+                                p->standard[0] ? p->standard : "dvbt");
     }
     pos += (size_t)snprintf(out + pos, sz - pos, "]}");
     return pos;
@@ -3599,13 +3722,20 @@ static void* rtmp_remux_thread(void* arg) {
 // ============================================================================
 // Lightweight HTTP Control Server on :8089 (Standalone Onboard TX Web UI)
 // ============================================================================
-static void send_all(int fd, const void* buf, size_t len) {
+static void send_all_fd(int fd, const void* buf, size_t len) {
     const uint8_t* p = (const uint8_t*)buf;
     while (len > 0) {
         ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
-        if (n <= 0) break;
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
         p += n; len -= (size_t)n;
     }
+}
+
+static void send_all(DvbtConn* c, const void* buf, size_t len) {
+    (void)dvbt_conn_send_all(c, buf, len);
 }
 
 static int json_get_double(const char* b, const char* k, double* out) {
@@ -3864,8 +3994,9 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
     }
 
     int fpga_ok = 0, tx_act = 0, fifo_lvl = 0, fpga_v4 = 0, fpga_v5 = 0, fpga_full = 0, fpga_hwfec = 0, fpga_t2 = 0, fpga_t2_hwfec = 0;
-    uint32_t sym_cnt = 0, und_cnt = 0, clip_cnt = 0;
-    uint16_t hdr_errs = 0, seq_errs = 0;
+    uint32_t sym_cnt = 0, und_cnt = 0, clip_cnt = 0, cfr_clips = 0;
+    uint16_t hdr_errs = 0, seq_errs = 0, cfr_thresh_live = 0;
+    int cfr_ok = 0, cfr_soft_live = 0;
     if (!g_fpga_swapping && d->fpga && d->fpga->regs) {
         fpga_ok = 1;
         uint32_t st = d->fpga->regs[TX_REG_STATUS];
@@ -3881,6 +4012,13 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
             fpga_t2 = tx_fpga_has_t2(d->fpga);                  // Hybrid Core v1 DVB-T2 2K TX (CTRL[14])
             fpga_t2_hwfec = tx_fpga_has_t2_hw_fec(d->fpga);     // Dedicated HW-FEC DVB-T2 Core (bit 8)
             clip_cnt = d->fpga->regs[TX_REG_CLIP_COUNT];
+            if (d->fpga->cfr_ok) {
+                cfr_ok = 1;
+                uint32_t cc = d->fpga->regs[TX_REG_CFR_CFG];
+                cfr_thresh_live = (uint16_t)(cc & 0x7FFFU);
+                cfr_soft_live   = (int)((cc >> 15) & 1U);
+                cfr_clips       = d->fpga->regs[TX_REG_CFR_CLIPS];
+            }
             uint32_t ec = d->fpga->regs[TX_REG_ERR_COUNT];
             hdr_errs = (uint16_t)(ec & 0xFFFFU);
             seq_errs = (uint16_t)((ec >> 16) & 0xFFFFU);
@@ -3948,7 +4086,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              "\"latency\":{\"ingest_backlog_ms\":%.1f,\"tcp_queued_bytes\":%d,\"tcp_client\":%s,\"tcp_live\":%s,"
              "\"catchup_drops\":%llu,\"payload_pct\":%d,\"keyup_ms\":%.0f,\"last_unkey_ms\":%.0f,"
              "\"unkey_reason\":\"%s\",\"unkey_idle_ms\":%d,\"catchup_ms\":%d},"
-             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"t2_ok\":%s,\"t2_hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s}",
+             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"t2_ok\":%s,\"t2_hw_fec\":%s,\"cfr_ok\":%s,\"cfr_thresh\":%u,\"cfr_soft\":%s,\"cfr_clips\":%u,\"nb_hb_ok\":%s,\"nb_div\":%d,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s}",
              dev_name,
              d->want_run ? "true" : "false",
              d->on_air ? "true" : "false",
@@ -3998,6 +4136,12 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              fpga_hwfec ? "true" : "false",
              fpga_t2 ? "true" : "false",
              fpga_t2_hwfec ? "true" : "false",
+             cfr_ok ? "true" : "false",
+             (unsigned)cfr_thresh_live,
+             cfr_soft_live ? "true" : "false",
+             cfr_clips,
+             (d->fpga && d->fpga->nb_hb_ok) ? "true" : "false",
+             (d->fpga ? (d->fpga->nb_div & 3) : 0),
              tx_act ? "true" : "false",
              sym_cnt, und_cnt, fifo_lvl, clip_cnt, (unsigned)hdr_errs, (unsigned)seq_errs, clkref, sessj);
     pthread_mutex_unlock(&d->lock);
@@ -4384,7 +4528,7 @@ static void detect_rf_channel_mode(char* live_out, size_t live_sz, char* uboot_o
             char* nl = strpbrk(buf, "\r\n \t");
             if (nl) *nl = '\0';
             if (strcmp(buf, "2r2t") == 0 || strcmp(buf, "1r1t") == 0) {
-                snprintf(uboot_out, uboot_sz, "%s", buf);
+                snprintf(uboot_out, uboot_sz, "%.15s", buf);
             }
         }
         pclose(fp);
@@ -4612,7 +4756,8 @@ static int admin_hotswap_fpga_core(TxDaemon* d, const char* target_id, int set_d
     "X-Frame-Options: SAMEORIGIN\r\n" \
     "Referrer-Policy: no-referrer\r\n"
 
-static void serve_static_file(int fd, const char* path, const char* ctype, int inject_flags) {
+static void serve_static_file(DvbtConn* fd, const char* path, const char* ctype, int inject_flags) {
+    fd->keep_alive = 0;
     FILE* f = fopen(path, "rb");
     if (!f) {
         const char* r = "HTTP/1.1 404 Not Found\r\n" DVBT_SEC_HDRS "Content-Length: 9\r\nConnection: close\r\n\r\nNot Found";
@@ -4668,7 +4813,8 @@ static void serve_static_file(int fd, const char* path, const char* ctype, int i
     fclose(f);
 }
 
-static void serve_login_page(int fd, int allow_register) {
+static void serve_login_page(DvbtConn* fd, int allow_register) {
+    fd->keep_alive = 0;
     char html[8192];
     int n = snprintf(html, sizeof(html),
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
@@ -4747,7 +4893,8 @@ static void serve_login_page(int fd, int allow_register) {
     }
 }
 
-static void serve_remote_locked_page(int fd) {
+static void serve_remote_locked_page(DvbtConn* fd) {
+    fd->keep_alive = 0;
     static const char html[] =
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -4790,7 +4937,8 @@ static void serve_remote_locked_page(int fd) {
 }
 
 // GET /pair: 6-digit pairing code (for mobile/desktop app) and paired devices list.
-static void serve_pair_page(int fd) {
+static void serve_pair_page(DvbtConn* fd) {
+    fd->keep_alive = 0;
     static const char html[] =
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -4853,7 +5001,7 @@ static const char* first_existing(const char* a, const char* b, const char* c) {
 }
 
 typedef struct {
-    int       cfd;
+    DvbtConn  conn;
     int       upstream_port;
     int       bidi;
     TxDaemon* d;
@@ -4895,7 +5043,8 @@ static int is_maia_path(const char* path) {
 
 static void* rx_proxy_thread(void* arg) {
     RxProxyArg* pa = (RxProxyArg*)arg;
-    int cfd = pa->cfd;
+    DvbtConn conn = pa->conn;
+    int cfd = conn.fd;
     int upstream_port = pa->upstream_port;
     int bidi = pa->bidi;
     TxDaemon* d = pa->d;
@@ -4905,7 +5054,7 @@ static void* rx_proxy_thread(void* arg) {
 
     int ufd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (ufd < 0) {
-        free(fwd); close(cfd);
+        free(fwd); dvbt_conn_close(&conn);
         pthread_mutex_lock(&d->lock); if (d->rx_proxy_active > 0) d->rx_proxy_active--; pthread_mutex_unlock(&d->lock);
         return NULL;
     }
@@ -4922,13 +5071,13 @@ static void* rx_proxy_thread(void* arg) {
                            DVBT_SEC_HDRS
                            "Access-Control-Allow-Origin: *\r\nContent-Length: 45\r\nConnection: close\r\n\r\n"
                            "{\"ok\":false,\"error\":\"Upstream daemon offline\"}";
-        send_all(cfd, r502, strlen(r502));
-        free(fwd); close(ufd); close(cfd);
+        send_all(&conn, r502, strlen(r502));
+        free(fwd); close(ufd); dvbt_conn_close(&conn);
         pthread_mutex_lock(&d->lock); if (d->rx_proxy_active > 0) d->rx_proxy_active--; pthread_mutex_unlock(&d->lock);
         return NULL;
     }
 
-    send_all(ufd, fwd, fwd_len);
+    send_all_fd(ufd, fwd, fwd_len);
     free(fwd);
 
     // Clear receive timeout for long-lived streams / WebSockets, add a 25 s send
@@ -4947,18 +5096,25 @@ static void* rx_proxy_thread(void* arg) {
 
     uint8_t buf[32768];
     while (!g_stop) {
+        int tls_pend = (bidi && dvbt_conn_has_pending(&conn)) ? 1 : 0;
         struct pollfd pfds[2] = {
             {.fd = ufd, .events = POLLIN},
             {.fd = cfd, .events = POLLIN}
         };
-        int pr = poll(pfds, 2, 1000);
+        int pr = tls_pend ? 1 : poll(pfds, 2, 1000);
         if (pr == 0) continue;
-        if (pr < 0) break;
-        if (pfds[1].revents & (POLLHUP | POLLERR)) break;
-        if (pfds[1].revents & POLLIN) {
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (!tls_pend && (pfds[1].revents & (POLLHUP | POLLERR))) break;
+        if (tls_pend || (pfds[1].revents & POLLIN)) {
             if (bidi) {
-                ssize_t n = recv(cfd, buf, sizeof(buf), 0);
-                if (n <= 0) break;
+                ssize_t n = dvbt_conn_recv(&conn, buf, sizeof(buf));
+                if (n <= 0) {
+                    if (n < 0 && errno == EAGAIN) continue;
+                    break;
+                }
                 size_t off = 0;
                 while (off < (size_t)n) {
                     ssize_t w = send(ufd, buf + off, (size_t)n - off, MSG_NOSIGNAL);
@@ -4968,24 +5124,19 @@ static void* rx_proxy_thread(void* arg) {
                 if (n < 0) break;
             } else {
                 char drain[64];
-                if (recv(cfd, drain, sizeof(drain), MSG_DONTWAIT) <= 0) break;
+                ssize_t r = dvbt_conn_recv_nb(&conn, drain, sizeof(drain));
+                if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) break;
             }
         }
-        if (pfds[0].revents & (POLLIN | POLLHUP)) {
+        if (!tls_pend && (pfds[0].revents & (POLLIN | POLLHUP))) {
             ssize_t n = recv(ufd, buf, sizeof(buf), 0);
             if (n <= 0) break;
-            size_t off = 0;
-            while (off < (size_t)n) {
-                ssize_t w = send(cfd, buf + off, (size_t)n - off, MSG_NOSIGNAL);
-                if (w <= 0) { off = (size_t)n; n = -1; break; }
-                off += (size_t)w;
-            }
-            if (n < 0) break;
+            if (dvbt_conn_send_all(&conn, buf, (size_t)n) != 0) break;
         }
     }
 
     close(ufd);
-    close(cfd);
+    dvbt_conn_close(&conn);
     pthread_mutex_lock(&d->lock);
     if (d->rx_proxy_active > 0) d->rx_proxy_active--;
     pthread_mutex_unlock(&d->lock);
@@ -5007,7 +5158,7 @@ static void copy_hdr_line(const char* req, const char* hdr_end, const char* name
     }
 }
 
-static int launch_rx_proxy(int cfd, TxDaemon* d, const char* method, const char* raw_path,
+static int launch_rx_proxy(DvbtConn* cfd, TxDaemon* d, const char* method, const char* raw_path,
                            const char* req, const char* hdr_end, const char* body, size_t body_len,
                            const char* client_ip, int is_cf) {
     if (!dvbt_path_is_safe(raw_path)) return 0;
@@ -5078,7 +5229,7 @@ static int launch_rx_proxy(int cfd, TxDaemon* d, const char* method, const char*
         pthread_mutex_lock(&d->lock); if (d->rx_proxy_active > 0) d->rx_proxy_active--; pthread_mutex_unlock(&d->lock);
         return 0;
     }
-    pa->cfd = cfd;
+    pa->conn = *cfd;
     pa->upstream_port = rx_port;
     pa->bidi = 0;
     pa->d = d;
@@ -5094,7 +5245,7 @@ static int launch_rx_proxy(int cfd, TxDaemon* d, const char* method, const char*
     return 1;
 }
 
-static int launch_maia_proxy(int cfd, TxDaemon* d, const char* method, const char* path, const char* raw_path,
+static int launch_maia_proxy(DvbtConn* cfd, TxDaemon* d, const char* method, const char* path, const char* raw_path,
                              const char* req, const char* hdr_end, const char* body, size_t body_len, int is_admin) {
     if (!dvbt_path_is_safe(raw_path)) return 0;
     pthread_mutex_lock(&d->lock);
@@ -5151,7 +5302,7 @@ static int launch_maia_proxy(int cfd, TxDaemon* d, const char* method, const cha
         pthread_mutex_lock(&d->lock); if (d->rx_proxy_active > 0) d->rx_proxy_active--; pthread_mutex_unlock(&d->lock);
         return 0;
     }
-    pa->cfd = cfd;
+    pa->conn = *cfd;
     pa->upstream_port = maia_port;
     pa->bidi = is_ws ? 1 : 0;
     pa->d = d;
@@ -5167,22 +5318,35 @@ static int launch_maia_proxy(int cfd, TxDaemon* d, const char* method, const cha
     return 1;
 }
 
-static void send_json_ex(int fd, int code, const char* status, const char* extra_hdr, const char* j) {
+static void send_json_ex(DvbtConn* fd, int code, const char* status, const char* extra_hdr, const char* j) {
     char hdr[640];
+    size_t blen = strlen(j);
+    int ka = (fd && fd->keep_alive) ? 1 : 0;
     int hl = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n"
                       DVBT_SEC_HDRS
                       "Access-Control-Allow-Origin: *\r\n"
                       "%s"
-                      "Content-Length: %zu\r\nCache-Control: no-store, no-cache, must-revalidate, private\r\nConnection: close\r\n\r\n",
-                      code, status, extra_hdr ? extra_hdr : "", strlen(j));
+                      "Content-Length: %zu\r\nCache-Control: no-store, no-cache, must-revalidate, private\r\n"
+                      "Connection: %s\r\n%s\r\n",
+                      code, status, extra_hdr ? extra_hdr : "", blen,
+                      ka ? "keep-alive" : "close",
+                      ka ? "Keep-Alive: timeout=15, max=200\r\n" : "");
     if (hl > 0 && (size_t)hl < sizeof(hdr)) {
-        send_all(fd, hdr, (size_t)hl);
-        send_all(fd, j, strlen(j));
+        // Coalesce header + body into one TLS record / TCP send to avoid extra framing & Delayed-ACK
+        if ((size_t)hl + blen <= 4096) {
+            char out[4096];
+            memcpy(out, hdr, (size_t)hl);
+            memcpy(out + hl, j, blen);
+            send_all(fd, out, (size_t)hl + blen);
+        } else {
+            send_all(fd, hdr, (size_t)hl);
+            send_all(fd, j, blen);
+        }
     }
 }
 
-static void send_json(int fd, const char* j) {
+static void send_json(DvbtConn* fd, const char* j) {
     send_json_ex(fd, 200, "OK", NULL, j);
 }
 
@@ -5244,18 +5408,20 @@ static void base64_encode_20(const uint8_t in[20], char out[32]) {
     out[j] = '\0';
 }
 
-static int ws_recv_exact(int fd, uint8_t* buf, size_t n) {
+static int ws_recv_exact(DvbtConn* c, uint8_t* buf, size_t n) {
     size_t got = 0;
     while (got < n && !g_stop) {
-        struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        int pr = poll(&pfd, 1, 500);
-        if (pr == 0) continue;
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return -1;
+        if (!dvbt_conn_has_pending(c)) {
+            struct pollfd pfd = {.fd = c->fd, .events = POLLIN};
+            int pr = poll(&pfd, 1, 500);
+            if (pr == 0) continue;
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
         }
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
-        ssize_t r = recv(fd, buf + got, n - got, 0);
+        ssize_t r = dvbt_conn_recv(c, buf + got, n - got);
         if (r < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return -1;
@@ -5267,9 +5433,10 @@ static int ws_recv_exact(int fd, uint8_t* buf, size_t n) {
 }
 
 typedef struct {
-    int cfd;
+    DvbtConn conn;
     TxDaemon* d;
     int is_hevc;
+    int force_ffmpeg;
 } WsClientArg;
 
 static int spawn_ws_remux(const char* bin, int cur_mux, int vbr, int is_hevc, int tport, pid_t* out_pid) {
@@ -5358,18 +5525,24 @@ static void stop_ws_remux(int* wfd, pid_t* pid) {
 
 static void* ws_tx_ingest_thread(void* arg) {
     WsClientArg* wa = (WsClientArg*)arg;
-    int cfd = wa->cfd;
+    DvbtConn conn = wa->conn;
+    DvbtConn* cfd = &conn;
     TxDaemon* d = wa->d;
     int is_hevc = wa->is_hevc;
+    int force_ffmpeg = wa->force_ffmpeg;
     free(wa);
     // Clear short HTTP header SO_RCVTIMEO so long-running browser WebSocket streams never falsely time out
     struct timeval tv_none = {0, 0};
-    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv_none, sizeof(tv_none));
+    setsockopt(conn.fd, SOL_SOCKET, SO_RCVTIMEO, &tv_none, sizeof(tv_none));
 
-    // Prefer piping browser TS through onboard zero-transcode ffmpeg_remux for exact CBR muxrate + NTSC tick_rate
+    // Default: zero-copy in-process CBR TS pacer (WsTsPacer in tx_mod_thread, or g_mux in mux mode).
+    // Bypasses ffmpeg_remux (~500 ms muxdelay/probesize win, 0 child process/pipe/TCP copies,
+    // instantaneous mid-stream BW/FEC/Mod switches). Opt-in `?remux=ffmpeg` retains legacy path.
     const char* bin = NULL;
-    if (access("/usr/bin/ffmpeg_remux", X_OK) == 0) bin = "/usr/bin/ffmpeg_remux";
-    else if (access("/boot/dvbt/ffmpeg_remux", X_OK) == 0) bin = "/boot/dvbt/ffmpeg_remux";
+    if (force_ffmpeg) {
+        if (access("/usr/bin/ffmpeg_remux", X_OK) == 0) bin = "/usr/bin/ffmpeg_remux";
+        else if (access("/boot/dvbt/ffmpeg_remux", X_OK) == 0) bin = "/boot/dvbt/ffmpeg_remux";
+    }
 
     int remux_wfd = -1;
     pid_t remux_pid = -1;
@@ -5384,14 +5557,23 @@ static void* ws_tx_ingest_thread(void* arg) {
 
     pthread_mutex_lock(&d->lock);
     d->ws_sessions++;
-    d->ws_remux_active = (remux_wfd >= 0) ? 1 : 0;
+    if (remux_wfd >= 0) {
+        __atomic_store_n(&d->ws_direct_pacer, 0, __ATOMIC_RELEASE);
+        d->ws_remux_active = 1;
+    } else {
+        __atomic_add_fetch(&d->ws_pacer_gen, 1U, __ATOMIC_RELEASE);
+        __atomic_store_n(&d->ws_direct_pacer, 1, __ATOMIC_RELEASE);
+        d->ws_remux_active = 1;
+    }
     d->ws_last_muxrate = cur_mux;
     pthread_mutex_unlock(&d->lock);
     fprintf(stderr, "[ws_tx] session #%llu start (vcodec=%s, remux=%s, muxrate=%d)\n",
-            (unsigned long long)d->ws_sessions, is_hevc ? "h265" : "h264", (remux_wfd >= 0) ? bin : "direct", cur_mux);
+            (unsigned long long)d->ws_sessions, is_hevc ? "h265" : "h264",
+            (remux_wfd >= 0) ? bin : "inproc-pacer", cur_mux);
 
     uint8_t ts_acc[188];
     int ts_acc_len = 0;
+    uint8_t ws_batch[128 * 188];
     uint8_t* payload = NULL;
     size_t pay_cap = 0;
     uint64_t sess_frames = 0, sess_bytes = 0;
@@ -5475,22 +5657,24 @@ static void* ws_tx_ingest_thread(void* arg) {
                     struct pollfd wpfd = {.fd = remux_wfd, .events = POLLOUT};
                     int pr = poll(&wpfd, 1, 1500);
                     if (pr <= 0 || (wpfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                        fprintf(stderr, "[ws_tx] ffmpeg_remux pipe stalled/closed (pr=%d revents=0x%x) after %llu bytes — falling back to direct ring\n",
+                        fprintf(stderr, "[ws_tx] ffmpeg_remux pipe stalled/closed (pr=%d revents=0x%x) after %llu bytes — switching to inproc-pacer\n",
                                 pr, wpfd.revents, (unsigned long long)sess_bytes);
                         stop_ws_remux(&remux_wfd, &remux_pid);
                         pthread_mutex_lock(&d->lock);
-                        d->ws_remux_active = 0;
+                        __atomic_add_fetch(&d->ws_pacer_gen, 1U, __ATOMIC_RELEASE);
+                        __atomic_store_n(&d->ws_direct_pacer, 1, __ATOMIC_RELEASE);
                         d->ws_remux_exits++;
                         pthread_mutex_unlock(&d->lock);
                         break;
                     }
                     ssize_t w = write(remux_wfd, payload + wr, (size_t)plen - wr);
                     if (w <= 0) {
-                        fprintf(stderr, "[ws_tx] ffmpeg_remux pipe write broke (errno=%d) after %llu bytes — falling back to direct ring\n",
+                        fprintf(stderr, "[ws_tx] ffmpeg_remux pipe write broke (errno=%d) after %llu bytes — switching to inproc-pacer\n",
                                 errno, (unsigned long long)sess_bytes);
                         stop_ws_remux(&remux_wfd, &remux_pid);
                         pthread_mutex_lock(&d->lock);
-                        d->ws_remux_active = 0;
+                        __atomic_add_fetch(&d->ws_pacer_gen, 1U, __ATOMIC_RELEASE);
+                        __atomic_store_n(&d->ws_direct_pacer, 1, __ATOMIC_RELEASE);
                         d->ws_remux_exits++;
                         pthread_mutex_unlock(&d->lock);
                         break;
@@ -5500,14 +5684,45 @@ static void* ws_tx_ingest_thread(void* arg) {
             } else {
                 pthread_mutex_lock(&d->lock);
                 int is_on_air = d->on_air;
+                if (want_mux != cur_mux) {
+                    cur_mux = want_mux;
+                    d->ws_last_muxrate = cur_mux;
+                }
                 pthread_mutex_unlock(&d->lock);
-                for (size_t i = 0; i < (size_t)plen; ++i) {
-                    if (ts_acc_len == 0 && payload[i] != 0x47) continue;
-                    ts_acc[ts_acc_len++] = payload[i];
+                int bn = 0;
+                for (size_t i = 0; i < (size_t)plen; ) {
+                    if (ts_acc_len == 0) {
+                        if (payload[i] != 0x47) { i++; continue; }
+                        if (i + 188 <= (size_t)plen) {
+                            uint16_t pid = (uint16_t)(((payload[i + 1] & 0x1F) << 8) | payload[i + 2]);
+                            if (pid != 0x1FFF) {
+                                memcpy(ws_batch + (size_t)bn * 188, payload + i, 188);
+                                bn++;
+                                if (bn >= 128) {
+                                    ts_ring_push_batch_capped_src(&d->ring, ws_batch, bn, TS_RING_PKTS, is_on_air, 0);
+                                    bn = 0;
+                                }
+                            }
+                            i += 188;
+                            continue;
+                        }
+                    }
+                    ts_acc[ts_acc_len++] = payload[i++];
                     if (ts_acc_len == 188) {
-                        ts_ring_push(&d->ring, ts_acc, is_on_air);
+                        uint16_t pid = (uint16_t)(((ts_acc[1] & 0x1F) << 8) | ts_acc[2]);
+                        if (pid != 0x1FFF) {
+                            memcpy(ws_batch + (size_t)bn * 188, ts_acc, 188);
+                            bn++;
+                            if (bn >= 128) {
+                                ts_ring_push_batch_capped_src(&d->ring, ws_batch, bn, TS_RING_PKTS, is_on_air, 0);
+                                bn = 0;
+                            }
+                        }
                         ts_acc_len = 0;
                     }
+                }
+                if (bn > 0) {
+                    ts_ring_push_batch_capped_src(&d->ring, ws_batch, bn, TS_RING_PKTS, is_on_air, 0);
                 }
             }
         }
@@ -5517,15 +5732,18 @@ static void* ws_tx_ingest_thread(void* arg) {
     stop_ws_remux(&remux_wfd, &remux_pid);
     pthread_mutex_lock(&d->lock);
     if (d->ws_active > 0) d->ws_active--;
-    if (d->ws_active == 0) d->ws_remux_active = 0;
+    if (d->ws_active == 0) {
+        d->ws_remux_active = 0;
+        __atomic_store_n(&d->ws_direct_pacer, 0, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&d->lock);
     fprintf(stderr, "[ws_tx] session end (frames=%llu, bytes=%llu)\n",
             (unsigned long long)sess_frames, (unsigned long long)sess_bytes);
-    close(cfd);
+    dvbt_conn_close(cfd);
     return NULL;
 }
 
-static int try_handle_ws_upgrade(int cfd, const char* req, TxDaemon* d) {
+static int try_handle_ws_upgrade(DvbtConn* cfd, const char* req, TxDaemon* d) {
     const char* k = strcasestr(req, "Sec-WebSocket-Key:");
     if (!k) return 0;
     k += 18;
@@ -5557,13 +5775,14 @@ static int try_handle_ws_upgrade(int cfd, const char* req, TxDaemon* d) {
 
     // Clear short HTTP receive timeout for long-lived WebSocket stream
     struct timeval tv0 = {0, 0};
-    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
+    setsockopt(cfd->fd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
 
     WsClientArg* wa = (WsClientArg*)malloc(sizeof(WsClientArg));
     if (!wa) return 0;
-    wa->cfd = cfd;
+    wa->conn = *cfd;
     wa->d = d;
     wa->is_hevc = (strstr(req, "vcodec=h265") != NULL || strstr(req, "vcodec=hevc") != NULL) ? 1 : 0;
+    wa->force_ffmpeg = (strstr(req, "remux=ffmpeg") != NULL) ? 1 : 0;
     pthread_t tid;
     if (pthread_create(&tid, NULL, ws_tx_ingest_thread, wa) != 0) {
         free(wa);
@@ -5578,21 +5797,66 @@ static void perf_tx_status_cb(char* out, size_t sz) {
     build_tx_status_json_ex(&g_tx, out, sz, 1);
 }
 
+#define MAX_TX_HTTP_WORKERS 40
+static DvbtTlsServer    g_tx_tls;
+static const char*      g_html_path = "/root/dvbt-web/tx_standalone.html";
+static pthread_mutex_t  g_tx_http_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int              g_tx_http_workers = 0;
+static volatile int     g_web80_want = 0;
+
+static void tx_inproc_web80_hook(int start) {
+    __atomic_store_n(&g_web80_want, start ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+static int tx_bind_listen_port(int p) {
+    if (p <= 0) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons((uint16_t)p);
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0 || listen(fd, 64) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+typedef struct {
+    int  raw_fd;
+    int  is_tls;
+    char peer_ip[48];
+} TxHttpWorkerArg;
+
+static void* tx_http_worker_fn(void* arg);
+
 int main(int argc, char** argv) {
     int port = 8089;
+    int tls_port = 0;
     int rx_port = 8088;
     int maia_port = 80;
+    int manage_web80 = 0;
     uint32_t fpga_base = 0x43C40000U;
     const char* html_path = "/root/dvbt-web/tx_standalone.html";
     const char* ts_file   = "/boot/dvbt/test_pattern.ts";
+    const char* tls_cert  = "/mnt/jffs2/maia-httpd.crt";
+    const char* tls_key   = "/mnt/jffs2/maia-httpd.key";
     int unkey_idle_ms = 2000;
     int catchup_ms = 50;
 
     int cli_rf_port = 0;
     int opt;
-    while ((opt = getopt(argc, argv, "p:R:M:f:H:t:c:U:C:h")) != -1) {
+    while ((opt = getopt(argc, argv, "p:s:e:k:R:M:f:H:t:c:U:C:Lh")) != -1) {
         switch (opt) {
             case 'p': port = atoi(optarg); break;
+            case 's': tls_port = atoi(optarg); break;
+            case 'e': tls_cert = optarg; break;
+            case 'k': tls_key  = optarg; break;
+            case 'L': manage_web80 = 1; break;
             case 'R': rx_port = atoi(optarg); break;
             case 'c': cli_rf_port = (atoi(optarg) == 2) ? 2 : 1; g_tx_rf_port = cli_rf_port; break;
             case 'U': unkey_idle_ms = atoi(optarg); break;
@@ -5602,10 +5866,11 @@ int main(int argc, char** argv) {
             case 'H': html_path = optarg; break;
             case 't': ts_file = optarg; break;
             default:
-                fprintf(stderr, "Usage: %s [-p 8089] [-R 8088] [-M 80] [-f 0x43C40000] [-H tx_standalone.html] [-t test_pattern.ts] [-c 1|2 (TX port)] [-U unkey_idle_ms (2000)] [-C catchup_ms (50, 0 = off)]\n", argv[0]);
+                fprintf(stderr, "Usage: %s [-p 8089] [-s 8489] [-e cert.pem] [-k key.pem] [-L (in-process :80/:443 on Maia-free cores)] [-R 8088] [-M 80] [-f 0x43C40000] [-H tx_standalone.html] [-t test_pattern.ts] [-c 1|2 (TX port)] [-U unkey_idle_ms (2000)] [-C catchup_ms (50, 0 = off)]\n", argv[0]);
                 return 1;
         }
     }
+    g_html_path = html_path;
 
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
@@ -5614,6 +5879,10 @@ int main(int argc, char** argv) {
 
     // Always start safely muted!
     rf_tx_mute();
+
+    if (manage_web80) {
+        g_fpga_web_proxy_hook = tx_inproc_web80_hook;
+    }
 
     g_tx_fpga_base = fpga_base;
     fpga_cores_init_state();
@@ -5652,7 +5921,11 @@ int main(int argc, char** argv) {
     tx_rf_prefs_load(&g_tx);
     presets_load();
     if (cli_rf_port) g_tx_rf_port = cli_rf_port;
-    if (g_tx.fpga && g_tx.fpga->regs) g_tx.fpga->regs[TX_REG_TX_GAIN] = g_tx.tx_gain_q12;
+    if (g_tx.fpga && g_tx.fpga->regs) {
+        g_tx.fpga->regs[TX_REG_TX_GAIN] = g_tx.tx_gain_q12;
+        if (g_tx.fpga->cfr_ok)
+            g_tx.fpga->regs[TX_REG_CFR_CFG] = ((uint32_t)(g_tx.cfr_soft ? 1U : 0U) << 15) | (g_tx.cfr_thresh & 0x7FFFU);
+    }
     strcpy(g_tx.source, "udp");
     if (!g_fpga_has_tx_axi) {
         g_tx.sdr_disarmed = 1;
@@ -5713,49 +5986,166 @@ int main(int argc, char** argv) {
     }
     perf_start(perf_tx_status_cb, &g_stop);
 
-    int sfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    int one = 1;
-    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons((uint16_t)port);
-    if (bind(sfd, (struct sockaddr*)&addr, sizeof(addr)) < 0 || listen(sfd, 64) < 0) {
+    int sfd = tx_bind_listen_port(port);
+    if (sfd < 0) {
         perror("[tx_web] bind/listen");
         g_stop = 1;
     } else {
         fprintf(stderr, "[tx_web] Standalone FPGA TX Control Panel listening on http://0.0.0.0:%d/\n", port);
     }
 
+    int sfd_tls = -1;
+    if (tls_port > 0 || manage_web80) {
+        if (dvbt_tls_server_init(&g_tx_tls, tls_cert, tls_key) == 0) {
+            if (tls_port > 0) {
+                sfd_tls = tx_bind_listen_port(tls_port);
+                if (sfd_tls >= 0) {
+                    fprintf(stderr, "[tx_web] In-process HTTPS listening on https://0.0.0.0:%d/\n", tls_port);
+                } else {
+                    perror("[tx_web] tls bind/listen");
+                }
+            }
+        } else if (tls_port > 0) {
+            fprintf(stderr, "[tx_web] HTTPS port %d requested but TLS cert/key unavailable (%s, %s)\n",
+                    tls_port, tls_cert ? tls_cert : "", tls_key ? tls_key : "");
+        }
+    }
+
+    int sfd_80 = -1, sfd_443 = -1;
+    pthread_attr_t wattr;
+    pthread_attr_init(&wattr);
+    pthread_attr_setdetachstate(&wattr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&wattr, 256 * 1024);
+
+    while (!g_stop) {
+        // Dynamically manage Maia-free :80 and :443 in-process (zero socat!)
+        if (manage_web80) {
+            int want80 = __atomic_load_n(&g_web80_want, __ATOMIC_ACQUIRE);
+            if (want80) {
+                if (sfd_80 < 0 && port != 80) {
+                    sfd_80 = tx_bind_listen_port(80);
+                    if (sfd_80 >= 0) fprintf(stderr, "[tx_web] In-process Maia-free HTTP listening on http://0.0.0.0:80/\n");
+                }
+                if (sfd_443 < 0 && g_tx_tls.ready && tls_port != 443) {
+                    sfd_443 = tx_bind_listen_port(443);
+                    if (sfd_443 >= 0) fprintf(stderr, "[tx_web] In-process Maia-free HTTPS listening on https://0.0.0.0:443/\n");
+                }
+            } else {
+                if (sfd_80 >= 0)  { close(sfd_80);  sfd_80 = -1; }
+                if (sfd_443 >= 0) { close(sfd_443); sfd_443 = -1; }
+            }
+        }
+
+        struct pollfd pfds[4];
+        int tls_flag[4];
+        int nfds = 0;
+        if (sfd >= 0)     { pfds[nfds].fd = sfd;     pfds[nfds].events = POLLIN; tls_flag[nfds++] = 0; }
+        if (sfd_tls >= 0) { pfds[nfds].fd = sfd_tls; pfds[nfds].events = POLLIN; tls_flag[nfds++] = 1; }
+        if (sfd_80 >= 0)  { pfds[nfds].fd = sfd_80;  pfds[nfds].events = POLLIN; tls_flag[nfds++] = 0; }
+        if (sfd_443 >= 0) { pfds[nfds].fd = sfd_443; pfds[nfds].events = POLLIN; tls_flag[nfds++] = 1; }
+        if (nfds == 0) break;
+        if (poll(pfds, (nfds_t)nfds, 100) <= 0) continue;
+
+        for (int fi = 0; fi < nfds; ++fi) {
+            if (!(pfds[fi].revents & POLLIN)) continue;
+            struct sockaddr_in peer = {0};
+            socklen_t peer_len = sizeof(peer);
+            int raw_fd = accept(pfds[fi].fd, (struct sockaddr*)&peer, &peer_len);
+            if (raw_fd < 0) continue;
+            (void)fcntl(raw_fd, F_SETFD, FD_CLOEXEC);
+            int one = 1;
+            setsockopt(raw_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+            int cw = __atomic_fetch_add(&g_tx_http_workers, 1, __ATOMIC_RELAXED) + 1;
+            if (cw > MAX_TX_HTTP_WORKERS) {
+                __atomic_fetch_sub(&g_tx_http_workers, 1, __ATOMIC_RELAXED);
+                if (!tls_flag[fi]) {
+                    const char* r503 = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 12\r\nConnection: close\r\n\r\nServer busy\n";
+                    send_all_fd(raw_fd, r503, strlen(r503));
+                }
+                close(raw_fd);
+                continue;
+            }
+            TxHttpWorkerArg* wa = (TxHttpWorkerArg*)malloc(sizeof(TxHttpWorkerArg));
+            if (!wa) {
+                __atomic_fetch_sub(&g_tx_http_workers, 1, __ATOMIC_RELAXED);
+                close(raw_fd);
+                continue;
+            }
+            wa->raw_fd = raw_fd;
+            wa->is_tls = tls_flag[fi];
+            snprintf(wa->peer_ip, sizeof(wa->peer_ip), "unknown");
+            inet_ntop(AF_INET, &peer.sin_addr, wa->peer_ip, sizeof(wa->peer_ip));
+            pthread_t wtid;
+            if (pthread_create(&wtid, &wattr, tx_http_worker_fn, wa) != 0) {
+                free(wa);
+                __atomic_fetch_sub(&g_tx_http_workers, 1, __ATOMIC_RELAXED);
+                close(raw_fd);
+            }
+        }
+    }
+
+    pthread_attr_destroy(&wattr);
+    if (sfd >= 0) close(sfd);
+    if (sfd_tls >= 0) close(sfd_tls);
+    if (sfd_80 >= 0) close(sfd_80);
+    if (sfd_443 >= 0) close(sfd_443);
+    for (int i = 0; i < 40 && __atomic_load_n(&g_tx_http_workers, __ATOMIC_RELAXED) > 0; ++i) {
+        struct timespec ts = {0, 25000000L};
+        nanosleep(&ts, NULL);
+    }
+    dvbt_tls_server_free(&g_tx_tls);
+    pthread_join(mod_tid, NULL);
+    pthread_join(net_tid, NULL);
+    pthread_join(rtmp_tid, NULL);
+    pthread_join(ntp_tid, NULL);
+    rf_tx_mute();
+    tx_fpga_close(&fpga);
+    return 0;
+}
+
+static void* tx_http_worker_fn(void* arg) {
+    TxHttpWorkerArg* wa = (TxHttpWorkerArg*)arg;
+    int raw_fd = wa->raw_fd;
+    int is_tls = wa->is_tls;
+    char peer_ip[48];
+    snprintf(peer_ip, sizeof(peer_ip), "%.47s", wa->peer_ip);
+    free(wa);
+    const char* html_path = g_html_path;
+
+    DvbtConn conn_obj;
+    DvbtConn* cfd = &conn_obj;
+    if (is_tls) {
+        if (dvbt_conn_handshake(cfd, &g_tx_tls, raw_fd, 4000) != 0) {
+            close(raw_fd);
+            __atomic_fetch_sub(&g_tx_http_workers, 1, __ATOMIC_RELAXED);
+            return NULL;
+        }
+    } else {
+        dvbt_conn_init_plain(cfd, raw_fd);
+    }
+
     const size_t req_cap = 16384;
     char* req = (char*)malloc(req_cap);
-    while (!g_stop && req) {
-        struct pollfd pfd = {.fd = sfd, .events = POLLIN};
-        if (poll(&pfd, 1, 200) <= 0) continue;
-        struct sockaddr_in peer = {0};
-        socklen_t peer_len = sizeof(peer);
-        int cfd = accept(sfd, (struct sockaddr*)&peer, &peer_len);
-        if (cfd < 0) continue;
-        (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
-        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        char peer_ip[48] = "unknown";
-        inet_ntop(AF_INET, &peer.sin_addr, peer_ip, sizeof(peer_ip));
+    if (!req) {
+        dvbt_conn_close(cfd);
+        __atomic_fetch_sub(&g_tx_http_workers, 1, __ATOMIC_RELAXED);
+        return NULL;
+    }
 
-        struct timeval tv = {2, 0};
-        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        size_t tot = 0;
+    size_t buf_len = 0;
+    int handed_off = 0;
+    for (int ka_idx = 0; ka_idx < 200 && !g_stop; ++ka_idx) {
+        struct timeval tv = {ka_idx == 0 ? 2 : 15, 0};
+        setsockopt(raw_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        size_t tot = buf_len;
         const char* hdr_end = NULL;
         size_t content_len = 0;
+        size_t req_total = 0;
         int bad_req = 0;
         struct timespec rd_t0;
         clock_gettime(CLOCK_MONOTONIC, &rd_t0);
-        while (tot < req_cap - 1) {
-            struct timespec rd_now;
-            clock_gettime(CLOCK_MONOTONIC, &rd_now);
-            if (rd_now.tv_sec - rd_t0.tv_sec >= 4) break;
-            ssize_t n = recv(cfd, req + tot, req_cap - 1 - tot, 0);
-            if (n <= 0) break;
-            tot += (size_t)n;
+        for (;;) {
             req[tot] = '\0';
             if (!hdr_end) {
                 hdr_end = strstr(req, "\r\n\r\n");
@@ -5773,31 +6163,60 @@ int main(int argc, char** argv) {
                         }
                         content_len = (size_t)v;
                     }
+                    req_total = hdr_len + content_len;
                 }
             }
-            if (hdr_end) {
-                size_t body_have = tot - (size_t)((hdr_end + 4) - req);
-                if (body_have >= content_len) break;
+            if (hdr_end && tot >= req_total) break;
+            if (tot >= req_cap - 1) { bad_req = 1; break; }
+            struct timespec rd_now;
+            clock_gettime(CLOCK_MONOTONIC, &rd_now);
+            if (ka_idx == 0 && rd_now.tv_sec - rd_t0.tv_sec >= 4) break;
+            ssize_t n = dvbt_conn_recv(cfd, req + tot, req_cap - 1 - tot);
+            if (n <= 0) break;
+            tot += (size_t)n;
+        }
+        if (tot == 0 || !hdr_end || tot < req_total || bad_req) {
+            if (bad_req) {
+                cfd->keep_alive = 0;
+                send_json_ex(cfd, 413, "Payload Too Large", NULL, "{\"ok\":false,\"error\":\"Request body too large\"}");
+            }
+            break;
+        }
+        char saved_ch = req[req_total];
+        req[req_total] = '\0';
+
+        // Enable HTTP/1.1 Keep-Alive for JSON API polling unless client asks for Connection: close
+        int req_ka = (strstr(req, "HTTP/1.1") && strstr(req, "HTTP/1.1") < hdr_end) ? 1 : 0;
+        {
+            const char* ch = strcasestr(req, "\r\nConnection:");
+            if (ch && ch < hdr_end) {
+                const char* ce = strstr(ch + 2, "\r\n");
+                if (ce && ce <= hdr_end) {
+                    size_t clen = (size_t)(ce - (ch + 13));
+                    char cval[64];
+                    if (clen >= sizeof(cval)) clen = sizeof(cval) - 1;
+                    memcpy(cval, ch + 13, clen);
+                    cval[clen] = '\0';
+                    if (strcasestr(cval, "close")) req_ka = 0;
+                    else if (strcasestr(cval, "keep-alive")) req_ka = 1;
+                }
             }
         }
-        if (tot == 0 || bad_req) {
-            if (bad_req) send_json_ex(cfd, 413, "Payload Too Large", NULL, "{\"ok\":false,\"error\":\"Request body too large\"}");
-            close(cfd);
-            continue;
-        }
-        req[tot] = '\0';
+        cfd->keep_alive = req_ka;
 
-        char method[16] = {0}, raw_path[256] = {0}, path[256] = {0};
-        sscanf(req, "%15s %255s", method, raw_path);
-        snprintf(path, sizeof(path), "%s", raw_path);
-        char* qm = strchr(path, '?');
-        if (qm) *qm = '\0';
-        const char* body = hdr_end ? hdr_end + 4 : "";
-        size_t body_len = hdr_end ? (tot - (size_t)((hdr_end + 4) - req)) : 0;
-        char client_ip[48];
-        dvbt_auth_client_ip(req, peer_ip, client_ip);
-        int is_https_req = dvbt_req_is_https(req);
-        const char* sec_ck = is_https_req ? "; Secure" : "";
+        pthread_mutex_lock(&g_tx_http_mtx);
+        {
+            char method[16] = {0}, raw_path[256] = {0}, path[256] = {0};
+            sscanf(req, "%15s %255s", method, raw_path);
+            snprintf(path, sizeof(path), "%s", raw_path);
+            char* qm = strchr(path, '?');
+            if (qm) *qm = '\0';
+            const char* body = hdr_end ? hdr_end + 4 : "";
+            size_t body_len = hdr_end ? (req_total - (size_t)((hdr_end + 4) - req)) : 0;
+            char client_ip[48];
+            dvbt_auth_client_ip(req, peer_ip, client_ip);
+            int is_https_req = is_tls || dvbt_req_is_https(req);
+            const char* sec_ck = is_https_req ? "; Secure" : "";
 
         DvbtAuthConfig ac_cur;
         dvbt_auth_load(&ac_cur);
@@ -5808,6 +6227,7 @@ int main(int argc, char** argv) {
         int inj_flags = via_cf ? 3 : 1;
 
         if (strcmp(method, "OPTIONS") == 0) {
+            cfd->keep_alive = 0;
             const char* r204 =
                 "HTTP/1.1 204 No Content\r\n"
                 "Access-Control-Allow-Origin: *\r\n"
@@ -5816,6 +6236,7 @@ int main(int argc, char** argv) {
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
             send_all(cfd, r204, strlen(r204));
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/favicon.ico") == 0) {
+            cfd->keep_alive = 0;
             const char* r204 =
                 "HTTP/1.1 204 No Content\r\n"
                 "Cache-Control: public, max-age=86400\r\n"
@@ -6549,7 +6970,7 @@ int main(int argc, char** argv) {
                                          "{\"ok\":false,\"error\":\"Only the primary administrator can grant the admin role.\"}");
                         } else {
                             snprintf(users[idx].status, sizeof(users[idx].status), "active");
-                            snprintf(users[idx].role, sizeof(users[idx].role), "%s", role_s);
+                            snprintf(users[idx].role, sizeof(users[idx].role), "%.15s", role_s);
                             dvbt_users_save(users, ucnt);
                             char dt[96]; snprintf(dt, sizeof(dt), "Approved %s as %s", users[idx].username, role_s);
                             dvbt_access_log(client_ip, req_user, "admin", "USER_REVIEW", dt);
@@ -6601,7 +7022,7 @@ int main(int argc, char** argv) {
                             send_json_ex(cfd, 403, "Forbidden", NULL,
                                          "{\"ok\":false,\"error\":\"Only the primary administrator can grant the admin role.\"}");
                         } else {
-                            snprintf(users[idx].role, sizeof(users[idx].role), "%s", role_s);
+                            snprintf(users[idx].role, sizeof(users[idx].role), "%.15s", role_s);
                             dvbt_users_save(users, ucnt);
                             char dt[96]; snprintf(dt, sizeof(dt), "Set role of %s to %s", users[idx].username, role_s);
                             dvbt_access_log(client_ip, req_user, "admin", "USER_REVIEW", dt);
@@ -6926,21 +7347,21 @@ int main(int argc, char** argv) {
                 }
             } else if (is_maia_path(path)) {
                 if (!dvbt_role_can_maia(req_role)) {
-                    char dt[96]; snprintf(dt, sizeof(dt), "Blocked Maia SDR access %s %s", method, path);
+                    char dt[96]; snprintf(dt, sizeof(dt), "Blocked Maia SDR access %.8s %.55s", method, path);
                     dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "MAIA_BLOCKED", dt);
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Maia SDR Viewer or Admin role required\"}");
                 } else if (!dvbt_role_is_admin(req_role) && strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0) {
-                    char dt[96]; snprintf(dt, sizeof(dt), "Blocked read-only Maia write %s %s", method, path);
+                    char dt[96]; snprintf(dt, sizeof(dt), "Blocked read-only Maia write %.8s %.50s", method, path);
                     dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "MAIA_BLOCKED", dt);
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Maia SDR access is read-only for your role\"}");
                 } else if (launch_maia_proxy(cfd, &g_tx, method, path, raw_path, req, hdr_end, body, body_len, dvbt_role_is_admin(req_role))) {
-                    continue; // cfd now owned by proxy thread
+                    handed_off = 1; goto done_http; // cfd now owned by proxy thread
                 } else {
                     send_json_ex(cfd, 502, "Bad Gateway", NULL, "{\"ok\":false,\"error\":\"Maia SDR proxy busy or offline\"}");
                 }
             } else if (strncmp(path, "/rx/", 4) == 0 || strcmp(path, "/rx") == 0) {
                 if (launch_rx_proxy(cfd, &g_tx, method, raw_path, req, hdr_end, body, body_len, client_ip, is_cf)) {
-                    continue; // cfd now owned by rx_proxy_thread
+                    handed_off = 1; goto done_http; // cfd now owned by rx_proxy_thread
                 }
                 send_json_ex(cfd, 502, "Bad Gateway", NULL, "{\"ok\":false,\"error\":\"RX proxy busy or offline\"}");
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/ws/tx") == 0) {
@@ -6977,11 +7398,12 @@ int main(int argc, char** argv) {
                         send_json_ex(cfd, 503, "Service Unavailable", NULL, "{\"ok\":false,\"error\":\"TX WebSocket already in use\"}");
                     } else if (try_handle_ws_upgrade(cfd, req, &g_tx)) {
                         dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "WS_TX_OPEN", "Browser webcam stream started");
-                        continue; // cfd now owned by ws_tx_ingest_thread
+                        handed_off = 1; goto done_http; // cfd now owned by ws_tx_ingest_thread
                     } else {
                         pthread_mutex_lock(&g_tx.lock);
                         if (g_tx.ws_active > 0) g_tx.ws_active--;
                         pthread_mutex_unlock(&g_tx.lock);
+                        cfd->keep_alive = 0;
                         const char* r400 = "HTTP/1.1 400 Bad Request\r\n" DVBT_SEC_HDRS "Content-Length: 11\r\nConnection: close\r\n\r\nBad Upgrade";
                         send_all(cfd, r400, strlen(r400));
                     }
@@ -7069,8 +7491,7 @@ int main(int argc, char** argv) {
                         if (!rk_clean[0]) {
                             send_json_ex(cfd, 400, "Bad Request", NULL,
                                          "{\"ok\":false,\"error\":\"Stream key must use letters, digits, _ or -\"}");
-                            close(cfd);
-                            continue;
+                            goto done_http;
                         }
                         DvbtKeyAssessment cand_ka;
                         pthread_mutex_lock(&g_tx.lock);
@@ -7084,8 +7505,7 @@ int main(int argc, char** argv) {
                                      cand_ka.code, cand_ka.reason, cand_ka.reason);
                             dvbt_access_log(client_ip, req_user, "admin", "TX_RTMP_KEY_WEAK", cand_ka.reason);
                             send_json_ex(cfd, 400, "Bad Request", NULL, errj);
-                            close(cfd);
-                            continue;
+                            goto done_http;
                         }
                     }
                     if (att > 0.0) att = -att;
@@ -7205,13 +7625,14 @@ int main(int argc, char** argv) {
                 if (!dvbt_role_is_admin(req_role)) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
                 } else {
+                    cfd->keep_alive = 0;
                     perf_handle_get(cfd, raw_path);
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/perf/stream") == 0) {
                 if (!dvbt_role_is_admin(req_role)) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
                 } else if (perf_handle_stream(cfd, raw_path)) {
-                    continue;  // cfd now owned by the perf stream thread
+                    handed_off = 1; goto done_http;  // cfd now owned by the perf stream thread
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/status") == 0) {
                 char j[4096];
@@ -7407,7 +7828,7 @@ int main(int argc, char** argv) {
                                         g_tx.auto_key = 0;
                                     }
                                 } else if (strcmp(src, "udp") == 0 || strcmp(src, "tcp") == 0 || strcmp(src, "file") == 0) {
-                                    snprintf(g_tx.source, sizeof(g_tx.source), "%s", src);
+                                    snprintf(g_tx.source, sizeof(g_tx.source), "%.31s", src);
                                 }
                             }
                             if (eff_std >= 2) {
@@ -7471,7 +7892,11 @@ int main(int argc, char** argv) {
                                 if (fabs(g_tx.freq_mhz - prev_f) > 0.0005) g_tx.retune_req = 1;
                                 if (rf_changed) {
                                     rf_tx_set_atten(g_tx.atten_db);
-                                    if (g_tx.fpga && g_tx.fpga->regs) g_tx.fpga->regs[TX_REG_TX_GAIN] = g_tx.tx_gain_q12;
+                                    if (g_tx.fpga && g_tx.fpga->regs) {
+        g_tx.fpga->regs[TX_REG_TX_GAIN] = g_tx.tx_gain_q12;
+        if (g_tx.fpga->cfr_ok)
+            g_tx.fpga->regs[TX_REG_CFR_CFG] = ((uint32_t)(g_tx.cfr_soft ? 1U : 0U) << 15) | (g_tx.cfr_thresh & 0x7FFFU);
+    }
                                 }
                             } else {
                                 ts_ring_clear(&g_tx.ring);
@@ -7538,16 +7963,32 @@ int main(int argc, char** argv) {
                     dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Blocked remote /api/tx/iq_gain");
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Permission denied\"}");
                 } else {
-                    double iqg = 0.0;
-                    if (json_get_double(body, "iq_gain_db", &iqg) == 0 && isfinite(iqg)) {
-                        if (iqg < -12.0) iqg = -12.0;
-                        if (iqg > 20.0)  iqg = 20.0;
-                        uint16_t q12 = iq_gain_db_to_q12(iqg);
+                    double iqg = 0.0, cfr_t = 0.0;
+                    int cfr_s = 0;
+                    int got_iqg = (json_get_double(body, "iq_gain_db", &iqg) == 0 && isfinite(iqg));
+                    int got_cfr_t = (json_get_double(body, "cfr_thresh", &cfr_t) == 0 && isfinite(cfr_t));
+                    int got_cfr_s = (json_get_bool(body, "cfr_soft", &cfr_s) == 0);
+                    if (got_iqg || got_cfr_t || got_cfr_s) {
                         pthread_mutex_lock(&g_tx.lock);
-                        g_tx.iq_gain_db  = iqg;
-                        g_tx.tx_gain_q12 = q12;
-                        if (!g_tx.sdr_disarmed && g_tx.fpga && g_tx.fpga->regs) g_tx.fpga->regs[TX_REG_TX_GAIN] = q12;
-                        tx_rf_prefs_save(&g_tx);
+                        if (got_iqg) {
+                            if (iqg < -12.0) iqg = -12.0;
+                            if (iqg > 20.0)  iqg = 20.0;
+                            uint16_t q12 = iq_gain_db_to_q12(iqg);
+                            g_tx.iq_gain_db  = iqg;
+                            g_tx.tx_gain_q12 = q12;
+                            if (!g_tx.sdr_disarmed && g_tx.fpga && g_tx.fpga->regs) g_tx.fpga->regs[TX_REG_TX_GAIN] = q12;
+                            tx_rf_prefs_save(&g_tx);
+                        }
+                        if ((got_cfr_t || got_cfr_s) && !g_tx.sdr_disarmed) {
+                            if (got_cfr_t) {
+                                g_tx.cfr_thresh = (uint16_t)(cfr_t < 0.0 ? 0.0 : (cfr_t > 32767.0 ? 32767.0 : (cfr_t + 0.5)));
+                            }
+                            if (got_cfr_s) g_tx.cfr_soft = cfr_s ? 1 : 0;
+                            if (g_tx.fpga && g_tx.fpga->regs && g_tx.fpga->cfr_ok) {
+                                g_tx.fpga->regs[TX_REG_CFR_CFG] = ((uint32_t)(g_tx.cfr_soft ? 1U : 0U) << 15) | (g_tx.cfr_thresh & 0x7FFFU);
+                            }
+                            tx_rf_prefs_save(&g_tx);
+                        }
                         pthread_mutex_unlock(&g_tx.lock);
                     }
                     char j[4096]; build_tx_status_json_ex(&g_tx, j, sizeof(j), can_gain); send_json(cfd, j);
@@ -7693,20 +8134,22 @@ int main(int argc, char** argv) {
                     char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
             } else {
+                cfd->keep_alive = 0;
                 const char* r = "HTTP/1.1 404 Not Found\r\n" DVBT_SEC_HDRS "Content-Length: 9\r\nConnection: close\r\n\r\nNot Found";
                 send_all(cfd, r, strlen(r));
             }
         }
-        close(cfd);
+        }
+    done_http:
+        pthread_mutex_unlock(&g_tx_http_mtx);
+        if (handed_off || !cfd->keep_alive) break;
+        req[req_total] = saved_ch;
+        size_t rem = tot - req_total;
+        if (rem > 0) memmove(req, req + req_total, rem);
+        buf_len = rem;
     }
     free(req);
-
-    close(sfd);
-    pthread_join(mod_tid, NULL);
-    pthread_join(net_tid, NULL);
-    pthread_join(rtmp_tid, NULL);
-    pthread_join(ntp_tid, NULL);
-    rf_tx_mute();
-    tx_fpga_close(&fpga);
-    return 0;
+    if (!handed_off) dvbt_conn_close(cfd);
+    __atomic_fetch_sub(&g_tx_http_workers, 1, __ATOMIC_RELAXED);
+    return NULL;
 }
