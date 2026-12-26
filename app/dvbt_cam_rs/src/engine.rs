@@ -336,25 +336,7 @@ fn decode_optical_bar_rgb24(rgb: &[u8], w: usize, h: usize) -> Option<i64> {
 }
 
 fn count_green_ping_rgb24(rgb: &[u8], w: usize, h: usize) -> i32 {
-    if rgb.len() < w * h * 3 || w < 64 || h < 48 {
-        return 0;
-    }
-    let x0 = (w * 46) / 100;
-    let y0 = (h * 22) / 100;
-    let mut hits = 0i32;
-    for y in y0..h {
-        let row = y * w * 3;
-        for x in x0..w {
-            let i = row + x * 3;
-            let r = rgb[i] as i32;
-            let g = rgb[i + 1] as i32;
-            let b = rgb[i + 2] as i32;
-            if g > 165 && (g - r) > 65 && (g - b) > 65 {
-                hits += 1;
-            }
-        }
-    }
-    hits
+    crate::simd_ops::count_green_ping_rgb24_fast(rgb, w, h)
 }
 
 fn ensure_barcode_font(path: &str) {
@@ -560,51 +542,37 @@ pub fn dvbt2_muxrate_bps(bw_mhz: f64, fec: &str, gi_sel: i32, mod_s: &str, pp: i
         _ => 10632.0,
     };
     let m = normalize_modulation(mod_s);
-    let bps: f64 = match m.as_str() {
-        "256QAM" => 8.0,
-        "64QAM" => 6.0,
-        "16QAM" => 4.0,
-        _ => 2.0,
+    let nf: i32 = match m.as_str() {
+        "256QAM" => 16,
+        "64QAM" => 12,
+        "16QAM" => 8,
+        _ => 4,
     };
     let gi = normalize_gi_sel(gi_sel) as usize;
     let gi_samps = [64, 128, 256, 512, 16, 152, 304][gi];
     let auto_pp = [7, 4, 2, 1, 7, 4, 2][gi];
     let use_pp = if (1..=7).contains(&pp) { pp as usize } else { auto_pp };
-    let pp_tbl: [(i32, i32, i32, bool); 8] = [
-        (0, 0, 0, false),
-        (4, 1522, 1136, true),
-        (2, 1532, 1420, true),
-        (4, 1596, 1420, true),
-        (2, 1602, 1562, true),
-        (4, 1632, 1562, true),
-        (2, 1668, 1668, false),
-        (4, 1646, 1632, true),
+    let pp_tbl: [(i32, i32, bool); 8] = [
+        (0, 0, false),
+        (1522, 1136, true),
+        (1532, 1420, true),
+        (1596, 1420, true),
+        (1602, 1562, true),
+        (1632, 1562, true),
+        (1668, 1668, false),
+        (1646, 1632, true),
     ];
-    let (dy, cd, fc, has_fc) = pp_tbl[use_pp];
+    let (cd, fc, has_fc) = pp_tbl[use_pp];
+    // Match exact 32,400-cell HW-FEC 2K frame params (dvbt2_hwfec_frame_params in dvbt_tx_daemon.c)
+    let rem = 32400 - 8 * 794;
+    let ld = if has_fc {
+        if rem <= fc { 1 } else { 1 + (rem - fc + cd - 1) / cd }
+    } else {
+        (rem + cd - 1) / cd
+    }.clamp(8, 240);
     let fs = bw * (8000000.0 / 7.0);
-    let n_cells_fec = (16200.0 / bps) as i32;
-    let sym_sec = (2048.0 + gi_samps as f64) / fs;
-    let target_l = ((0.085 / sym_sec).round() as i32 - 8).clamp(32, 200);
-    let mut best_l = target_l;
-    let mut best_n = 2;
-    let mut best_score = -1.0e9_f64;
-    let mut l = 28;
-    while l <= 216 {
-        let dc = if has_fc { (l - 1) * cd + fc } else { l * cd };
-        let tot = 6352 + dc;
-        let nf = tot / n_cells_fec;
-        if (2..=128).contains(&nf) {
-            let score = (nf * n_cells_fec) as f64 / (tot as f64) - 0.00015 * ((l - target_l).abs() as f64);
-            if score > best_score {
-                best_score = score;
-                best_l = l;
-                best_n = nf;
-            }
-        }
-        l += dy;
-    }
-    let frame_sec = (2048.0 + ((8 + best_l) * (2048 + gi_samps)) as f64) / fs;
-    (((best_n as f64) * (k_bch - 80.0)) / frame_sec).round() as i32
+    let frame_sec = (2048.0 + ((8 + ld) * (2048 + gi_samps)) as f64) / fs;
+    (((nf as f64) * (k_bch - 80.0)) / frame_sec).round() as i32
 }
 
 pub fn dvbt_muxrate_bps(bw_mhz: f64, fec: &str, gi_sel: i32, mod_s: &str) -> i32 {
@@ -2861,6 +2829,7 @@ fn run_slideshow_feeder(
     let mut items = scan_slideshow_dir(&spec.dir);
     let mut idx: usize = 0;
     let mut consec_fail: usize = 0;
+    let mut fbuf = vec![0u8; frame_bytes]; // Pre-allocated reusable YUV420 frame buffer across clips
 
     while !stop.load(Ordering::Relaxed) {
         if items.is_empty() {
@@ -2925,7 +2894,6 @@ fn run_slideshow_feeder(
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
             if let Ok(mut ch) = cmd.spawn() {
-                let mut fbuf = vec![0u8; frame_bytes];
                 let mut clip_frames: u64 = 0;
                 if let Some(mut out) = ch.stdout.take() {
                     while !stop.load(Ordering::Relaxed) {
@@ -5041,9 +5009,9 @@ impl CamEngine {
             } else {
                 dvbt_muxrate_bps(s.cfg.bw_mhz, &s.cfg.fec_rate, s.cfg.gi_sel, &s.cfg.modulation)
             };
-            // Hard-enforce RF channel bandwidth budget (<= 86% of net MPEG-TS muxrate for V+A,
-            // reserving >= 14% for 188B TS headers, PAT/PMT/SDT/PCR, and CBR VBV headroom).
-            let max_total_kbps = ((muxrate as f64 / 1000.0) * 0.86).floor() as i32;
+            // Hard-enforce RF channel bandwidth budget (<= 82% of net MPEG-TS muxrate for V+A,
+            // reserving >= 18% for 188B TS headers, PAT/PMT/SDT/PCR, and CBR VBV headroom).
+            let max_total_kbps = ((muxrate as f64 / 1000.0) * 0.82).floor() as i32;
             let max_ab = (max_total_kbps * 35 / 100).clamp(32, 320);
             let ab = s.cfg.abitrate_kbps.clamp(32, max_ab);
             let step = if max_total_kbps < 500 { 10 } else { 50 };
@@ -5086,13 +5054,13 @@ impl CamEngine {
             s.stream_got_frames = 0;
 
             let buf_kbps = if use_hevc {
-                // HEVC IDR frames need slightly more VBV headroom (especially on Pascal GTX 10xx NVENC
-                // and x265 strict-cbr) so I-frames never starve and introduce reference artifacts.
-                ((vb as f64) * if is_low_lat { 0.45 } else { 0.55 }).round() as i32
+                // Keep VBV tight (~180-220 ms) so periodic IDR keyframes cross narrow RF channels
+                // smoothly without creating 300-400 ms TX ring bursts and visible RX micro-stutters.
+                ((vb as f64) * if is_low_lat { 0.18 } else { 0.22 }).round() as i32
             } else {
-                ((vb as f64) * if is_low_lat { 0.25 } else { 0.40 }).round() as i32
+                ((vb as f64) * if is_low_lat { 0.14 } else { 0.18 }).round() as i32
             };
-            let buf_kbps = buf_kbps.max(if use_hevc { 350 } else { 250 });
+            let buf_kbps = buf_kbps.max(if use_hevc { 160 } else { 120 });
 
             let vcodec_args: Vec<String> = if use_hevc {
                 if use_nvenc {
@@ -5144,13 +5112,17 @@ impl CamEngine {
                     ]
                 } else {
                     // Always use ultrafast + zerolatency + closed-GOP IDR (open-gop=0) + strict-cbr:
-                    // x265 defaults to open-gop=1 (CRA frames + RASL refs) and cutree/lookahead buffering,
-                    // which causes grey/white artifact frames on live MSE seeking and +300-600ms extra latency.
-                    let ncpu = thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(4).max(2);
-                    let threads = if is_low_lat { ncpu.min(3) } else { ncpu.min(4) };
-                    s.active_encoder = format!("HEVC x265 (CPU · ultrafast · {}T)", threads);
+                    // Enable WPP, cap frame-threads=1 (critical for real-time latency), pin lookahead-threads=1,
+                    // and bind pools strictly to physical cores within a single NUMA/CCX node to keep L2/L3 hot.
+                    let topo = crate::simd_ops::detect_cpu_topology();
+                    let threads = if is_low_lat {
+                        topo.single_node_phys_cores.clamp(2, 6)
+                    } else {
+                        topo.single_node_phys_cores.clamp(2, 8)
+                    };
+                    s.active_encoder = format!("HEVC x265 (CPU · ultrafast · {}P · {})", threads, topo.simd_label);
                     let x265p = format!(
-                        "pools={}:frame-threads=1:open-gop=0:repeat-headers=1:aud=1:bframes=0:b-adapt=0:ref=1:rc-lookahead=0:cutree=0:no-sao=1:early-skip=1:fast-intra=1:no-strong-intra-smoothing=1:ctu=32:max-tu-size=16:strict-cbr=1:keyint={}:min-keyint={}:scenecut=0:vbv-maxrate={}:vbv-bufsize={}:log-level=error",
+                        "pools={}:wpp=1:frame-threads=1:lookahead-threads=1:open-gop=0:repeat-headers=1:aud=1:bframes=0:b-adapt=0:ref=1:rc-lookahead=0:cutree=0:no-sao=1:early-skip=1:fast-intra=1:no-strong-intra-smoothing=1:ctu=32:max-tu-size=16:strict-cbr=1:ipratio=1.20:vbv-init=0.5:keyint={}:min-keyint={}:scenecut=0:vbv-maxrate={}:vbv-bufsize={}:log-level=error",
                         threads, gop, gop, vb, buf_kbps
                     );
                     vec![
@@ -5204,16 +5176,21 @@ impl CamEngine {
                 ]
             } else {
                 let preset = if is_low_lat { "ultrafast" } else { "veryfast" };
-                let ncpu = thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(4).max(2);
-                // Keep x264 frame-level thread count tight: with sliced-threads=0 (single-slice IRD rule),
-                // every extra frame thread adds 1 full frame (33.3 ms) of encoder latency!
-                let threads = if is_low_lat { ncpu.min(2) } else { ncpu.min(3) };
+                let topo = crate::simd_ops::detect_cpu_topology();
+                // Override x264's 1.5x-logical thread over-allocation: cap to physical cores, and
+                // keep frame-level threads tight under sliced-threads=0 (single-slice IRD rule)
+                // where every extra frame thread adds 1 full frame (33.3 ms) of encoder latency!
+                let threads = if is_low_lat {
+                    topo.physical_cores.clamp(2, 2)
+                } else {
+                    topo.physical_cores.clamp(2, 4)
+                };
                 let lookahead = if is_low_lat { 0 } else { 2 };
-                s.active_encoder = format!("x264 (CPU · {} · {}T)", preset, threads);
+                s.active_encoder = format!("x264 (CPU · {} · {}P · {})", preset, threads, topo.simd_label);
                 let x264p = format!(
                     "nal-hrd=cbr:force-cfr=1:pic-struct=1:aud=1:slices=1:sliced-threads=0:\
-                     threads={}:sync-lookahead=0:bframes=0:rc-lookahead={}:\
-                     keyint={}:min-keyint={}:scenecut=0:vbv-maxrate={}:vbv-bufsize={}:repeat-headers=1",
+                     threads={}:lookahead-threads=1:sync-lookahead=0:bframes=0:rc-lookahead={}:\
+                     ipratio=1.20:vbv-init=0.5:keyint={}:min-keyint={}:scenecut=0:vbv-maxrate={}:vbv-bufsize={}:repeat-headers=1",
                     threads, lookahead, gop, gop, vb, buf_kbps
                 );
                 vec![
@@ -5402,7 +5379,7 @@ impl CamEngine {
                 "-c:a".to_string(), acodec.to_string(), "-b:a".to_string(), format!("{}k", ab),
                 "-ar".to_string(), "48000".to_string(), "-ac".to_string(), "2".to_string(),
                 "-flush_packets".to_string(), "1".to_string(),
-                "-muxdelay".to_string(), "0.25".to_string(), "-muxpreload".to_string(), "0.25".to_string(),
+                "-muxdelay".to_string(), "0.10".to_string(), "-muxpreload".to_string(), "0.10".to_string(),
                 "-max_interleave_delta".to_string(), "50000".to_string(),
                 "-f".to_string(), "mpegts".to_string(), "-mpegts_flags".to_string(), "+resend_headers".to_string(),
                 "-mpegts_transport_stream_id".to_string(), "435".to_string(),
@@ -5818,8 +5795,12 @@ impl CamEngine {
                     "dvbt-cam Rust (Chromium --app)"
                 },
             );
+            let topo = crate::simd_ops::detect_cpu_topology();
             rep.set("os", s.devices.os_name.as_str());
-            rep.set("cpu_count", thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+            rep.set("cpu_count", topo.logical_cores as usize);
+            rep.set("physical_cores", topo.physical_cores as usize);
+            rep.set("single_node_phys_cores", topo.single_node_phys_cores as usize);
+            rep.set("simd", topo.simd_label);
             rep.set("mode", s.mode.as_str());
             let mut safe_cfg = s.cfg.to_json(false);
             if !s.cfg.sdr_ip.is_empty() {

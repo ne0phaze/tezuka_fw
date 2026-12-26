@@ -259,7 +259,8 @@ if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name e
             # AD9363A/AD9361 does its own RF quadrature & DC tracking; disabling unused ADI FPGA
             # IQ/DC correction multipliers frees ~10% LUT & ~13% DSP for 100% HW-FEC DVB-T + DVB-T2.
             set_property -dict [list CONFIG.ADC_IQCORRECTION_DISABLE {1} \\
-                CONFIG.DAC_IQCORRECTION_DISABLE {1} CONFIG.ADC_DCFILTER_DISABLE {1}] [get_bd_cells axi_ad9361]
+                CONFIG.DAC_IQCORRECTION_DISABLE {1} CONFIG.ADC_DCFILTER_DISABLE {1} \\
+                CONFIG.TDD_DISABLE {1} CONFIG.ADC_USERPORTS_DISABLE {1} CONFIG.DAC_USERPORTS_DISABLE {1}] [get_bd_cells axi_ad9361]
         }
         add_dvbt_rx_to_tezuka_bd "$dvbt_repo/rtl"
         add_dvbt_tx_to_tezuka_bd "$dvbt_repo/rtl"

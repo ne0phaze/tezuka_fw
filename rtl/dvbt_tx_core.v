@@ -44,6 +44,13 @@ module dvbt_tx_core #(
     input  wire [15:0] tx_gain,      // Q12 digital output scale (4096 = 1.0x)
     input  wire [14:0] cfr_thresh,   // Radial CFR ceiling in DAC LSBs (0 = bypassed, e.g. 28000)
     input  wire        cfr_soft,     // 0 = hard radial limit (optimal before FIR), 1 = 2-slope soft knee
+    input  wire        dpd_en,       // 0 = bypass PA DPD LUT, 1 = enable post-interpolator AM-AM/AM-PM DPD
+    input  wire        dpd_wr_clk,   // AXI clock (100 MHz) for DPD LUT Port A
+    input  wire        dpd_wr_en,
+    input  wire [6:0]  dpd_wr_addr,
+    input  wire [31:0] dpd_wr_data,
+    input  wire [6:0]  dpd_rd_addr,
+    output wire [31:0] dpd_rd_data,
 
     // Upstream interface from util_ad9361_dac_upack
     output wire        upack_rd_en,
@@ -77,6 +84,7 @@ module dvbt_tx_core #(
     output reg  [31:0] underrun_count,
     output reg  [31:0] clip_count,
     output reg  [31:0] cfr_clip_count,
+    output reg  [31:0] dpd_clip_count,
     output reg  [15:0] hdr_err_count,
     output reg  [15:0] seq_err_count
 );
@@ -731,6 +739,31 @@ module dvbt_tx_core #(
         .out_clip   (tx_nb_clip)
     );
 
+    // Stage 5: Optional Memoryless PA Pre-Distortion (DPD) Complex AM-AM / AM-PM LUT
+    wire               tx_dpd_valid;
+    wire               tx_dpd_clip;
+    wire signed [15:0] tx_dpd_i;
+    wire signed [15:0] tx_dpd_q;
+
+    tx_dpd_lut u_tx_dpd_lut (
+        .wr_clk      (dpd_wr_clk),
+        .wr_en       (dpd_wr_en),
+        .wr_addr     (dpd_wr_addr),
+        .wr_data     (dpd_wr_data),
+        .rd_addr_axi (dpd_rd_addr),
+        .rd_data_axi (dpd_rd_data),
+        .clk         (clk),
+        .rst_n       (core_rst_n),
+        .dpd_en      (dpd_en),
+        .in_valid    (tx_nb_valid),
+        .in_i        (tx_nb_i),
+        .in_q        (tx_nb_q),
+        .out_valid   (tx_dpd_valid),
+        .out_i       (tx_dpd_i),
+        .out_q       (tx_dpd_q),
+        .out_clip    (tx_dpd_clip)
+    );
+
     // ------------------------------------------------------------------------
     // Main Sequential Control Logic
     // ------------------------------------------------------------------------
@@ -826,6 +859,7 @@ module dvbt_tx_core #(
             underrun_count   <= 32'd0;
             clip_count       <= 32'd0;
             cfr_clip_count   <= 32'd0;
+            dpd_clip_count   <= 32'd0;
             hdr_err_count    <= 16'd0;
             seq_err_count    <= 16'd0;
         end else begin
@@ -1098,11 +1132,13 @@ module dvbt_tx_core #(
                 gi_out_q <= sat16_21(sc_q_21);
             end
 
-            // Count clipped output samples across baseband gain, 3x FIR & narrowband HB stages
-            if ((gi_out_valid && gi_out_clip) || (interp3_en && tx_fir_clip) || ((nb_div != 2'd0) && tx_nb_clip))
+            // Count clipped output samples across baseband gain, 3x FIR, narrowband HB & PA DPD stages
+            if ((gi_out_valid && gi_out_clip) || (interp3_en && tx_fir_clip) || ((nb_div != 2'd0) && tx_nb_clip) || (dpd_en && tx_dpd_clip))
                 clip_count <= clip_count + 32'd1;
             if (cfr_s1_valid && cfr_hit)
                 cfr_clip_count <= cfr_clip_count + 32'd1;
+            if (dpd_en && tx_dpd_clip)
+                dpd_clip_count <= dpd_clip_count + 32'd1;
         end
     end
 
@@ -1110,8 +1146,8 @@ module dvbt_tx_core #(
     assign fifo_underrun = underrun_latched;
 
     // Bypass mux: enable=0 -> stock Tezuka raw IQ TX; enable=1 -> FPGA DVB-T TX
-    assign dac_valid_out = enable ? tx_nb_valid : upack_rd_valid;
-    assign dac_i_out     = enable ? tx_nb_i     : upack_i_in;
-    assign dac_q_out     = enable ? tx_nb_q     : upack_q_in;
+    assign dac_valid_out = enable ? tx_dpd_valid : upack_rd_valid;
+    assign dac_i_out     = enable ? tx_dpd_i     : upack_i_in;
+    assign dac_q_out     = enable ? tx_dpd_q     : upack_q_in;
 
 endmodule

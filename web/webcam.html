@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tezuka · DVB-T Webcam v1.16.0</title>
+<title>Tezuka · DVB-T Webcam v1.17.0</title>
 <style>
   :root {
     color-scheme: dark;
@@ -362,7 +362,7 @@
 <header>
   <h1>Tezuka &middot; DVB-T Webcam</h1>
   <div class="badges">
-    <span class="badge" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--accent);border-color:color-mix(in oklab, var(--accent) 45%, transparent);" title="Tezuka dvbt-cam Desktop Studio Version">v1.16.0</span>
+    <span class="badge" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--accent);border-color:color-mix(in oklab, var(--accent) 45%, transparent);" title="Tezuka dvbt-cam Desktop Studio Version">v1.17.0</span>
     <span id="b-cam" class="badge">WEBCAM: IDLE</span>
     <span id="b-tx" class="badge">SDR TX: --</span>
     <span id="b-rx" class="badge">SDR RX: --</span>
@@ -436,12 +436,12 @@
         <button type="button" class="sm rx-ntsc-ch" data-f="1280.000" data-m="ntsc_fm" data-a="6.0">1280 FM</button>
         <label style="display:flex;align-items:center;gap:3px;margin:0;cursor:pointer;"><input type="checkbox" id="f-rx-ntsc-color" checked>Color</label>
         <label style="display:flex;align-items:center;gap:3px;margin:0;cursor:pointer;"><input type="checkbox" id="f-rx-ntsc-inv">Inv</label>
-        <select id="f-rx-ntsc-aud" style="width:auto;padding:2px 5px;font-size:0.72rem;" title="FM Audio Subcarrier">
-          <option value="4.5" selected>4.5M Aud</option>
-          <option value="5.8">5.8M Aud</option>
-          <option value="6.0">6.0M Aud</option>
-          <option value="6.5">6.5M Aud</option>
-          <option value="0">Audio Off</option>
+        <select id="f-rx-ntsc-aud" style="width:auto;padding:2px 5px;font-size:0.72rem;" title="FM Audio Subcarrier Offset (RF channel is 6 MHz AM-VSB / 14 MHz FM-ATV)">
+          <option value="4.5" selected>Sound: 4.5 MHz</option>
+          <option value="5.8">Sound: 5.8 MHz</option>
+          <option value="6.0">Sound: 6.0 MHz</option>
+          <option value="6.5">Sound: 6.5 MHz</option>
+          <option value="0">Sound: Off</option>
         </select>
         <button type="button" class="sm primary" id="btn-rx-ntsc-tune">Tune</button>
         <button type="button" class="sm" id="btn-rx-ntsc-mute">Unmute</button>
@@ -1569,29 +1569,24 @@ function calcDvbtMuxBps(bwMhz, fecStr, giSel, modStr = 'QPSK') {
 
 function calcDvbt2MuxBps(bwMhz, fecStr, giSel, modStr = 'QPSK', pp = 0) {
   const kBchMap = { '1/2': 7032, '3/5': 9552, '2/3': 10632, '3/4': 11712, '4/5': 12432, '5/6': 13152 };
-  const mBits = { 'QPSK': 2, '16QAM': 4, '64QAM': 6, '256QAM': 8 }[modStr] || 2;
+  const nfMap = { 'QPSK': 4, '16QAM': 8, '64QAM': 12, '256QAM': 16 };
   const gLens = [64, 128, 256, 512, 16, 152, 304];
   const gi = (giSel >= 0 && giSel <= 6) ? giSel : 0;
   const gLen = gLens[gi];
   const autoPp = [7, 4, 2, 1, 7, 4, 2][gi] || 7;
   const usePp = (pp >= 1 && pp <= 7) ? pp : autoPp;
-  const ppTbl = [null, {dy:4,cd:1522,fc:1136,h:1},{dy:2,cd:1532,fc:1420,h:1},{dy:4,cd:1596,fc:1420,h:1},{dy:2,cd:1602,fc:1562,h:1},{dy:4,cd:1632,fc:1562,h:1},{dy:2,cd:1668,fc:1668,h:0},{dy:4,cd:1646,fc:1632,h:1}][usePp];
+  const ppTbl = [null, {cd:1522,fc:1136,h:1},{cd:1532,fc:1420,h:1},{cd:1596,fc:1420,h:1},{cd:1602,fc:1562,h:1},{cd:1632,fc:1562,h:1},{cd:1668,fc:1668,h:0},{cd:1646,fc:1632,h:1}][usePp];
+  const nf = nfMap[modStr] || 4;
+  const rem = 32400 - 8 * 794;
+  let ld = ppTbl.h
+    ? (rem <= ppTbl.fc ? 1 : 1 + Math.ceil((rem - ppTbl.fc) / ppTbl.cd))
+    : Math.ceil(rem / ppTbl.cd);
+  if (ld < 8) ld = 8;
+  if (ld > 240) ld = 240;
   const fs = (parseFloat(bwMhz) || 2.0) * (8e6 / 7);
-  const nCellsFec = 16200 / mBits;
-  const symSec = (2048 + gLen) / fs;
-  const targetL = Math.max(32, Math.min(200, Math.round(0.085 / symSec) - 8));
-  let bestL = targetL, bestN = 2, bestScore = -1e9;
-  for (let l = 28; l <= 216; l += ppTbl.dy) {
-    const dc = ppTbl.h ? ((l - 1) * ppTbl.cd + ppTbl.fc) : (l * ppTbl.cd);
-    const tot = 6352 + dc;
-    const nf = Math.floor(tot / nCellsFec);
-    if (nf < 2 || nf > 128) continue;
-    const score = (nf * nCellsFec) / tot - 0.00015 * Math.abs(l - targetL);
-    if (score > bestScore) { bestScore = score; bestL = l; bestN = nf; }
-  }
-  const frameSec = (2048 + (8 + bestL) * (2048 + gLen)) / fs;
+  const frameSec = (2048 + (8 + ld) * (2048 + gLen)) / fs;
   const kBch = kBchMap[fecStr] || 10632;
-  return Math.round((bestN * (kBch - 80)) / frameSec);
+  return Math.round((nf * (kBch - 80)) / frameSec);
 }
 
 let fpgaHasV5 = false;
@@ -1735,7 +1730,7 @@ function updateBitrateBounds(autoAdjust = false) {
     }
     $('f-ab').value = String(ab);
   }
-  const maxSafeTotal = Math.floor(muxKbps * 0.86);
+  const maxSafeTotal = Math.floor(muxKbps * 0.82);
   if (ab > Math.floor(maxSafeTotal * 0.35)) {
     const abSel = $('f-ab');
     if (abSel) {
@@ -2440,13 +2435,6 @@ document.querySelectorAll('.prof-btn').forEach(b => b.addEventListener('click', 
 }));
 $('f-std')?.addEventListener('change', () => {
   savedModApplied = true;
-  const st = $('f-std')?.value || 'dvbt';
-  const fe = $('f-tx-freq');
-  if (fe) {
-    const cf = parseFloat(fe.value) || 434.0;
-    if (st === 'ntsc_am' && (false)) fe.value = '434.000';
-    else if (st === 'ntsc_fm' && cf < 900) fe.value = '1280.000';
-  }
   syncTxStdUi();
   updateBitrateBounds(true);
   updateActiveButtons(collectCfg());
@@ -4832,7 +4820,7 @@ function startRxWebCodecs(streamUrl) {
   if (!('VideoDecoder' in window) || !('EncodedVideoChunk' in window)) return false;
   const cvs = $('rx-wc-canvas');
   if (!cvs) return false;
-  const ctx = cvs.getContext('2d', { alpha: false, desynchronized: true });
+  const ctx = cvs.getContext('2d', { alpha: false });
   if (!ctx) return false;
   $('rx-vid').style.display = 'none';
   if ($('rx-canvas')) $('rx-canvas').style.display = 'none';
@@ -4849,7 +4837,7 @@ function startRxWebCodecs(streamUrl) {
   rxWcGotKey = false;
   rxWcFrames = 0;
   rxWcLastCfg = null;
-  let wcWinFrames = 0, wcWinT0 = performance.now(), wcFps = 0, wcHwLabel = 'WC', wcConfiguring = false, wcPendingKey = null;
+  let wcWinFrames = 0, wcWinT0 = performance.now(), wcFps = 0, wcHwLabel = 'WC', wcConfiguring = false, wcPendingKey = null, wcErrsSinceFrame = 0;
 
   function playWcAudio(buf) {
     if (rxHevcWasmMuted || !rxUsingWc) return;
@@ -4889,6 +4877,7 @@ function startRxWebCodecs(streamUrl) {
           ctx.drawImage(frame, 0, 0, fw, fh);
           rxWcCanvasReady = true;
           rxWcFrames++;
+          wcErrsSinceFrame = 0;
           wcWinFrames++;
           const nowT = performance.now();
           if (nowT - wcWinT0 >= 1000) {
@@ -4904,8 +4893,14 @@ function startRxWebCodecs(streamUrl) {
       error: () => {
         rxWcConfigured = false;
         rxWcGotKey = false;
+        wcErrsSinceFrame++;
+        if (rxWcLastCfg && rxWcFrames > 0 && wcErrsSinceFrame <= 4) {
+          cfgDec(rxWcLastCfg.codec, rxWcLastCfg.avcc, wcHwLabel !== 'GPU');
+          return;
+        }
         if (wcHwLabel === 'GPU' && rxWcLastCfg) {
           wcHwLabel = 'WC';
+          wcErrsSinceFrame = 0;
           cfgDec(rxWcLastCfg.codec, rxWcLastCfg.avcc, true);
           return;
         }
@@ -4971,7 +4966,7 @@ function startRxWebCodecs(streamUrl) {
       }
       if (!rxWcConfigured || !rxWcDecoder || rxWcDecoder.state !== 'configured') return;
       if (!rxWcGotKey) { if (!isKey) return; rxWcGotKey = true; }
-      if (!isKey && rxWcDecoder.decodeQueueSize > 4) { rxWcGotKey = false; return; }
+      if (!isKey && rxWcDecoder.decodeQueueSize > 16) { rxWcGotKey = false; return; }
       try { rxWcDecoder.decode(new EncodedVideoChunk({ type: isKey ? 'key' : 'delta', timestamp: ptsUs, data })); } catch (e) { rxWcGotKey = false; }
     },
     (audBuf) => { if (rxWcAbort === ac) playWcAudio(audBuf); },
@@ -5052,7 +5047,7 @@ async function startRxMonitor() {
           canvas: cvs,
           url: rawStreamUrl,
           wasmUrl: `${window.location.origin}/hevc_dec.wasm?v=1`,
-          workerUrl: `${window.location.origin}/hevc_dec_worker.js?v=2`,
+          workerUrl: `${window.location.origin}/hevc_dec_worker.js?v=3`,
           muted: rxHevcWasmMuted,
           onInfo: (info) => {
             if (rxHevcWasm !== hp) return;
@@ -6675,6 +6670,7 @@ async function pollLoop() {
           const uiRxModeVal = (isNtscRx && !(r.ntsc && r.ntsc.auto_active)) ? r.rx_mode : (r.rx_standard || rxActiveMode);
           const prevCodec = rxLastVideoCodec;
           rxLastVideoCodec = r.video_codec || '';
+          if (rxLastVideoCodec && rxLastVideoCodec !== prevCodec) rxWcFailed = false;
           const modeSel = $('f-rx-mode');
           if (modeSel) {
             const oT2 = modeSel.querySelector('option[value="dvbt2"]');
@@ -10060,7 +10056,11 @@ function runTaskManagerPopout() {
   async function applyRxModeFromApp(modeOverride, freqOverride, audOverride) {
     const mode = modeOverride || ($('f-rx-mode')?.value || 'auto');
     if ($('f-rx-mode')) $('f-rx-mode').value = mode;
+    const wasNtsc = (rxActiveMode === 'ntsc_am' || rxActiveMode === 'ntsc_fm');
     if (freqOverride && $('f-rx-ntsc-freq')) $('f-rx-ntsc-freq').value = String(freqOverride);
+    else if (!wasNtsc && (mode === 'ntsc_am' || mode === 'ntsc_fm') && rxLastDvbtFreqMhz > 0 && $('f-rx-ntsc-freq')) {
+      $('f-rx-ntsc-freq').value = Number(rxLastDvbtFreqMhz).toFixed(3);
+    }
     if (audOverride !== undefined && $('f-rx-ntsc-aud')) $('f-rx-ntsc-aud').value = String(audOverride);
     const isNtsc = (mode === 'ntsc_am' || mode === 'ntsc_fm');
     const bar = $('rx-ntsc-bar');

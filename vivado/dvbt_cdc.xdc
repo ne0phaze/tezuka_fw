@@ -38,6 +38,6 @@ set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvb
 set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/rst_q_reg}] -to [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/fec_rst_sync_reg*}] 15.0
 set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/fec_rst_sync_reg[1]}] -to [get_cells -hier -filter {NAME =~ *dvbt_rx_0*u_dvbt_rx_fec/fec_ready_iq_reg[0]}] 15.0
 
-# 5. Dedicated HW-FEC DVB-T2 (100 MHz s_axi_aclk <-> 6.857 MHz iq_clk) async FIFO gray pointers
-set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_*_0*u_t2_*_fifo/wgray_reg*}] -to [get_cells -hier -filter {NAME =~ *dvbt_*_0*u_t2_*_fifo/fifo_wgray_r1_reg*}] 8.0
-set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_*_0*u_t2_*_fifo/rgray_reg*}] -to [get_cells -hier -filter {NAME =~ *dvbt_*_0*u_t2_*_fifo/fifo_rgray_w1_reg*}] 8.0
+# 5. Dedicated HW-FEC DVB-T2 & NTSC Audio (100 MHz s_axi_aclk <-> iq_clk) async FIFO gray pointers
+set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_*_0*u_t2_*_fifo/wgray_reg* || NAME =~ *dvbt_rx_0*u_ntsc_aud_fifo/wgray_reg*}] -to [get_cells -hier -filter {NAME =~ *dvbt_*_0*u_t2_*_fifo/fifo_wgray_r1_reg* || NAME =~ *dvbt_rx_0*u_ntsc_aud_fifo/fifo_wgray_r1_reg*}] 8.0
+set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvbt_*_0*u_t2_*_fifo/rgray_reg* || NAME =~ *dvbt_rx_0*u_ntsc_aud_fifo/rgray_reg*}] -to [get_cells -hier -filter {NAME =~ *dvbt_*_0*u_t2_*_fifo/fifo_rgray_w1_reg* || NAME =~ *dvbt_rx_0*u_ntsc_aud_fifo/fifo_rgray_w1_reg*}] 8.0

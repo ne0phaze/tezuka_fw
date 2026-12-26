@@ -69,13 +69,15 @@ self.onmessage = async (ev) => {
   }
 
   if (msg.type === 'encode') {
+    const inBuf = msg.buffer;
     if (!mod || !cfg) {
-      self.postMessage({ type: 'drop', tsUs: msg.tsUs || 0 });
+      if (inBuf) self.postMessage({ type: 'drop', tsUs: msg.tsUs || 0, recycleBuf: inBuf }, [inBuf]);
+      else self.postMessage({ type: 'drop', tsUs: msg.tsUs || 0 });
       return;
     }
     const t0 = performance.now();
     try {
-      const src = new Uint8Array(msg.buffer);
+      const src = new Uint8Array(inBuf);
       const stPtr = mod._enc_get_staging_ptr();
       mod.HEAPU8.set(src, stPtr);
 
@@ -99,7 +101,7 @@ self.onmessage = async (ev) => {
       }
 
       if (outLen <= 0) {
-        self.postMessage({ type: 'drop', tsUs: msg.tsUs || 0, rc: outLen });
+        self.postMessage({ type: 'drop', tsUs: msg.tsUs || 0, rc: outLen, recycleBuf: inBuf }, [inBuf]);
         return;
       }
 
@@ -108,11 +110,12 @@ self.onmessage = async (ev) => {
       const outCopy = new Uint8Array(outLen);
       outCopy.set(mod.HEAPU8.subarray(outPtr, outPtr + outLen));
       self.postMessage(
-        { type: 'chunk', data: outCopy, isKey, tsUs: msg.tsUs || 0, encodeMs: dtMs, speed: cfg.speed },
-        [outCopy.buffer]
+        { type: 'chunk', data: outCopy, isKey, tsUs: msg.tsUs || 0, encodeMs: dtMs, speed: cfg.speed, recycleBuf: inBuf },
+        [outCopy.buffer, inBuf]
       );
     } catch (e) {
-      self.postMessage({ type: 'error', message: 'WASM encode error: ' + (e && e.message ? e.message : String(e)) });
+      if (inBuf) self.postMessage({ type: 'error', message: 'WASM encode error: ' + (e && e.message ? e.message : String(e)), recycleBuf: inBuf }, [inBuf]);
+      else self.postMessage({ type: 'error', message: 'WASM encode error: ' + (e && e.message ? e.message : String(e)) });
     }
     return;
   }

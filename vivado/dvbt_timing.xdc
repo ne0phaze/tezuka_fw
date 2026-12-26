@@ -1,5 +1,5 @@
 # ============================================================================
-# Timing constraints for the Tezuka DVB-T RX/TX cores in the Tezuka libre BD
+# Timing constraints for the WW7ATS DVB-T RX/TX cores in the Tezuka libre BD
 # (added to constrs_1 by integrate_dvbt_rx.tcl step 9; implementation only, LATE)
 # ============================================================================
 #
@@ -37,6 +37,10 @@ set dvbt_core_cells [get_cells -quiet -hier -filter { IS_PRIMITIVE && IS_SEQUENT
 set_multicycle_path -setup 4 -from $dvbt_iq_clks -to $dvbt_core_cells
 set_multicycle_path -hold  3 -from $dvbt_iq_clks -to $dvbt_core_cells
 
-# Clock-domain crossings (AXI-Lite <-> divclk) are NOT constrained here: they
-# are in vivado/dvbt_cdc.xdc (req/ack handshakes + snapshot banks, every rule
-# with both -from and -to). A false path here would override those bounds.
+# Clock-domain crossings (AXI-Lite <-> divclk) are constrained in vivado/dvbt_cdc.xdc.
+# Dual-clock TDP BRAMs (TX PA DPD LUT static write -> iq_clk read, and RX 54-bin
+# Channel Tap iq_clk write -> AXI read) are async across their two ports while both
+# same-clock paths remain fully timed.
+set dvbt_axi_clks [get_clocks -quiet -of_objects [get_pins -quiet {i_system_wrapper/system_i/dvbt_rx_0/s_axi_aclk i_system_wrapper/system_i/dvbt_tx_0/s_axi_aclk}]]
+set_false_path -quiet -from $dvbt_axi_clks -through [get_cells -quiet -hier -filter {NAME =~ *dvbt_tx_0*u_tx_dpd_lut/dpd_mem_reg*}] -to $dvbt_iq_clks
+set_false_path -quiet -from $dvbt_iq_clks  -through [get_cells -quiet -hier -filter {NAME =~ *dvbt_rx_0*ch_tap_ram_reg*}] -to $dvbt_axi_clks

@@ -42,6 +42,7 @@ proc add_dvbt_tx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt_tx_tps.v" \
         "${dvbt_rtl_dir}/interp3_fir.v" \
         "${dvbt_rtl_dir}/nb_interp_hb.v" \
+        "${dvbt_rtl_dir}/tx_dpd_lut.v" \
         "${dvbt_rtl_dir}/dvbt_async_fifo.v" \
     ]
     if {$t2_hwfec} {
@@ -88,6 +89,10 @@ proc add_dvbt_tx_to_tezuka_bd { dvbt_rtl_dir } {
         CONFIG.throttle_scheme {nonrealtime} \
         CONFIG.number_of_stages_using_block_ram_for_data_and_phase_factors {3} \
     ] $xfft_tx
+    if {$t2_unified} {
+        # Trade +5 free DSP48E1s for ~400 fewer LUTs in Unified Core
+        set_property CONFIG.complex_mult_type {use_mults_performance} $xfft_tx
+    }
 
     # 3. Instantiate dvbt_tx_axi module reference
     set dvbt_tx [create_bd_cell -type module -reference dvbt_tx_axi dvbt_tx_0]

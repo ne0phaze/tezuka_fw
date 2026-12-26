@@ -474,88 +474,8 @@ def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, 
     fpga_util = os.path.join(rel_dir, fpga_util_name)
     if os.path.exists(fpga_util):
         shutil.copy2(fpga_util, os.path.join(sd_dvbt, "fpga_util.json"))
-    # Pre-seed Hybrid DVB-T / DVB-T2 Core v1.0 plugin under sdimg/dvbt/cores/ for 1-click hot-swap
-    hyb_bin_name = "system_top_v9_1_dvbt2_plutoskyr2.bin" if "plutoskyr2" in bitstream_name else "system_top_v9_1_dvbt2.bin"
-    hyb_util_name = "fpga_util_v9_1_dvbt2_plutoskyr2.json" if "plutoskyr2" in bitstream_name else "fpga_util_v9_1_dvbt2.json"
-    hyb_bin = os.path.join(rel_dir, hyb_bin_name)
-    if os.path.exists(hyb_bin):
-        sd_cores = os.path.join(sd_dvbt, "cores")
-        os.makedirs(sd_cores, exist_ok=True)
-        shutil.copy2(hyb_bin, os.path.join(sd_cores, "tezuka_dvbt2.bin"))
-        hyb_util = os.path.join(rel_dir, hyb_util_name)
-        if os.path.exists(hyb_util):
-            shutil.copy2(hyb_util, os.path.join(sd_cores, "tezuka_dvbt2_util.json"))
-        with open(os.path.join(sd_cores, "tezuka_dvbt2.json"), "w", encoding="utf-8") as cf:
-            cf.write(
-                '{\n'
-                '  "id": "tezuka_dvbt2",\n'
-                '  "name": "Tezuka Hybrid DVB-T / DVB-T2 Core v1.0",\n'
-                '  "version": "1.0",\n'
-                '  "hybrid": true,\n'
-                '  "description": "Hybrid Combined DVB-T + DVB-T2 (2K Short LDPC, P1 Auto-Detect, H.264 / H.265 HEVC, 7 GIs, Analog NTSC) — Maia-Free",\n'
-                '  "bin": "/boot/dvbt/cores/tezuka_dvbt2.bin",\n'
-                '  "util": "/boot/dvbt/cores/tezuka_dvbt2_util.json",\n'
-                '  "rx_modes": ["dvbt", "dvbt2", "ntsc_am", "ntsc_fm"],\n'
-                '  "tx_modes": ["dvbt", "dvbt2"],\n'
-                '  "maia": false,\n'
-                '  "dvbt_rx_axi": true,\n'
-                '  "dvbt_tx_axi": true\n'
-                '}\n'
-            )
-    hw_t2_bin_name = "system_top_v10_dvbt2_hwfec_plutoskyr2.bin" if "plutoskyr2" in bitstream_name else "system_top_v10_dvbt2_hwfec.bin"
-    hw_t2_util_name = "fpga_util_v10_dvbt2_hwfec_plutoskyr2.json" if "plutoskyr2" in bitstream_name else "fpga_util_v10_dvbt2_hwfec.json"
-    hw_t2_bin = os.path.join(rel_dir, hw_t2_bin_name)
-    if os.path.exists(hw_t2_bin):
-        sd_cores = os.path.join(sd_dvbt, "cores")
-        os.makedirs(sd_cores, exist_ok=True)
-        shutil.copy2(hw_t2_bin, os.path.join(sd_cores, "tezuka_dvbt2_hw.bin"))
-        hw_t2_util = os.path.join(rel_dir, hw_t2_util_name)
-        if os.path.exists(hw_t2_util):
-            shutil.copy2(hw_t2_util, os.path.join(sd_cores, "tezuka_dvbt2_hw_util.json"))
-        with open(os.path.join(sd_cores, "tezuka_dvbt2_hw.json"), "w", encoding="utf-8") as cf:
-            cf.write(
-                '{\n'
-                '  "id": "tezuka_dvbt2_hw",\n'
-                '  "name": "Tezuka Dedicated HW-FEC DVB-T2 Core v1.0",\n'
-                '  "version": "1.0",\n'
-                '  "hybrid": false,\n'
-                '  "description": "100% FPGA Hardware-FEC DVB-T2 2K TX & RX (QPSK/16/64/256-QAM, 1-6 MHz, P=30 QC-LDPC + GF(2^14) BCH, <5% ARM CPU) — Maia-Free",\n'
-                '  "bin": "/boot/dvbt/cores/tezuka_dvbt2_hw.bin",\n'
-                '  "util": "/boot/dvbt/cores/tezuka_dvbt2_hw_util.json",\n'
-                '  "rx_modes": ["dvbt2", "ntsc_am", "ntsc_fm"],\n'
-                '  "tx_modes": ["dvbt2", "dvbt"],\n'
-                '  "maia": false,\n'
-                '  "dvbt_rx_axi": true,\n'
-                '  "dvbt_tx_axi": true\n'
-                '}\n'
-            )
-    hyb2_bin_name = "system_top_v2_hybrid_plutoskyr2.bin" if "plutoskyr2" in bitstream_name else "system_top_v2_hybrid.bin"
-    hyb2_util_name = "fpga_util_v2_hybrid_plutoskyr2.json" if "plutoskyr2" in bitstream_name else "fpga_util_v2_hybrid.json"
-    hyb2_bin = os.path.join(rel_dir, hyb2_bin_name)
-    if os.path.exists(hyb2_bin):
-        sd_cores = os.path.join(sd_dvbt, "cores")
-        os.makedirs(sd_cores, exist_ok=True)
-        shutil.copy2(hyb2_bin, os.path.join(sd_cores, "tezuka_hybrid_v2.bin"))
-        hyb2_util = os.path.join(rel_dir, hyb2_util_name)
-        if os.path.exists(hyb2_util):
-            shutil.copy2(hyb2_util, os.path.join(sd_cores, "tezuka_hybrid_v2_util.json"))
-        with open(os.path.join(sd_cores, "tezuka_hybrid_v2.json"), "w", encoding="utf-8") as cf:
-            cf.write(
-                '{\n'
-                '  "id": "tezuka_hybrid_v2",\n'
-                '  "name": "Tezuka Hybrid DVB-T / DVB-T2 Core v2.0 (HW-FEC RX)",\n'
-                '  "version": "2.0",\n'
-                '  "hybrid": true,\n'
-                '  "description": "All-in-one core: 100% HW-FEC DVB-T + DVB-T2 RX (1-6 MHz, P1 auto-switch) + Analog NTSC RX + 100% HW-FEC DVB-T TX (1-8 MHz) & Hybrid DVB-T2 TX",\n'
-                '  "bin": "/boot/dvbt/cores/tezuka_hybrid_v2.bin",\n'
-                '  "util": "/boot/dvbt/cores/tezuka_hybrid_v2_util.json",\n'
-                '  "rx_modes": ["dvbt", "dvbt2", "ntsc_am", "ntsc_fm"],\n'
-                '  "tx_modes": ["dvbt", "dvbt2"],\n'
-                '  "maia": false,\n'
-                '  "dvbt_rx_axi": true,\n'
-                '  "dvbt_tx_axi": true\n'
-                '}\n'
-            )
+    # Pre-seed Unified 100% HW-FEC DVB-T + DVB-T2 Core under sdimg/dvbt/cores/ for 1-click hot-swap
+    # (Obsolete intermediate cores tezuka_dvbt2 / tezuka_dvbt2_hw / tezuka_hybrid_v2 are no longer bundled.)
     uni_bin_name = "system_top_v1_unified_plutoskyr2.bin" if "plutoskyr2" in bitstream_name else "system_top_v1_unified.bin"
     uni_util_name = "fpga_util_v1_unified_plutoskyr2.json" if "plutoskyr2" in bitstream_name else "fpga_util_v1_unified.json"
     uni_bin = os.path.join(rel_dir, uni_bin_name)
@@ -570,10 +490,10 @@ def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, 
             cf.write(
                 '{\n'
                 '  "id": "tezuka_unified",\n'
-                '  "name": "Unified 100% HW-FEC DVB-T + DVB-T2 Core v1.0",\n'
-                '  "version": "1.0",\n'
+                '  "name": "Tezuka Unified 100% HW-FEC DVB-T + DVB-T2 Core v1.2",\n'
+                '  "version": "1.2",\n'
                 '  "hybrid": true,\n'
-                '  "description": "100% FPGA HW-FEC DVB-T TX/RX + 100% FPGA HW-FEC DVB-T2 TX/RX (QPSK/16/64/256-QAM, P=30 QC-LDPC + BCH, P1 auto-switch) + Analog NTSC TX/RX + 10 MHz GPSDO — Maia-Free",\n'
+                '  "description": "100% FPGA HW-FEC DVB-T TX/RX + 100% FPGA HW-FEC DVB-T2 TX/RX (QPSK/16/64/256-QAM, Narrowband HB, Radial CFR, PA DPD LUT, 54-bin ChTap, HW NTSC RX DSP) — Maia-Free",\n'
                 '  "bin": "/boot/dvbt/cores/tezuka_unified.bin",\n'
                 '  "util": "/boot/dvbt/cores/tezuka_unified_util.json",\n'
                 '  "rx_modes": ["dvbt", "dvbt2", "ntsc_am", "ntsc_fm"],\n'

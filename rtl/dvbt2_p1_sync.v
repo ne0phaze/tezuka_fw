@@ -132,10 +132,14 @@ module dvbt2_p1_sync (
     //    B_prod = x[n] * conj(y[n - 482])
     //    E_samp = |x[n]|^2
     // ------------------------------------------------------------------------
-    wire signed [11:0] xd_i = $signed(x542_rd[11:0]);
-    wire signed [11:0] xd_q = $signed(x542_rd[23:12]);
-    wire signed [11:0] yd_i = $signed(y482_rd[11:0]);
-    wire signed [11:0] yd_q = $signed(y482_rd[23:12]);
+    // Block Vivado DSP48E1 input-register absorption from stealing BRAM output regs
+    // (otherwise Vivado drops ram_style="block" and burns 576 LUTRAMs on dly_x542/y482).
+    (* keep = "true" *) wire [23:0] x542_rd_keep = x542_rd;
+    (* keep = "true" *) wire [23:0] y482_rd_keep = y482_rd;
+    wire signed [11:0] xd_i = $signed(x542_rd_keep[11:0]);
+    wire signed [11:0] xd_q = $signed(x542_rd_keep[23:12]);
+    wire signed [11:0] yd_i = $signed(y482_rd_keep[11:0]);
+    wire signed [11:0] yd_q = $signed(y482_rd_keep[23:12]);
 
     /* verilator lint_off UNUSEDSIGNAL */
     wire signed [24:0] cp_re_full = (s2_yi * xd_i) + (s2_yq * xd_q);
@@ -264,8 +268,11 @@ module dvbt2_p1_sync (
     reg [17:0] s6_b_mag, s6_eb;
     reg [31:0] s6_c_vec;
 
-    wire [17:0] c_dly_mag = cb_old[17:0];
-    wire [17:0] c_dly_ec  = cb_old[35:18];
+    // Block Vivado DSP48E1 input-register absorption from stealing dly_cb_mem BRAM reg
+    // (reclaims 576 LUTRAMs -> 1x RAMB36E1).
+    (* keep = "true" *) wire [35:0] cb_old_keep = cb_old;
+    wire [17:0] c_dly_mag = cb_old_keep[17:0];
+    wire [17:0] c_dly_ec  = cb_old_keep[35:18];
 
     reg        s7_valid;
     reg [35:0] s7_num;

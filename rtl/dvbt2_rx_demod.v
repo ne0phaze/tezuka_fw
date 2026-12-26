@@ -50,7 +50,13 @@ module dvbt2_rx_demod (
     output reg  [31:0] mer_err_acc,    // Sum of squared Q7 errors over mer_cnt cells (unit=128^2=16384)
     output reg  [15:0] mer_cnt,
     output reg  [31:0] frames_rx,
-    output reg  [31:0] plp_drops
+    output reg  [31:0] plp_drops,
+
+    // Live 54-bin in-band channel response tap (writes {bin, 2'd0} = |H|^2 per 32 carriers)
+    output reg         ch_tap_we,
+    output reg  [7:0]  ch_tap_addr,
+    output reg  [31:0] ch_tap_wdata,
+    output reg  [15:0] ch_tap_seq
 );
 
 `include "dvbt2_frame_tables.vh"
@@ -338,6 +344,12 @@ reg [10:0]        pe1_k;
 reg signed [15:0] pe1_yr, pe1_yi;
 reg [14:0]        pe1_ia;
 reg               pe1_pneg;
+
+// Pipelined FE_PIL_INTERP 54-bin channel response tap registers
+reg        t2_tap_v;
+reg [10:0] t2_tap_k;
+reg [23:0] t2_tap_p;
+reg [28:0] t2_tap_acc;
 
 // Frequency De-Interleaver & TI bank write state
 reg [11:0] fi_i;
@@ -723,6 +735,14 @@ always @(posedge clk) begin
         out_llr_last   <= 1'b0;
         frames_rx      <= 32'd0;
         plp_drops      <= 32'd0;
+        ch_tap_we      <= 1'b0;
+        ch_tap_addr    <= 8'd0;
+        ch_tap_wdata   <= 32'd0;
+        ch_tap_seq     <= 16'd0;
+        t2_tap_v       <= 1'b0;
+        t2_tap_k       <= 11'd0;
+        t2_tap_p       <= 24'd0;
+        t2_tap_acc     <= 29'd0;
     end else begin
         raw_we  <= 1'b0;
         pil_we  <= 1'b0;
@@ -730,7 +750,23 @@ always @(posedge clk) begin
         eq_we   <= 1'b0;
         l1_we   <= 1'b0;
         ti_we   <= 1'b0;
+        ch_tap_we <= 1'b0;
+        t2_tap_v  <= 1'b0;
         ti_rdata_r <= ti_rdata;
+
+        // Pipelined 54-bin |H(k)|^2 channel tap accumulator (zero critical-path impact)
+        if (t2_tap_v) begin
+            if ((t2_tap_k[4:0] == 5'd31) || (t2_tap_k == 11'd1704)) begin
+                ch_tap_we    <= 1'b1;
+                ch_tap_addr  <= {t2_tap_k[10:5], 2'd0};
+                ch_tap_wdata <= {3'd0, t2_tap_acc + {5'd0, t2_tap_p}};
+                t2_tap_acc   <= 29'd0;
+                if (t2_tap_k == 11'd1704)
+                    ch_tap_seq <= ch_tap_seq + 16'd1;
+            end else begin
+                t2_tap_acc <= (t2_tap_k[4:0] == 5'd0) ? {5'd0, t2_tap_p} : (t2_tap_acc + {5'd0, t2_tap_p});
+            end
+        end
 
         // ====================================================================
         // Frontend Symbol Processing Pipeline
@@ -1059,6 +1095,9 @@ always @(posedge clk) begin
                                 cur_hi2 = cur_hi * cur_hi;
                                 cur_p_s = cur_hr2 + cur_hi2;
                                 pwr_sum <= pwr_sum + {24'd0, cur_p_s[31:8]};
+                                t2_tap_v <= 1'b1;
+                                t2_tap_k <= ip_k;
+                                t2_tap_p <= cur_p_s[31:8];
                             end
                             if (ip_k == 11'd1704) begin
                                 // Done all 1705 carriers! Compute mean_pwr regularization & start Equalizer

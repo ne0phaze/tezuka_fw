@@ -29,6 +29,7 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
     set rx_files [list \
         "${dvbt_rtl_dir}/nb_decim_hb.v" \
         "${dvbt_rtl_dir}/decim3_fir.v" \
+        "${dvbt_rtl_dir}/ntsc_rx_dsp.v" \
         "${dvbt_rtl_dir}/dvbt2_p1_sync.v" \
         "${dvbt_rtl_dir}/dvbt_rx_axi.v" \
         "${dvbt_rtl_dir}/dvbt_rx_core.v" \
@@ -61,6 +62,7 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" \
         "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh" \
         "${dvbt_rtl_dir}/dvbt2_qsin_lut.vh" \
+        "${dvbt_rtl_dir}/ntsc_atan_rom.vh" \
     ]
     if {$t2_hwfec} {
         lappend rx_vhs \
@@ -94,6 +96,10 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         CONFIG.throttle_scheme {nonrealtime} \
         CONFIG.number_of_stages_using_block_ram_for_data_and_phase_factors {3} \
     ] $xfft_dvbt
+    if {$t2_unified} {
+        # Trade +5 free DSP48E1s for ~400 fewer LUTs in Unified Core (201 -> 211/220 DSPs)
+        set_property CONFIG.complex_mult_type {use_mults_performance} $xfft_dvbt
+    }
 
     # 3. Instantiate dvbt_rx_axi module reference (FFT_IN_BITREV=1 matches bit_reversed_order -> -2 BRAM36!)
     set dvbt_rx [create_bd_cell -type module -reference dvbt_rx_axi dvbt_rx_0]
@@ -245,7 +251,8 @@ proc set_dvbt_rx_synth_options {} {
     foreach r [get_runs -quiet -filter {NAME =~ "*_dvbt_rx_0_*synth_1"}] {
         if {$t2_unified} {
             set_property STEPS.SYNTH_DESIGN.ARGS.DIRECTIVE AreaOptimized_high $r
-            puts "DVB-T RX: $r -> synth directive AreaOptimized_high (Unified Core)"
+            set_property STEPS.SYNTH_DESIGN.ARGS.RESOURCE_SHARING on $r
+            puts "DVB-T RX: $r -> synth directive AreaOptimized_high, resource_sharing=on (Unified Core)"
         } else {
             set_property STEPS.SYNTH_DESIGN.ARGS.DIRECTIVE RuntimeOptimized $r
             puts "DVB-T RX: $r -> synth directive RuntimeOptimized"
@@ -255,20 +262,25 @@ proc set_dvbt_rx_synth_options {} {
         }
     }
     if {$t2_unified} {
-        foreach r [get_runs -quiet -filter {NAME =~ "*_dvbt_tx_0_*synth_1"}] {
-            set_property STEPS.SYNTH_DESIGN.ARGS.DIRECTIVE Default $r
-            puts "DVB-T TX: $r -> synth directive Default (Unified Core)"
+        foreach r [get_runs -quiet -filter {NAME =~ "*_dvbt_tx_0_*synth_1" || NAME =~ "*_axi_ad9361_*synth_1" || NAME =~ "*_vctcxo_lock_*synth_1"}] {
+            set_property STEPS.SYNTH_DESIGN.ARGS.DIRECTIVE AreaOptimized_high $r
+            set_property STEPS.SYNTH_DESIGN.ARGS.RESOURCE_SHARING on $r
+            puts "DVB-T Unified: $r -> synth directive AreaOptimized_high, resource_sharing=on"
         }
     }
     set impl [get_runs -quiet impl_1]
     if {$impl ne "" && $t2_unified} {
         set_property STEPS.OPT_DESIGN.ARGS.DIRECTIVE ExploreArea $impl
-        set_property STEPS.PLACE_DESIGN.ARGS.DIRECTIVE Explore $impl
+        set_property STEPS.PLACE_DESIGN.ARGS.DIRECTIVE WLDrivenBlockPlacement $impl
         set_property STEPS.PHYS_OPT_DESIGN.IS_ENABLED true $impl
         set_property STEPS.PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore $impl
         set_property STEPS.ROUTE_DESIGN.ARGS.DIRECTIVE Explore $impl
         set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED true $impl
         set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore $impl
+        set _pre_bit_tcl [file join $::dvbt_rx_script_dir "post_physopt_route_fix.tcl"]
+        if {[file exists $_pre_bit_tcl]} {
+            set_property STEPS.WRITE_BITSTREAM.TCL.PRE $_pre_bit_tcl $impl
+        }
         puts "DVB-T Unified: impl_1 -> opt ExploreArea, place/route Explore, phys_opt AggressiveExplore"
     }
     # xc7z010 (Pluto+, -1 speed grade, ~80% LUT / 96% DSP): the stock 125 MHz

@@ -72,6 +72,12 @@ module pilot_eq #(
     // Closed-loop circular CP wrap step to gi_sync (+1 / -1 / 0 samples per symbol)
     output reg  signed [1:0] cp_wrap_step,
 
+    // Live 54-bin in-band channel tilt & per-bin MER tap (writes 4 words/bin to TDP BRAM)
+    output reg         ch_tap_we,
+    output reg  [7:0]  ch_tap_addr,
+    output reg  [31:0] ch_tap_wdata,
+    output reg  [15:0] ch_tap_seq,
+
     // Optional external shared 4096x32 FFT BRAM (USE_EXT_FFT_MEM=1 shares with DVB-T2 RX)
     output wire        ext_fft_wr_en,
     output wire [11:0] ext_fft_wr_addr,
@@ -368,6 +374,8 @@ module pilot_eq #(
     //   Stage 2: Linear interpolate H_est
     //   Stage 3: Complex multiply Z = Y * conj(H_est) + fine AGC + round + saturate
     reg        eq1_v, eq1_is_data, eq1_sym_last;
+    reg [5:0]  eq1_bin;
+    reg [5:0]  eq2_bin;
     reg        eq1_is_tps;
     reg [4:0]  eq1_tps_idx;
     reg [3:0]  eq1_d;
@@ -783,6 +791,7 @@ module pilot_eq #(
             eq_d_off       <= 4'd0;
             eq_next_sp_k   <= 11'd0;
             eq1_v          <= 1'b0;
+            eq1_bin        <= 6'd0;
             eq1_is_data    <= 1'b0;
             eq1_is_tps     <= 1'b0;
             eq1_tps_idx    <= 5'd0;
@@ -792,6 +801,7 @@ module pilot_eq #(
             eq1_h0         <= 32'd0;
             eq1_h1         <= 32'd0;
             eq2_v          <= 1'b0;
+            eq2_bin        <= 6'd0;
             eq2_is_data    <= 1'b0;
             eq2_is_tps     <= 1'b0;
             eq2_tps_idx    <= 5'd0;
@@ -1107,6 +1117,7 @@ module pilot_eq #(
                 ST_RUN_EQ: begin
                     if (eq_k <= K_MAX[10:0]) begin
                         eq1_v        <= 1'b1;
+                        eq1_bin      <= eq_k[10:5];
                         eq1_mod12    <= eq_mod12;
                         eq1_sym_last <= (eq_k == K_MAX[10:0]);
                         eq1_is_data  <= (!is_cp_or_tps(eq_k)) && (eq_k != eq_next_sp_k);
@@ -1170,6 +1181,7 @@ module pilot_eq #(
                     default: ;
                 endcase
                 eq2_v        <= 1'b1;
+                eq2_bin      <= eq1_bin;
                 eq2_is_data  <= eq1_is_data;
                 eq2_is_tps   <= eq1_is_tps;
                 eq2_tps_idx  <= eq1_tps_idx;
@@ -1240,12 +1252,27 @@ module pilot_eq #(
     wire [13:0] mer_hs_c     = (mer_h_x4     > 35'd16383) ? 14'd16383 : mer_h_x4[13:0];
 
     reg        mer_m1_v, mer_m1_last, mer_m2_v, mer_m2_last;
+    reg [5:0]  mer_m1_bin, mer_m2_bin;
     reg [11:0] mer_m1_azr, mer_m1_azi;
-    reg [13:0] mer_m1_hs;
+    reg [13:0] mer_m1_hs, mer_m2_hs;
     reg [2:0]  mer_m1_dr, mer_m1_di;
     reg [24:0] mer_m2_zz;
     reg [29:0] mer_m2_zh;
     reg [33:0] mer_m2_hh;
+
+    // Live 54-bin in-band channel tilt & per-bin MER tap accumulators (0 DSPs, writes 4 words/bin)
+    reg        tap_has_data;
+    reg [5:0]  tap_cur_bin;
+    reg [25:0] tap_hpwr;
+    reg [31:0] tap_zz;
+    reg [35:0] tap_zh;
+    reg [39:0] tap_hh;
+    reg [2:0]  tap_wr_cnt;
+    reg [5:0]  tap_snap_bin;
+    reg [31:0] tap_snap_hpwr;
+    reg [31:0] tap_snap_zz;
+    reg [31:0] tap_snap_zh;
+    reg [31:0] tap_snap_hh;
 
     wire [15:0] mer_hs_x = {2'b00, mer_hs_c};
     wire [15:0] mer_t16  = (mer_hs_x >> 1) - (mer_hs_x >> 5) + (mer_hs_x >> 8);
@@ -1303,9 +1330,12 @@ module pilot_eq #(
             mer_m1_last <= 1'b0;
             mer_m2_v    <= 1'b0;
             mer_m2_last <= 1'b0;
+            mer_m1_bin  <= 6'd0;
+            mer_m2_bin  <= 6'd0;
             mer_m1_azr  <= 12'd0;
             mer_m1_azi  <= 12'd0;
             mer_m1_hs   <= 14'd0;
+            mer_m2_hs   <= 14'd0;
             mer_m1_dr   <= 3'd1;
             mer_m1_di   <= 3'd1;
             mer_m2_zz   <= 25'd0;
@@ -1319,9 +1349,27 @@ module pilot_eq #(
             mer_sum_zh  <= 32'd0;
             mer_sum_hh  <= 32'd0;
             mer_count   <= 16'd0;
+            tap_has_data  <= 1'b0;
+            tap_cur_bin   <= 6'd0;
+            tap_hpwr      <= 26'd0;
+            tap_zz        <= 32'd0;
+            tap_zh        <= 36'd0;
+            tap_hh        <= 40'd0;
+            tap_wr_cnt    <= 3'd0;
+            tap_snap_bin  <= 6'd0;
+            tap_snap_hpwr <= 32'd0;
+            tap_snap_zz   <= 32'd0;
+            tap_snap_zh   <= 32'd0;
+            tap_snap_hh   <= 32'd0;
+            ch_tap_we     <= 1'b0;
+            ch_tap_addr   <= 8'd0;
+            ch_tap_wdata  <= 32'd0;
+            ch_tap_seq    <= 16'd0;
         end else begin
+            ch_tap_we   <= 1'b0;
             mer_m1_v    <= eq2_v && eq2_is_data;
             mer_m1_last <= eq2_v && eq2_sym_last;
+            mer_m1_bin  <= eq2_bin;
             if (eq2_v && eq2_is_data) begin
                 mer_m1_azr <= mer_azr_c;
                 mer_m1_azi <= mer_azi_c;
@@ -1331,17 +1379,52 @@ module pilot_eq #(
             end
             mer_m2_v    <= mer_m1_v;
             mer_m2_last <= mer_m1_last;
+            mer_m2_bin  <= mer_m1_bin;
+            mer_m2_hs   <= mer_m1_hs;
             if (mer_m1_v) begin
                 mer_m2_zz <= ({13'd0, mer_m1_azr} * {13'd0, mer_m1_azr}) + ({13'd0, mer_m1_azi} * {13'd0, mer_m1_azi});
                 mer_m2_zh <= {14'd0, mer_m1_dsum} * {16'd0, mer_m1_hs};
                 mer_m2_hh <= mer_m1_h2w;
+            end
+            // 4-cycle burst writer for completed 32-carrier bin -> external 256x32 TDP BRAM
+            if (tap_wr_cnt != 3'd0) begin
+                ch_tap_we <= 1'b1;
+                case (tap_wr_cnt)
+                    3'd4: begin ch_tap_addr <= {tap_snap_bin, 2'd0}; ch_tap_wdata <= tap_snap_hpwr; end
+                    3'd3: begin ch_tap_addr <= {tap_snap_bin, 2'd1}; ch_tap_wdata <= tap_snap_zz;   end
+                    3'd2: begin ch_tap_addr <= {tap_snap_bin, 2'd2}; ch_tap_wdata <= tap_snap_zh;   end
+                    default: begin ch_tap_addr <= {tap_snap_bin, 2'd3}; ch_tap_wdata <= tap_snap_hh; end
+                endcase
+                tap_wr_cnt <= tap_wr_cnt - 3'd1;
             end
             if (!eq_locked) begin
                 mer_acc_zz  <= 48'd0;
                 mer_acc_zh  <= 48'd0;
                 mer_acc_hh  <= 48'd0;
                 mer_sym_cnt <= {MER_SYMS_LOG2{1'b0}};
+                tap_has_data <= 1'b0;
+                tap_cur_bin  <= 6'd0;
+                tap_hpwr     <= 26'd0;
+                tap_zz       <= 32'd0;
+                tap_zh       <= 36'd0;
+                tap_hh       <= 40'd0;
+                tap_wr_cnt   <= 3'd0;
             end else if (mer_m2_last) begin
+                if (tap_has_data) begin
+                    tap_snap_bin  <= tap_cur_bin;
+                    tap_snap_hpwr <= {6'd0, tap_hpwr};
+                    tap_snap_zz   <= tap_zz;
+                    tap_snap_zh   <= tap_zh[35:4];
+                    tap_snap_hh   <= tap_hh[39:8];
+                    tap_wr_cnt    <= 3'd4;
+                    ch_tap_seq    <= ch_tap_seq + 16'd1;
+                end
+                tap_has_data <= 1'b0;
+                tap_cur_bin  <= 6'd0;
+                tap_hpwr     <= 26'd0;
+                tap_zz       <= 32'd0;
+                tap_zh       <= 36'd0;
+                tap_hh       <= 40'd0;
                 mer_sym_cnt <= mer_sym_cnt + 1'b1;
                 if (&mer_sym_cnt) begin
                     mer_sum_zz <= mer_acc_zz[47:16];
@@ -1356,6 +1439,31 @@ module pilot_eq #(
                 mer_acc_zz <= mer_acc_zz + {23'd0, mer_m2_zz};
                 mer_acc_zh <= mer_acc_zh + {18'd0, mer_m2_zh};
                 mer_acc_hh <= mer_acc_hh + {14'd0, mer_m2_hh};
+                if (tap_has_data && (mer_m2_bin != tap_cur_bin)) begin
+                    tap_snap_bin  <= tap_cur_bin;
+                    tap_snap_hpwr <= {6'd0, tap_hpwr};
+                    tap_snap_zz   <= tap_zz;
+                    tap_snap_zh   <= tap_zh[35:4];
+                    tap_snap_hh   <= tap_hh[39:8];
+                    tap_wr_cnt    <= 3'd4;
+                    tap_cur_bin   <= mer_m2_bin;
+                    tap_hpwr      <= {12'd0, mer_m2_hs};
+                    tap_zz        <= {7'd0, mer_m2_zz};
+                    tap_zh        <= {6'd0, mer_m2_zh};
+                    tap_hh        <= {6'd0, mer_m2_hh};
+                end else if (!tap_has_data) begin
+                    tap_has_data  <= 1'b1;
+                    tap_cur_bin   <= mer_m2_bin;
+                    tap_hpwr      <= {12'd0, mer_m2_hs};
+                    tap_zz        <= {7'd0, mer_m2_zz};
+                    tap_zh        <= {6'd0, mer_m2_zh};
+                    tap_hh        <= {6'd0, mer_m2_hh};
+                end else begin
+                    tap_hpwr      <= tap_hpwr + {12'd0, mer_m2_hs};
+                    tap_zz        <= tap_zz   + {7'd0, mer_m2_zz};
+                    tap_zh        <= tap_zh   + {6'd0, mer_m2_zh};
+                    tap_hh        <= tap_hh   + {6'd0, mer_m2_hh};
+                end
             end
         end
     end

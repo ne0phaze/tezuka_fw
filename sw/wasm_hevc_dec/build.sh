@@ -92,4 +92,8 @@ wait
   -lwasi-emulated-signal \
   -o "${OUT_WASM}"
 
+if command -v wasm-opt >/dev/null 2>&1; then
+  wasm-opt -O3 --enable-simd "${OUT_WASM}" -o "${OUT_WASM}"
+fi
+
 ls -lh "${OUT_WASM}"
