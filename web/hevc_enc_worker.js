@@ -73,18 +73,20 @@ self.onmessage = async (ev) => {
   }
 
   if (msg.type === 'encode') {
+    const inBuf = msg.buffer;
     if (!exportsObj || !cfg) {
-      self.postMessage({ type: 'drop', tsUs: msg.tsUs || 0 });
+      if (inBuf) self.postMessage({ type: 'drop', tsUs: msg.tsUs || 0, recycleBuf: inBuf }, [inBuf]);
+      else self.postMessage({ type: 'drop', tsUs: msg.tsUs || 0 });
       return;
     }
     const t0 = performance.now();
     try {
       const e = exportsObj;
-      const src = new Uint8Array(msg.buffer);
+      const src = new Uint8Array(inBuf);
       const stPtr = e.enc_get_staging_ptr();
       const stLen = e.enc_get_staging_len();
       if (!stPtr || src.byteLength > stLen) {
-        self.postMessage({ type: 'drop', tsUs: msg.tsUs || 0 });
+        self.postMessage({ type: 'drop', tsUs: msg.tsUs || 0, recycleBuf: inBuf }, [inBuf]);
         return;
       }
       new Uint8Array(e.memory.buffer, stPtr, src.byteLength).set(src);
@@ -109,7 +111,7 @@ self.onmessage = async (ev) => {
       }
 
       if (outLen <= 0) {
-        self.postMessage({ type: 'drop', tsUs: msg.tsUs || 0, rc: outLen });
+        self.postMessage({ type: 'drop', tsUs: msg.tsUs || 0, rc: outLen, recycleBuf: inBuf }, [inBuf]);
         return;
       }
 
@@ -118,11 +120,12 @@ self.onmessage = async (ev) => {
       const outCopy = new Uint8Array(outLen);
       outCopy.set(new Uint8Array(e.memory.buffer, outPtr, outLen));
       self.postMessage(
-        { type: 'chunk', data: outCopy, isKey, tsUs: msg.tsUs || 0, encodeMs: dtMs, speed: cfg.speed },
-        [outCopy.buffer]
+        { type: 'chunk', data: outCopy, isKey, tsUs: msg.tsUs || 0, encodeMs: dtMs, speed: cfg.speed, recycleBuf: inBuf },
+        [outCopy.buffer, inBuf]
       );
     } catch (err) {
-      self.postMessage({ type: 'error', message: 'WASM H.265 encode error: ' + (err && err.message ? err.message : String(err)) });
+      if (inBuf) self.postMessage({ type: 'error', message: 'WASM H.265 encode error: ' + (err && err.message ? err.message : String(err)), recycleBuf: inBuf }, [inBuf]);
+      else self.postMessage({ type: 'error', message: 'WASM H.265 encode error: ' + (err && err.message ? err.message : String(err)) });
     }
     return;
   }

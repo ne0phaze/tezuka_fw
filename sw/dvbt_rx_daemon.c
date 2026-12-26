@@ -99,6 +99,9 @@ typedef struct {
     int fec_rate_23;  // CTRL[7]: 0 = Rate 1/2, 1 = Rate 2/3
     int fec_auto;     // CTRL[8]: 1 = HW auto-search of the code rate (1/2 <-> 2/3; all five with CAP_VER[5])
     int fec_auto_default; // fec_auto as configured; TPS turns the search off while it knows the rate
+    int ch_tap_ok;    // Phase 3C: bitstream has 54-bin in-band channel tilt & per-bin MER tap (0x80..0x88)
+    int ntsc_hw_ok;   // Phase 3A: bitstream has FPGA Analog NTSC AM-VSB / FM-ATV HW RX DSP (CTRL[24:23], 0x8C..0xA4)
+    int ntsc_hw_active; // 1 = FPGA NTSC HW RX DSP currently running
 } FpgaCtrl;
 
 // Pilot smoothing requested on the command line / API, in taps (1 = off, 3, 5, 7)
@@ -350,6 +353,16 @@ static const char* fec_rate_text(void) {
 #define REG_T2_RX_BCH_FL  (0x74 / 4)
 #define REG_T2_RX_BCH_FIX (0x78 / 4)
 #define REG_T2_RX_TS_PKTS (0x7C / 4)
+#define REG_CH_TAP_ADDR   (0x80 / 4)
+#define REG_CH_TAP_DATA   (0x84 / 4)
+#define REG_CH_TAP_META   (0x88 / 4)
+#define REG_NTSC_CFG      (0x8C / 4)
+#define REG_NTSC_VC_W0    (0x90 / 4)
+#define REG_NTSC_AUD_W0   (0x94 / 4)
+#define REG_NTSC_TRAP1    (0x98 / 4)
+#define REG_NTSC_TRAP2    (0x9C / 4)
+#define REG_NTSC_AUD_STAT (0xA0 / 4)
+#define REG_NTSC_AUD_DATA (0xA4 / 4)
 #define DVBT_MAGIC        0x44564254U
 #define CAP_HW_FEC_BIT    (1U << 2)
 #define CAP_MER_BIT       (1U << 3)
@@ -366,6 +379,7 @@ static void fpga_apply_ctrl_nb(FpgaCtrl* f, int gi_sel, int decim3, int nb_div) 
     f->gi_sel = gi_sel & 3;
     f->decim3 = decim3 ? 1 : 0;
     f->nb_div = (f->nb_hb_ok && f->decim3) ? (nb_div & 3) : 0;
+    f->ntsc_hw_active = 0;
     __atomic_store_n(&g_cached_nb_div, f->nb_div, __ATOMIC_RELEASE);
     f->fec_rate_23 = g_fec_rate_23 ? 1 : 0;
     if (!f->regs) return;
@@ -743,6 +757,12 @@ static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, in
     f->regs[REG_CTRL] = 3U << 21;
     f->nb_hb_ok = (((f->regs[REG_CTRL] >> 21) & 3U) == 3U) ? 1 : 0;
     __atomic_store_n(&g_rx_nb_hb_ok, f->nb_hb_ok, __ATOMIC_RELEASE);
+    // Phase 3A FPGA NTSC HW RX DSP probe: CTRL[23] read back on Phase 3+ bitstreams.
+    f->regs[REG_CTRL] = 1U << 23;
+    f->ntsc_hw_ok = ((f->regs[REG_CTRL] >> 23) & 1U) ? 1 : 0;
+    f->ntsc_hw_active = 0;
+    // Phase 3C 54-bin channel tilt / per-bin MER tap probe: REG_CH_TAP_META[23:17] == 54.
+    f->ch_tap_ok = (((f->regs[REG_CH_TAP_META] >> 17) & 0x7FU) == 54U) ? 1 : 0;
     f->regs[REG_CTRL] = 0U;
     // Optionally map sibling TX core (0x43C40000, read-only) so Auto-BW can mirror local same-LO TX rates instantly
     {
@@ -761,15 +781,132 @@ static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, in
         g_rf_port = 1;
     }
     fpga_apply_gi(f, gi_sel);
-    fprintf(stderr, "[fpga] Enabled %s RX core at 0x%08X (MAGIC=DVBT, CAP=0x%08X, gi_sel=%d, RX%d%s%s, fec=%s, pilot smoothing %s)\n",
+    fprintf(stderr, "[fpga] Enabled %s RX core at 0x%08X (MAGIC=DVBT, CAP=0x%08X, gi_sel=%d, RX%d%s%s%s%s, fec=%s, pilot smoothing %s)\n",
             f->hybrid_v2_ok ? "Hybrid DVB-T / DVB-T2 Core v2.0 (HW-FEC RX)" :
             (f->t2_hw_fec_ok ? "Dedicated HW-FEC DVB-T2 v1.0" : (f->t2_ok ? "Hybrid DVB-T/T2 v1.0" : "DVB-T")),
             base, cap, f->gi_sel, f->chan2 ? 2 : 1,
             f->chan_sel_ok ? "" : ", no channel select",
             f->nb_hb_ok ? ", NB-HB 2x/4x/8x" : "",
+            f->ch_tap_ok ? ", 54-bin ChTap" : "",
+            f->ntsc_hw_ok ? ", HW-NTSC" : "",
             f->hybrid_v2_ok ? "FPGA-HW-DVBT+T2" : (f->t2_hw_fec_ok ? "FPGA-HW-DVBT2" : (f->hw_fec_en ? (f->fec_auto ? "FPGA-HW-AUTO" : "FPGA-HW") : "ARM-SW-NEON")),
             !f->smooth_ok ? "not in this bitstream" : f->sp_smooth ? (f->sp_smooth == 1 ? "3 taps" : f->sp_smooth == 2 ? "5 taps" : "7 taps") : "off");
     return 0;
+}
+
+// Phase 3A: Configure and enable FPGA Analog NTSC AM-VSB / FM-ATV Hardware RX DSP
+static void fpga_enable_ntsc_hw(FpgaCtrl* f, int is_fm, int invert, double audio_mhz) {
+    if (!f || !f->regs || !f->ntsc_hw_ok) return;
+    double fs_hz = is_fm ? (double)NTSC_FM_FS_HZ : (double)NTSC_AM_FS_HZ;
+    uint32_t decim = is_fm ? 90U : 60U;
+    int aud_en = (audio_mhz > 0.5 && audio_mhz < 7.1) ? 1 : 0;
+    double aud_hz = aud_en ? (audio_mhz * 1e6) : (is_fm ? 6.0e6 : 4.5e6);
+    double w_fm = 2.0 * 3.14159265358979323846 * aud_hz / fs_hz;
+    double cw = cos(w_fm);
+    int16_t fm_a0 = (int16_t)llround((-cw / (1.0 - cw)) * 32768.0);
+    uint32_t cfg = (invert ? 1U : 0U) | (aud_en ? 2U : 0U) | ((is_fm && aud_en) ? 4U : 0U) |
+                   ((decim & 0xFFU) << 8) | (((uint32_t)(uint16_t)fm_a0) << 16);
+    int32_t vc_w0 = (int32_t)llround((-NTSC_AM_CARRIER_OFF_HZ / fs_hz) * 4294967296.0);
+    double aud_bb = is_fm ? aud_hz : (aud_hz - NTSC_AM_CARRIER_OFF_HZ);
+    uint32_t aud_w0 = (uint32_t)llround((aud_bb / fs_hz) * 4294967296.0);
+    double w1 = 2.0 * 3.14159265358979323846 * aud_bb / fs_hz;
+    double w2 = 2.0 * 3.14159265358979323846 * (aud_bb + 20000.0) / fs_hz;
+    uint32_t t1 = (((uint32_t)(uint16_t)(int16_t)llround(sin(w1) * 16384.0)) << 16) |
+                  (uint16_t)(int16_t)llround(cos(w1) * 16384.0);
+    uint32_t t2 = (((uint32_t)(uint16_t)(int16_t)llround(sin(w2) * 16384.0)) << 16) |
+                  (uint16_t)(int16_t)llround(cos(w2) * 16384.0);
+    f->regs[REG_NTSC_CFG]    = cfg;
+    f->regs[REG_NTSC_VC_W0]  = (uint32_t)vc_w0;
+    f->regs[REG_NTSC_AUD_W0] = aud_w0;
+    f->regs[REG_NTSC_TRAP1]  = t1;
+    f->regs[REG_NTSC_TRAP2]  = t2;
+    uint32_t ch_bit   = (f->chan2 && f->chan_sel_ok) ? (1U << 5) : 0U;
+    uint32_t mode_bit = is_fm ? (2U << 23) : (1U << 23);
+    f->regs[REG_CTRL] = 1U | ch_bit | mode_bit;
+    f->ntsc_hw_active = 1;
+}
+
+// Phase 3C: Read 54-bin in-band channel response, tilt (dB), ripple (dB), and per-bin MER (dB)
+typedef struct {
+    int      ok;
+    int      is_t2;
+    uint16_t seq;
+    int      nbins;
+    double   rel_db[54];
+    double   mer_db[54];
+    double   tilt_db;
+    double   ripple_db;
+    double   min_mer_db;
+    double   max_mer_db;
+} ChTapSnapshot;
+
+static void fpga_read_ch_tap(const FpgaCtrl* f, ChTapSnapshot* out) {
+    memset(out, 0, sizeof(*out));
+    for (int i = 0; i < 54; ++i) out->mer_db[i] = -1.0;
+    out->min_mer_db = -1.0;
+    out->max_mer_db = -1.0;
+    if (!f || !f->regs || !f->ch_tap_ok) return;
+    uint32_t meta = f->regs[REG_CH_TAP_META];
+    out->seq   = (uint16_t)(meta & 0xFFFFU);
+    out->is_t2 = (int)((meta >> 16) & 1U);
+    out->nbins = (int)((meta >> 17) & 0x7FU);
+    if (out->nbins != 54 || out->seq == 0) return;
+
+    double db_raw[54];
+    double valid_db[54];
+    int n_valid = 0;
+    for (int b = 0; b < 54; ++b) {
+        f->regs[REG_CH_TAP_ADDR] = (uint32_t)(b * 4 + 0);
+        uint32_t hp = f->regs[REG_CH_TAP_DATA];
+        db_raw[b] = (hp > 0U) ? (10.0 * log10((double)hp)) : -99.0;
+        if (b >= 2 && b <= 51 && hp > 0U) valid_db[n_valid++] = db_raw[b];
+        if (!out->is_t2) {
+            f->regs[REG_CH_TAP_ADDR] = (uint32_t)(b * 4 + 1);
+            double zz = (double)f->regs[REG_CH_TAP_DATA];
+            f->regs[REG_CH_TAP_ADDR] = (uint32_t)(b * 4 + 2);
+            double zh = (double)f->regs[REG_CH_TAP_DATA];
+            f->regs[REG_CH_TAP_ADDR] = (uint32_t)(b * 4 + 3);
+            double hh = (double)f->regs[REG_CH_TAP_DATA];
+            if (zh > 0.0 && hh > 0.0) {
+                double den = 2.0 * zz * hh - zh * zh;
+                double m = (den <= 0.0) ? 50.0 : (10.0 * log10(zh * zh / den));
+                if (m > 50.0) m = 50.0;
+                if (m < 0.0)  m = 0.0;
+                out->mer_db[b] = m;
+                if (b >= 2 && b <= 51) {
+                    if (out->min_mer_db < 0.0 || m < out->min_mer_db) out->min_mer_db = m;
+                    if (m > out->max_mer_db) out->max_mer_db = m;
+                }
+            }
+        }
+    }
+    if (n_valid < 10) return;
+    for (int i = 0; i < n_valid - 1; ++i)
+        for (int j = i + 1; j < n_valid; ++j)
+            if (valid_db[j] < valid_db[i]) { double t = valid_db[i]; valid_db[i] = valid_db[j]; valid_db[j] = t; }
+    double med = valid_db[n_valid / 2];
+    double mn = 99.0, mx = -99.0;
+    for (int b = 0; b < 54; ++b) {
+        double r = (db_raw[b] > -90.0) ? (db_raw[b] - med) : -40.0;
+        if (r < -40.0) r = -40.0;
+        if (r >  40.0) r =  40.0;
+        out->rel_db[b] = r;
+        if (b >= 3 && b <= 50) {
+            if (r < mn) mn = r;
+            if (r > mx) mx = r;
+        }
+    }
+    double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+    int nc = 0;
+    for (int b = 3; b <= 50; ++b) {
+        double x = (double)b;
+        sx += x; sy += out->rel_db[b]; sxx += x * x; sxy += x * out->rel_db[b]; nc++;
+    }
+    double denom = (double)nc * sxx - sx * sx;
+    double slope_per_bin = (denom > 1e-6) ? (((double)nc * sxy - sx * sy) / denom) : 0.0;
+    out->tilt_db   = slope_per_bin * 48.0;
+    out->ripple_db = (mx > mn) ? (mx - mn) : 0.0;
+    out->ok        = 1;
 }
 
 static void fpga_close(FpgaCtrl* f) {
@@ -1194,16 +1331,27 @@ static int ad9361_configure_ntsc(double freq_mhz, int rx_mode, const char* gain_
 
     char buf[64];
     if (sysfs_read_str("in_voltage_sampling_frequency", buf, sizeof(buf)) == 0) {
-        (void)sysfs_write_str("ensm_mode", "fdd");
-        (void)sysfs_write_str("trx_rate_governor", "nominal");
-        (void)sysfs_write_str("in_out_voltage_filter_fir_en", "0");
-        (void)sysfs_write_str("in_voltage_filter_fir_en", "0");
-        (void)sysfs_write_str("out_voltage_filter_fir_en", "0");
-        snprintf(buf, sizeof(buf), "%ld", target_fs);
-        if (sysfs_write_str("in_voltage_sampling_frequency", buf) != 0) return -1;
-        (void)sysfs_write_str("out_voltage_sampling_frequency", buf);
-        snprintf(buf, sizeof(buf), "%ld", bw_hz);
-        (void)sysfs_write_str("in_voltage_rf_bandwidth", buf);
+        long cur_fs = strtol(buf, NULL, 10);
+        int fir_on = 0;
+        if (sysfs_read_str("in_voltage_filter_fir_en", buf, sizeof(buf)) == 0 && atoi(buf) != 0) fir_on = 1;
+        long cur_bw = 0;
+        if (sysfs_read_str("in_voltage_rf_bandwidth", buf, sizeof(buf)) == 0) cur_bw = strtol(buf, NULL, 10);
+        if (fir_on || labs(cur_fs - target_fs) > 100L) {
+            (void)sysfs_write_str("ensm_mode", "fdd");
+            (void)sysfs_write_str("trx_rate_governor", "nominal");
+            if (fir_on) {
+                (void)sysfs_write_str("in_out_voltage_filter_fir_en", "0");
+                (void)sysfs_write_str("in_voltage_filter_fir_en", "0");
+                (void)sysfs_write_str("out_voltage_filter_fir_en", "0");
+            }
+            snprintf(buf, sizeof(buf), "%ld", target_fs);
+            if (sysfs_write_str("in_voltage_sampling_frequency", buf) != 0) return -1;
+            (void)sysfs_write_str("out_voltage_sampling_frequency", buf);
+        }
+        if (labs(cur_bw - bw_hz) > 50000L) {
+            snprintf(buf, sizeof(buf), "%ld", bw_hz);
+            (void)sysfs_write_str("in_voltage_rf_bandwidth", buf);
+        }
         snprintf(buf, sizeof(buf), "%lld", lo_hz);
         if (sysfs_write_str("out_altvoltage0_RX_LO_frequency", buf) != 0) return -1;
         if (gain_mode && gain_mode[0]) {
@@ -1355,9 +1503,12 @@ static inline double rx_est_stream_bps(WebServer* w) {
         pthread_mutex_unlock(&w->stats_lock);
     }
     if (mbps > 0.05) return mbps * 1e6;
-    if (g_cached_fs_hz > 0L && g_cached_fs_hz < 2500000L) return 500000.0;
-    if (g_cached_fs_hz > 0L && g_cached_fs_hz < 4500000L) return 1500000.0;
-    if (g_cached_fs_hz > 0L && g_cached_fs_hz < 7500000L) return 3500000.0;
+    double eff = (g_cached_fs_hz > 0L)
+        ? rx_eff_fs_hz(g_cached_fs_hz, (w && w->fpga) ? w->fpga->decim3 : 0, (w && w->fpga) ? w->fpga->nb_div : 0)
+        : 6857143.0;
+    if (eff < 1200000.0) return 500000.0;
+    if (eff < 2600000.0) return 1800000.0;
+    if (eff < 5000000.0) return 3500000.0;
     return 8000000.0;
 }
 
@@ -1849,12 +2000,20 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
     nt_snr = g_ntsc_hub.snr_db;
     nt_fr = g_ntsc_hub.frames;
     pthread_mutex_unlock(&g_ntsc_hub.mtx);
-    char ntsc_json[352];
+    int nt_hw = (w->fpga && w->fpga->ntsc_hw_active) ? 1 : 0;
+    uint32_t nt_stat = (nt_hw && w->fpga->regs) ? w->fpga->regs[REG_NTSC_AUD_STAT] : 0U;
+    int nt_vc = (int)((nt_stat >> 16) & 1U);
+    unsigned nt_iq_pk = (unsigned)((nt_stat >> 20) & 0xFFFU);
+    ChTapSnapshot ctap;
+    fpga_read_ch_tap(w->fpga, &ctap);
+    char ntsc_json[480];
     snprintf(ntsc_json, sizeof(ntsc_json),
-             "{\"active\":%s,\"auto_active\":%s,\"hsync_lock\":%s,\"vsync_lock\":%s,\"color_lock\":%s,"
+             "{\"active\":%s,\"auto_active\":%s,\"hw_dsp\":%s,\"hw_dsp_ok\":%s,\"vc_locked\":%s,\"iq_peak\":%u,\"hsync_lock\":%s,\"vsync_lock\":%s,\"color_lock\":%s,"
              "\"fps\":%.1f,\"frames\":%llu,\"snr_db\":%.1f,\"color_en\":%s,\"invert\":%s,\"audio_mhz\":%.1f,\"agc_hold\":%s}",
              (cur_rx_mode == RX_MODE_NTSC_AM || cur_rx_mode == RX_MODE_NTSC_FM) ? "true" : "false",
              __atomic_load_n(&g_ntsc_auto_active, __ATOMIC_ACQUIRE) ? "true" : "false",
+             nt_hw ? "true" : "false", (w->fpga && w->fpga->ntsc_hw_ok) ? "true" : "false",
+             nt_vc ? "true" : "false", nt_iq_pk,
              nt_hs ? "true" : "false", nt_vs ? "true" : "false", nt_col ? "true" : "false",
              nt_fps, (unsigned long long)nt_fr, nt_snr,
              g_ntsc_color ? "true" : "false", g_ntsc_invert ? "true" : "false", g_ntsc_audio_mhz,
@@ -1877,6 +2036,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              "\"decoder\":%s,\"capabilities\":%s,\"locks\":%s,\"cfo_hz\":%.1f,\"ts_bitrate_bps\":%lld,"
              "\"cpu\":{\"total_pct\":%.0f,\"main_pct\":%.0f,\"viterbi_pct\":%.0f,\"ber_pct\":%.0f,\"stage2_pct\":%.0f,\"ber_every\":%d},"
              "\"fpga\":{\"present\":%s,\"hw_fec\":%s,\"t2_ok\":%s,\"t2_hw_fec\":%s,\"t2_rx\":%s,\"gi_locked\":%s,\"eq_locked\":%s,\"decim3\":%s,\"nb_div\":%d,\"nb_hb_ok\":%s,"
+             "\"ch_tap_ok\":%s,\"ch_tilt_db\":%.2f,\"ch_ripple_db\":%.2f,\"ntsc_hw_ok\":%s,"
              "\"icfo_bins\":%d,\"fcfo_hz\":%.2f,\"agc_shift\":%d,\"dma_words\":%u,\"mer\":%s,\"tps\":%s}}",
              ok_flag ? "true" : "false", err_msg ? err_msg : "", dev_name, arch,
              g_rx_direct_dma ? "direct_mmap" : "pipe",
@@ -1914,6 +2074,9 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              eq_l ? "true" : "false",
              decim3 ? "true" : "false",
              nb_div, nb_hb_ok ? "true" : "false",
+             (w->fpga && w->fpga->ch_tap_ok) ? "true" : "false",
+             ctap.ok ? ctap.tilt_db : 0.0, ctap.ok ? ctap.ripple_db : 0.0,
+             (w->fpga && w->fpga->ntsc_hw_ok) ? "true" : "false",
              icfo, fcfo, agc, dma_w, mer_ok ? "true" : "false",
              tps_ok_cap ? "true" : "false");
 }
@@ -2297,6 +2460,29 @@ static void* http_worker_fn(void* arg) {
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/status") == 0) {
                 char jbuf[8192];
                 build_status_json(w, jbuf, sizeof(jbuf), 1, "");
+                send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/rx/channel") == 0) {
+                ChTapSnapshot ctap;
+                fpga_read_ch_tap(w->fpga, &ctap);
+                char jbuf[4096];
+                int pos = snprintf(jbuf, sizeof(jbuf),
+                    "{\"ok\":true,\"available\":%s,\"valid\":%s,\"is_t2\":%s,\"seq\":%u,\"nbins\":%d,"
+                    "\"freq_mhz\":%.3f,\"bw_mhz\":%.3f,\"tilt_db\":%.2f,\"ripple_db\":%.2f,"
+                    "\"min_mer_db\":%.1f,\"max_mer_db\":%.1f,\"rel_db\":[",
+                    (w->fpga && w->fpga->ch_tap_ok) ? "true" : "false",
+                    ctap.ok ? "true" : "false", ctap.is_t2 ? "true" : "false",
+                    (unsigned)ctap.seq, ctap.nbins,
+                    (double)g_cached_freq_hz / 1e6,
+                    rx_eff_fs_hz(g_cached_fs_hz, w->fpga ? w->fpga->decim3 : 0, w->fpga ? w->fpga->nb_div : 0) * 7.0 / 8e6,
+                    ctap.tilt_db, ctap.ripple_db, ctap.min_mer_db, ctap.max_mer_db);
+                for (int b = 0; b < 54 && pos < (int)sizeof(jbuf) - 128; ++b) {
+                    pos += snprintf(jbuf + pos, sizeof(jbuf) - (size_t)pos, "%s%.2f", b ? "," : "", ctap.rel_db[b]);
+                }
+                pos += snprintf(jbuf + pos, sizeof(jbuf) - (size_t)pos, "],\"mer_db\":[");
+                for (int b = 0; b < 54 && pos < (int)sizeof(jbuf) - 32; ++b) {
+                    pos += snprintf(jbuf + pos, sizeof(jbuf) - (size_t)pos, "%s%.1f", b ? "," : "", ctap.mer_db[b]);
+                }
+                snprintf(jbuf + pos, sizeof(jbuf) - (size_t)pos, "]}");
                 send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/metrics") == 0) {
                 if (!dvbt_role_is_admin(req_role)) {
@@ -3971,23 +4157,28 @@ static void t2_plp_worker_destroy(T2PlpWorker** pw, dvbt2_rx_t* rx_owner) {
     *pw = NULL;
 }
 
-// Asynchronous Core-1 zero-drop contiguous multi-field burst worker for Analog NTSC
-// (AM-VSB @ 9.6 MSPS & FM-ATV @ 14.4 MSPS). Core 0 drains RX DMA at <4% CPU into a
-// contiguous 2.5-field IQ buffer with zero dropped samples; Core 1 decodes the unbroken
-// burst into tear-free 480x352 full-color SMPTE/ATV JPEG + 16 kHz FM audio.
+// Asynchronous Core-1 zero-drop ping-pong double-buffered burst worker for Analog NTSC
+// (AM-VSB @ 9.6 MSPS & FM-ATV @ 14.4 MSPS). Core 0 drains RX DMA at <4% CPU into
+// burst_buf[wr_idx] while Core 1 simultaneously runs NEON demod + integer AAN NEON JPEG
+// encoding on burst_buf[rd_idx] with zero pipeline bubbles (~25-28 fps in HW-DSP mode!).
 typedef struct {
     pthread_t       thr;
     pthread_mutex_t mtx;
     pthread_cond_t  cv;
     int             started;
     int             stop;
-    int             ready;
+    int             busy;
+    int             pending;
+    int             rd_idx;
+    int             wr_idx;
     NtscDemod*      dem;
-    int16_t*        burst_buf;
+    int             hw_cvbs;   // 1 = burst_buf holds 2:1 packed 16-bit CVBS samples from FPGA ntsc_rx_dsp
+    int16_t*        burst_buf[2];
     size_t          cap_iq;
     size_t          target_iq;
     size_t          fill_iq;
     size_t          work_iq;
+    size_t          pending_iq;
 } NtscBurstWorker;
 
 static void* ntsc_burst_worker_fn(void* arg) {
@@ -3996,23 +4187,35 @@ static void* ntsc_burst_worker_fn(void* arg) {
     (void)iio_dma_pin_cpu(1);
     for (;;) {
         pthread_mutex_lock(&w->mtx);
-        while (!w->ready && !w->stop) {
+        while (!w->busy && !w->stop) {
             pthread_cond_wait(&w->cv, &w->mtx);
         }
         if (w->stop) {
             pthread_mutex_unlock(&w->mtx);
             break;
         }
+        int ri = w->rd_idx;
         size_t n_iq = w->work_iq;
+        int hw_c = w->hw_cvbs;
         pthread_mutex_unlock(&w->mtx);
 
-        if (w->dem && w->burst_buf && n_iq > 0) {
+        if (w->dem && w->burst_buf[ri] && n_iq > 0) {
             ntsc_demod_begin_burst(w->dem);
-            ntsc_demod_process_iq(w->dem, w->burst_buf, n_iq);
+            if (hw_c) ntsc_demod_process_cvbs(w->dem, w->burst_buf[ri], n_iq * 2U);
+            else      ntsc_demod_process_iq(w->dem, w->burst_buf[ri], n_iq);
         }
 
         pthread_mutex_lock(&w->mtx);
-        w->ready = 0;
+        if (w->pending && !w->stop) {
+            // Zero-bubble handoff: immediately take pending buffer and return finished ri to Core 0!
+            w->rd_idx     = w->wr_idx;
+            w->work_iq    = w->pending_iq;
+            w->wr_idx     = ri;
+            w->pending    = 0;
+            w->busy       = 1;
+        } else {
+            w->busy = 0;
+        }
         pthread_mutex_unlock(&w->mtx);
     }
     return NULL;
@@ -4024,14 +4227,21 @@ static NtscBurstWorker* ntsc_burst_worker_create(NtscDemod* dem, size_t target_i
     w->dem = dem;
     w->cap_iq = target_iq + 65536U;
     w->target_iq = target_iq;
-    w->burst_buf = (int16_t*)malloc(w->cap_iq * 2U * sizeof(int16_t));
-    if (!w->burst_buf) { free(w); return NULL; }
+    w->wr_idx = 0;
+    w->rd_idx = 1;
+    w->burst_buf[0] = (int16_t*)malloc(w->cap_iq * 2U * sizeof(int16_t));
+    w->burst_buf[1] = (int16_t*)malloc(w->cap_iq * 2U * sizeof(int16_t));
+    if (!w->burst_buf[0] || !w->burst_buf[1]) {
+        free(w->burst_buf[0]); free(w->burst_buf[1]); free(w);
+        return NULL;
+    }
     pthread_mutex_init(&w->mtx, NULL);
     pthread_cond_init(&w->cv, NULL);
     if (pthread_create(&w->thr, NULL, ntsc_burst_worker_fn, w) != 0) {
         pthread_cond_destroy(&w->cv);
         pthread_mutex_destroy(&w->mtx);
-        free(w->burst_buf);
+        free(w->burst_buf[0]);
+        free(w->burst_buf[1]);
         free(w);
         return NULL;
     }
@@ -4052,7 +4262,8 @@ static void ntsc_burst_worker_destroy(NtscBurstWorker** pw) {
     }
     pthread_cond_destroy(&w->cv);
     pthread_mutex_destroy(&w->mtx);
-    free(w->burst_buf);
+    free(w->burst_buf[0]);
+    free(w->burst_buf[1]);
     free(w);
     *pw = NULL;
 }
@@ -5189,24 +5400,38 @@ int main(int argc, char** argv) {
                     // Keep RX DMA drain thread at RT prio 45 so 9.6/14.4 MSPS raw IQ bursts have
                     // ZERO dropped 256 KB blocks (heavy demod runs at SCHED_OTHER on Core 1!)
                     iio_dma_set_realtime(45);
-                    int need_reopen = (active_rx_mode == RX_MODE_DVBT || active_rx_mode == RX_MODE_DVBT2) || (want_rx_mode != active_rx_mode);
+                    static int ntsc_dma_ch_base = -1;
+                    int use_hw_ntsc = (fpga.regs && fpga.ntsc_hw_ok) ? 1 : 0;
+                    int ch_base = use_hw_ntsc ? 0 : ((g_rf_port == 2) ? 2 : 0);
+                    int need_reopen = 1; // Always flush DMA ring & cleanly re-arm FPGA HW-NTSC / RX port on config updates
                     if (need_reopen) {
                         iio_dma_close(&rx_in.dma);
                         fpga.t2_rx_en = 0;
-                        if (fpga.regs) fpga.regs[REG_CTRL] = 0U; // Raw IQ bypass!
-                        int ch_base = (g_rf_port == 2) ? 2 : 0;
+                        fpga.ntsc_hw_active = 0;
+                        if (use_hw_ntsc) {
+                            fpga.chan2 = (g_rf_port == 2) ? 1 : 0;
+                            fpga_enable_ntsc_hw(&fpga, want_rx_mode == RX_MODE_NTSC_FM, g_ntsc_invert, g_ntsc_audio_mhz);
+                        } else if (fpga.regs) {
+                            fpga.regs[REG_CTRL] = 0U; // Raw IQ bypass!
+                        }
                         if (iio_dma_open_ch(&rx_in.dma, "cf-ad9361-lpc", 0, 262144U, 8, ch_base) != 0) {
-                            fprintf(stderr, "[ntsc] ERROR: failed to open raw IQ DMA (ch=%d, errno=%d) — reverting to DVB-T\n", ch_base, errno);
+                            fprintf(stderr, "[ntsc] ERROR: failed to open NTSC DMA (hw=%d, ch=%d, errno=%d) — reverting to DVB-T\n", use_hw_ntsc, ch_base, errno);
+                            fpga.ntsc_hw_active = 0;
+                            ntsc_dma_ch_base = -1;
                             __atomic_store_n(&g_rx_mode, RX_MODE_DVBT, __ATOMIC_RELEASE);
                             want_rx_mode = RX_MODE_DVBT;
                         } else {
+                            ntsc_dma_ch_base = ch_base;
                             g_rx_dma_ring_bytes = rx_in.dma.num_blocks * rx_in.dma.block_size;
-                            fprintf(stderr, "[ntsc] Raw IQ DMA active (%s, Fs=%.1f MSPS, 8x256KB zero-drop burst, ch=%d)\n",
+                            fprintf(stderr, "[ntsc] %s DMA active (%s, Fs=%.1f MSPS, RX%d, inv=%d, aud=%.1f MHz, CTRL=0x%08X)\n",
+                                    use_hw_ntsc ? "FPGA HW-DSP 2:1 CVBS" : "Raw IQ",
                                     rx_mode_str(want_rx_mode),
                                     (want_rx_mode == RX_MODE_NTSC_FM ? NTSC_FM_FS_HZ : NTSC_AM_FS_HZ) / 1e6,
-                                    ch_base);
+                                    (g_rf_port == 2) ? 2 : 1, g_ntsc_invert, g_ntsc_audio_mhz,
+                                    fpga.regs ? fpga.regs[REG_CTRL] : 0U);
                         }
                     }
+                    (void)ntsc_dma_ch_base;
                     if (want_rx_mode == RX_MODE_NTSC_AM || want_rx_mode == RX_MODE_NTSC_FM) {
                         if (!ntsc_dem) ntsc_dem = (NtscDemod*)malloc(sizeof(NtscDemod));
                         if (ntsc_dem) {
@@ -5214,8 +5439,12 @@ int main(int argc, char** argv) {
                             double nfs = (nm == NTSC_MODE_FM_ATV) ? (double)NTSC_FM_FS_HZ : (double)NTSC_AM_FS_HZ;
                             ntsc_demod_init(ntsc_dem, nm, nfs, g_ntsc_color, g_ntsc_invert, g_ntsc_audio_mhz,
                                             ntsc_hub_on_frame, NULL, ntsc_hub_on_audio, NULL);
-                            size_t burst_iq = (size_t)(nfs * 0.042); // ~2.5 unbroken NTSC fields (~42 ms)
-                            ntsc_worker = ntsc_burst_worker_create(ntsc_dem, burst_iq);
+                            // In FPGA HW-DSP mode, each 32-bit DMA word holds TWO 16-bit CVBS samples (50% fewer words!).
+                            // 36 ms (2.16 fields) guarantees >=2 VSYNCs + 1 complete active field -> up to 27.8 fps double-buffered!
+                            double burst_sec = fpga.ntsc_hw_active ? 0.036 : 0.042;
+                            size_t burst_words = (size_t)(nfs * burst_sec) / (fpga.ntsc_hw_active ? 2U : 1U);
+                            ntsc_worker = ntsc_burst_worker_create(ntsc_dem, burst_words);
+                            if (ntsc_worker) ntsc_worker->hw_cvbs = fpga.ntsc_hw_active;
                             ntsc_prev_frames = 0;
                             ntsc_stat_ts = now_sec();
                             ntsc_entered_ts = ntsc_stat_ts;
@@ -5664,7 +5893,11 @@ int main(int argc, char** argv) {
                         t2_last_p1_ts = now;
                         t2_dma_last_ok_ts = now;
                         t2_gi_try_ts = now;
-                    } else if (p1_det && (now - t2_gi_try_ts) >= (t2_is_nb ? 1.8 : 1.1)) {
+                    } else if (!p1_det) {
+                        // Hold GI timer reset while no P1 signal is present so a freshly keyed TX
+                        // always gets a full window on GI 1/32 (last good GI) before GI search hops!
+                        t2_gi_try_ts = now;
+                    } else if (p1_det && (now - t2_gi_try_ts) >= (t2_is_nb ? 2.2 : 1.5)) {
                         const uint32_t reopen_blk = fpga.t2_hw_fec_ok ? hw_fec_rx_blk_bytes(fpga.decim3) : 65536U;
                         for (int step = 0; step < 7; step++) {
                             t2_gi_try_idx = (t2_gi_try_idx + 1) % 7;
@@ -5769,30 +6002,53 @@ int main(int argc, char** argv) {
                 if (rc == 0 && ptr && blen >= 4) {
                     size_t n_iq = blen / 4U;
                     if (ntsc_worker) {
-                        int is_busy = 0;
+                        int can_fill = 0, wi = 0;
                         pthread_mutex_lock(&ntsc_worker->mtx);
-                        is_busy = ntsc_worker->ready;
+                        if (!ntsc_worker->pending) {
+                            can_fill = 1;
+                            wi = ntsc_worker->wr_idx;
+                        }
                         pthread_mutex_unlock(&ntsc_worker->mtx);
-                        if (!is_busy) {
+                        if (can_fill) {
                             size_t space = ntsc_worker->cap_iq - ntsc_worker->fill_iq;
                             size_t take = (n_iq < space) ? n_iq : space;
                             if (take > 0) {
-                                memcpy(ntsc_worker->burst_buf + 2U * ntsc_worker->fill_iq, ptr, take * 4U);
+                                memcpy(ntsc_worker->burst_buf[wi] + 2U * ntsc_worker->fill_iq, ptr, take * 4U);
                                 ntsc_worker->fill_iq += take;
                             }
                             if (ntsc_worker->fill_iq >= ntsc_worker->target_iq) {
                                 pthread_mutex_lock(&ntsc_worker->mtx);
-                                ntsc_worker->work_iq = ntsc_worker->fill_iq;
-                                ntsc_worker->ready = 1;
-                                pthread_cond_signal(&ntsc_worker->cv);
+                                if (!ntsc_worker->busy) {
+                                    ntsc_worker->rd_idx  = wi;
+                                    ntsc_worker->work_iq = ntsc_worker->fill_iq;
+                                    ntsc_worker->busy    = 1;
+                                    ntsc_worker->wr_idx  = wi ^ 1;
+                                    ntsc_worker->fill_iq = 0;
+                                    pthread_cond_signal(&ntsc_worker->cv);
+                                } else {
+                                    ntsc_worker->pending    = 1;
+                                    ntsc_worker->pending_iq = ntsc_worker->fill_iq;
+                                    ntsc_worker->fill_iq    = 0;
+                                }
                                 pthread_mutex_unlock(&ntsc_worker->mtx);
-                                ntsc_worker->fill_iq = 0;
                             }
                         }
                     } else {
-                        ntsc_demod_process_iq(ntsc_dem, (const int16_t*)ptr, n_iq);
+                        if (fpga.ntsc_hw_active) ntsc_demod_process_cvbs(ntsc_dem, (const int16_t*)ptr, n_iq * 2U);
+                        else                     ntsc_demod_process_iq(ntsc_dem, (const int16_t*)ptr, n_iq);
                     }
                     (void)iio_dma_rx_release(&rx_in.dma, bid);
+                    // Drain FPGA 16 kHz hardware PCM audio FIFO when HW NTSC DSP is active
+                    if (fpga.ntsc_hw_active && fpga.regs) {
+                        int16_t hw_pcm[512];
+                        size_t hw_n = 0;
+                        while (hw_n + 2U <= 512U && (fpga.regs[REG_NTSC_AUD_STAT] & 1U)) {
+                            uint32_t aw = fpga.regs[REG_NTSC_AUD_DATA];
+                            hw_pcm[hw_n++] = (int16_t)(aw & 0xFFFFU);
+                            hw_pcm[hw_n++] = (int16_t)((aw >> 16) & 0xFFFFU);
+                        }
+                        if (hw_n > 0) ntsc_hub_on_audio(hw_pcm, hw_n, NULL);
+                    }
                 } else if (rc < 0 && !g_stop) {
                     struct timespec sl = {0, 10000000L};
                     nanosleep(&sl, NULL);
@@ -5825,6 +6081,25 @@ int main(int argc, char** argv) {
 
                     // Broadcast-style Keyed-AGC gain hold for AM-VSB (eliminates row-15 VBI gain-step line)
                     if (active_rx_mode == RX_MODE_NTSC_AM) {
+                        // Guard against idle-noise PLL rail drift: if FPGA AM-VSB visual-carrier PLL
+                        // is unlocked for >=1.0s, briefly pulse REG_CTRL=0->active to recenter vc_freq
+                        // at -1.500 MHz so any freshly keyed TX (or TC70-10) snaps into vc_locked in <1 ms!
+                        static int ntsc_vc_miss = 0;
+                        if (fpga.ntsc_hw_active && fpga.regs) {
+                            uint32_t ns = fpga.regs[REG_NTSC_AUD_STAT];
+                            if ((ns >> 16) & 1U) {
+                                ntsc_vc_miss = 0;
+                            } else if (++ntsc_vc_miss >= 2) {
+                                ntsc_vc_miss = 0;
+                                uint32_t c_save = fpga.regs[REG_CTRL];
+                                fpga.regs[REG_CTRL] = 0U;
+                                struct timespec rsl = {0, 20000L}; // 20 us clean CDC reset
+                                nanosleep(&rsl, NULL);
+                                fpga.regs[REG_CTRL] = c_save;
+                            }
+                        } else {
+                            ntsc_vc_miss = 0;
+                        }
                         ntsc_keyed_agc_update(&ntsc_ka, &g_web,
                                               ntsc_dem->hsync_locked, ntsc_dem->vsync_locked,
                                               now, ntsc_entered_ts);

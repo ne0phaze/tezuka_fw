@@ -6,6 +6,7 @@ mod engine;
 mod json;
 mod native_window;
 mod server;
+mod simd_ops;
 mod tiny_gunzip;
 
 use engine::{is_safe_host, load_saved_config, save_config, CamEngine};

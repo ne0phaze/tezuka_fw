@@ -11,22 +11,32 @@ let decCtx = 0;
 let inPtr = 0;
 let inCap = 0;
 
-/* MPEG-TS / PES demuxer state */
-let tsCarry = new Uint8Array(0);
+/* MPEG-TS / PES demuxer state (pre-allocated flat arenas -> ZERO per-TS-packet allocations!) */
+let tsWorkBuf = new Uint8Array(65536);
+let tsCarryLen = 0;
 let pmtPid = -1;
 let videoPid = -1;
 let audioPid = -1;
 let audioCodec = '';
-let vPesChunks = [];
+let vPesBuf = new Uint8Array(262144);
 let vPesLen = 0;
 let vPesPtsMs = 0;
-let aPesChunks = [];
+let aPesBuf = new Uint8Array(16384);
 let aPesLen = 0;
 let aPesPtsMs = 0;
-let aBatchChunks = [];
+let aBatchBuf = new Uint8Array(8192);
 let aBatchLen = 0;
 let aBatchPtsMs = 0;
 let aBatchLastPost = 0;
+
+function ensureCap(buf, need) {
+  if (buf.length >= need) return buf;
+  let next = buf.length;
+  while (next < need) next <<= 1;
+  const grown = new Uint8Array(next);
+  grown.set(buf);
+  return grown;
+}
 
 /* Frame accounting & zero-GC buffer recycling */
 let framesOut = 0;
@@ -135,24 +145,26 @@ function parsePmt(payload, pusi) {
 }
 
 function flushAudioPes() {
-  if (aPesLen < 10) { aPesChunks = []; aPesLen = 0; return; }
-  const pes = concatChunks(aPesChunks, aPesLen);
-  aPesChunks = []; aPesLen = 0;
+  const len = aPesLen;
+  aPesLen = 0;
+  if (len < 10) return;
+  const pes = aPesBuf;
   if (pes[0] !== 0 || pes[1] !== 0 || pes[2] !== 1) return;
   const hdrLen = 9 + (pes[8] || 0);
-  if (hdrLen >= pes.length) return;
+  if (hdrLen >= len) return;
   let ptsMs = aPesPtsMs;
-  if ((pes[7] & 0x80) && pes.length >= 14) ptsMs = parsePtsMs(pes, 9);
-  const es = pes.subarray(hdrLen);
-  if (!es.length) return;
+  if ((pes[7] & 0x80) && len >= 14) ptsMs = parsePtsMs(pes, 9);
+  const esLen = len - hdrLen;
+  if (esLen <= 0) return;
   if (aBatchLen === 0) aBatchPtsMs = ptsMs;
-  aBatchChunks.push(es.slice());
-  aBatchLen += es.length;
+  if (aBatchLen + esLen > aBatchBuf.length) aBatchBuf = ensureCap(aBatchBuf, aBatchLen + esLen);
+  aBatchBuf.set(pes.subarray(hdrLen, len), aBatchLen);
+  aBatchLen += esLen;
   const now = performance.now();
   /* Batch ~96 ms or >= 2.5 KB of elementary audio for clean WebAudio decodeAudioData */
   if (aBatchLen >= 2560 || (aBatchLastPost > 0 && now - aBatchLastPost >= 95)) {
-    const batch = concatChunks(aBatchChunks, aBatchLen);
-    aBatchChunks = []; aBatchLen = 0;
+    const batch = aBatchBuf.slice(0, aBatchLen);
+    aBatchLen = 0;
     aBatchLastPost = now;
     self.postMessage({ type: 'audio', codec: audioCodec, ptsMs: aBatchPtsMs, data: batch.buffer }, [batch.buffer]);
   } else if (aBatchLastPost === 0) {
@@ -161,15 +173,16 @@ function flushAudioPes() {
 }
 
 function flushVideoPes() {
-  if (!wasmExp || !decCtx || vPesLen < 10) { vPesChunks = []; vPesLen = 0; return; }
-  const pes = concatChunks(vPesChunks, vPesLen);
-  vPesChunks = []; vPesLen = 0;
+  const len = vPesLen;
+  vPesLen = 0;
+  if (!wasmExp || !decCtx || len < 10) return;
+  const pes = vPesBuf;
   if (pes[0] !== 0 || pes[1] !== 0 || pes[2] !== 1) return;
   const hdrLen = 9 + (pes[8] || 0);
-  if (hdrLen >= pes.length) return;
+  if (hdrLen >= len) return;
   let ptsMs = vPesPtsMs;
-  if ((pes[7] & 0x80) && pes.length >= 14) ptsMs = parsePtsMs(pes, 9);
-  const es = pes.subarray(hdrLen);
+  if ((pes[7] & 0x80) && len >= 14) ptsMs = parsePtsMs(pes, 9);
+  const es = pes.subarray(hdrLen, len);
   if (!es.length) return;
 
   /* Inspect HEVC NAL units: require VPS/SPS on initial join, and cleanly reset libde265 on SPS resolution/profile change */
@@ -230,8 +243,8 @@ function flushVideoPes() {
         lastFpsT = now;
       }
 
-      /* Always decode to keep DPB references intact, but drop display copy if main thread is busy */
-      if (inFlight >= 2) continue;
+      /* Always decode to keep DPB references intact, but drop display copy only if main thread is truly backed up */
+      if (inFlight >= 4) continue;
 
       const cw = w >> 1;
       const ch = h >> 1;
@@ -289,18 +302,20 @@ function flushVideoPes() {
 }
 
 function feedTsBytes(chunk) {
-  let buf;
-  if (tsCarry.length > 0) {
-    buf = new Uint8Array(tsCarry.length + chunk.length);
-    buf.set(tsCarry, 0);
-    buf.set(chunk, tsCarry.length);
-    tsCarry = new Uint8Array(0);
+  let buf, len;
+  if (tsCarryLen > 0) {
+    const need = tsCarryLen + chunk.length;
+    if (need > tsWorkBuf.length) tsWorkBuf = ensureCap(tsWorkBuf, need);
+    tsWorkBuf.set(chunk, tsCarryLen);
+    buf = tsWorkBuf;
+    len = need;
+    tsCarryLen = 0;
   } else {
     buf = chunk;
+    len = chunk.length;
   }
 
   let i = 0;
-  const len = buf.length;
   while (i + 188 <= len) {
     if (buf[i] !== 0x47) {
       i++;
@@ -322,29 +337,31 @@ function feedTsBytes(chunk) {
         off += 1 + afLen;
       }
       if (off < i + 188) {
-        const payload = buf.subarray(off, i + 188);
+        const plen = (i + 188) - off;
         if (pid === 0) {
-          parsePat(payload, pusi);
+          parsePat(buf.subarray(off, i + 188), pusi);
         } else if (pid === pmtPid) {
-          parsePmt(payload, pusi);
+          parsePmt(buf.subarray(off, i + 188), pusi);
         } else if (pid === videoPid) {
           if (pusi && vPesLen > 0) flushVideoPes();
           if (pusi || vPesLen > 0) {
-            if (vPesLen + payload.length > 1572864) {
-              vPesChunks = []; vPesLen = 0;
+            if (vPesLen + plen > 1572864) {
+              vPesLen = 0;
             } else {
-              vPesChunks.push(payload.slice());
-              vPesLen += payload.length;
+              if (vPesLen + plen > vPesBuf.length) vPesBuf = ensureCap(vPesBuf, vPesLen + plen);
+              vPesBuf.set(buf.subarray(off, i + 188), vPesLen);
+              vPesLen += plen;
             }
           }
         } else if (pid === audioPid) {
           if (pusi && aPesLen > 0) flushAudioPes();
           if (pusi || aPesLen > 0) {
-            if (aPesLen + payload.length > 65536) {
-              aPesChunks = []; aPesLen = 0;
+            if (aPesLen + plen > 65536) {
+              aPesLen = 0;
             } else {
-              aPesChunks.push(payload.slice());
-              aPesLen += payload.length;
+              if (aPesLen + plen > aPesBuf.length) aPesBuf = ensureCap(aPesBuf, aPesLen + plen);
+              aPesBuf.set(buf.subarray(off, i + 188), aPesLen);
+              aPesLen += plen;
             }
           }
         }
@@ -353,18 +370,23 @@ function feedTsBytes(chunk) {
     i += 188;
   }
 
-  if (i < len) tsCarry = buf.slice(i);
+  if (i < len) {
+    const rem = len - i;
+    if (rem > tsWorkBuf.length) tsWorkBuf = ensureCap(tsWorkBuf, rem);
+    tsWorkBuf.set(buf.subarray(i, len), 0);
+    tsCarryLen = rem;
+  }
 }
 
 function resetState() {
-  tsCarry = new Uint8Array(0);
+  tsCarryLen = 0;
   pmtPid = -1;
   videoPid = -1;
   audioPid = -1;
   audioCodec = '';
-  vPesChunks = []; vPesLen = 0;
-  aPesChunks = []; aPesLen = 0;
-  aBatchChunks = []; aBatchLen = 0;
+  vPesLen = 0;
+  aPesLen = 0;
+  aBatchLen = 0;
   gotKeyOrSps = false;
   lastSpsKey = '';
   pesWithoutFrame = 0;

@@ -44,7 +44,7 @@
 // ============================================================================
 
 module dvbt_rx_axi #(
-    parameter integer C_S_AXI_ADDR_WIDTH = 7,
+    parameter integer C_S_AXI_ADDR_WIDTH = 8,
     parameter integer C_S_AXI_DATA_WIDTH = 32,
     parameter integer ENABLE_HW_FEC      = 1,
     parameter integer FFT_IN_BITREV      = 0,
@@ -174,7 +174,17 @@ module dvbt_rx_axi #(
     reg [2:0]  reg_t2_gi_sel;
     reg        reg_t2_hw_fec_en;
     reg [1:0]  reg_nb_div;
+    reg [1:0]  reg_ntsc_mode;
     reg [15:0] reg_fft_cfg;
+    // Live 54-bin channel tilt & per-bin MER tap interface (s_axi_aclk domain)
+    reg [7:0]  reg_ch_tap_addr;
+    reg [31:0] w_ch_tap_rdata;
+    // FPGA Analog NTSC RX DSP configuration registers (s_axi_aclk -> iq_clk CDC)
+    reg [31:0] reg_ntsc_cfg;
+    reg [31:0] reg_ntsc_vc_w0;
+    reg [31:0] reg_ntsc_aud_w0;
+    reg [31:0] reg_ntsc_trap1;
+    reg [31:0] reg_ntsc_trap2;
     // Dedicated HW-FEC DVB-T2 RX configuration & telemetry (s_axi_aclk domain)
     reg [29:0] reg_t2_rx_cfg;
     reg [11:0] reg_t2_l1_addr;
@@ -192,10 +202,19 @@ module dvbt_rx_axi #(
     wire [31:0] w_t2_bch_fail;
     wire [31:0] w_t2_bch_fix;
     wire [31:0] w_t2_ts_pkts;
+    wire        w_t2_ch_tap_we;
+    wire [7:0]  w_t2_ch_tap_addr;
+    wire [31:0] w_t2_ch_tap_wdata;
+    wire [15:0] w_t2_ch_tap_seq;
 
     // CDC Control Shadow Registers (s_axi_aclk -> iq_clk req/ack handshake)
-    reg [22:0] cdc_ctrl_shadow;
+    reg [24:0] cdc_ctrl_shadow;
     reg [15:0] cdc_fft_shadow;
+    reg [31:0] cdc_ntsc_cfg_shadow;
+    reg [31:0] cdc_ntsc_vc_shadow;
+    reg [31:0] cdc_ntsc_aud_shadow;
+    reg [31:0] cdc_ntsc_t1_shadow;
+    reg [31:0] cdc_ntsc_t2_shadow;
     reg        cdc_fft_pulse_shadow;
     reg        cdc_ctrl_req_tog;
     reg        cdc_ctrl_dirty;
@@ -224,6 +243,8 @@ module dvbt_rx_axi #(
     reg [15:0] axi_tps_cnt_snap;
     reg [31:0] axi_t2_p1_stat_snap;
     reg [31:0] axi_t2_p1_cfo_snap;
+    reg [15:0] axi_ch_tap_seq_snap;
+    reg [12:0] axi_ntsc_stat_snap; // {iq_peak[11:0], vc_locked}
 
     // Signals driven from iq_clk domain (declared here for forward visibility)
     reg        cdc_ctrl_ack_iq;
@@ -245,6 +266,15 @@ module dvbt_rx_axi #(
     reg [15:0] cdc_snap_tps_cnt_iq;
     reg [31:0] cdc_snap_t2_p1_stat_iq;
     reg [31:0] cdc_snap_t2_p1_cfo_iq;
+    reg [15:0] cdc_snap_ch_tap_seq_iq;
+    reg [12:0] cdc_snap_ntsc_stat_iq;
+
+    // 1-word FWFT prefetch from NTSC 16 kHz hardware audio async FIFO (s_axi_aclk domain)
+    reg        ntsc_aud_v;
+    reg        ntsc_aud_pend;
+    reg [31:0] ntsc_aud_word_axi;
+    wire       ntsc_aud_fifo_empty;
+    wire [31:0] ntsc_aud_fifo_rdata;
 
     reg        aw_hold;
     reg [C_S_AXI_ADDR_WIDTH-1:0] aw_addr_hold;
@@ -290,12 +320,24 @@ module dvbt_rx_axi #(
             reg_t2_gi_sel        <= 3'd0;       // Default T2 GI 1/32
             reg_t2_hw_fec_en     <= 1'b0;
             reg_nb_div           <= 2'd0;       // Default 1x (narrowband HB bypassed)
+            reg_ntsc_mode        <= 2'd0;       // Default DVB-T/T2 (1=AM-VSB HW, 2=FM-ATV HW)
             reg_fft_cfg          <= 16'h0AAB;   // FWD=1, SCALE_SCH=12'h555 (/64)
+            reg_ch_tap_addr      <= 8'd0;
+            reg_ntsc_cfg         <= 32'h3B68_3C06; // Default: fm_a0=15208 (6.0M@14.4M), decim=60, fm_notch=1, aud_en=1
+            reg_ntsc_vc_w0       <= 32'hD800_0000; // -1.50 MHz @ 9.6 MSPS
+            reg_ntsc_aud_w0      <= 32'h5000_0000; // +3.00 MHz @ 9.6 MSPS (4.5 MHz AM-VSB sound)
+            reg_ntsc_trap1       <= 32'h3B58_E6E4; // e^(j*2*pi*2.98M/9.6M) Q14
+            reg_ntsc_trap2       <= 32'h3AE4_E57C; // e^(j*2*pi*3.02M/9.6M) Q14
             reg_t2_rx_cfg        <= 30'd0;
             reg_t2_l1_addr       <= 12'd0;
 
-            cdc_ctrl_shadow      <= 23'd0;
+            cdc_ctrl_shadow      <= 25'd0;
             cdc_fft_shadow       <= 16'h0AAB;
+            cdc_ntsc_cfg_shadow  <= 32'h3B68_3C06;
+            cdc_ntsc_vc_shadow   <= 32'hD800_0000;
+            cdc_ntsc_aud_shadow  <= 32'h5000_0000;
+            cdc_ntsc_t1_shadow   <= 32'h3B58_E6E4;
+            cdc_ntsc_t2_shadow   <= 32'h3AE4_E57C;
             cdc_fft_pulse_shadow <= 1'b0;
             cdc_ctrl_req_tog     <= 1'b0;
             cdc_ctrl_dirty       <= 1'b0;
@@ -323,6 +365,8 @@ module dvbt_rx_axi #(
             axi_tps_cnt_snap     <= 16'd0;
             axi_t2_p1_stat_snap  <= 32'd0;
             axi_t2_p1_cfo_snap   <= 32'd0;
+            axi_ch_tap_seq_snap  <= 16'd0;
+            axi_ntsc_stat_snap   <= 13'd0;
         end else begin
             // 2-FF sync handshake acks from iq_clk
             cdc_ctrl_ack_s1 <= cdc_ctrl_ack_iq;
@@ -332,9 +376,14 @@ module dvbt_rx_axi #(
 
             // Launch coalesced control shadow transfer when previous req has been acked
             if ((cdc_ctrl_req_tog == cdc_ctrl_ack_s2) && cdc_ctrl_dirty) begin
-                cdc_ctrl_shadow      <= {reg_nb_div, reg_t2_hw_fec_en, reg_t2_gi_sel, reg_t2_rx_en, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
+                cdc_ctrl_shadow      <= {reg_ntsc_mode, reg_nb_div, reg_t2_hw_fec_en, reg_t2_gi_sel, reg_t2_rx_en, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
                                          reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
                 cdc_fft_shadow       <= reg_fft_cfg;
+                cdc_ntsc_cfg_shadow  <= reg_ntsc_cfg;
+                cdc_ntsc_vc_shadow   <= reg_ntsc_vc_w0;
+                cdc_ntsc_aud_shadow  <= reg_ntsc_aud_w0;
+                cdc_ntsc_t1_shadow   <= reg_ntsc_trap1;
+                cdc_ntsc_t2_shadow   <= reg_ntsc_trap2;
                 cdc_fft_pulse_shadow <= cdc_fft_dirty;
                 cdc_ctrl_req_tog     <= ~cdc_ctrl_req_tog;
                 cdc_ctrl_dirty       <= 1'b0;
@@ -360,6 +409,8 @@ module dvbt_rx_axi #(
                 axi_tps_cnt_snap    <= cdc_snap_tps_cnt_iq;
                 axi_t2_p1_stat_snap <= cdc_snap_t2_p1_stat_iq;
                 axi_t2_p1_cfo_snap  <= cdc_snap_t2_p1_cfo_iq;
+                axi_ch_tap_seq_snap <= cdc_snap_ch_tap_seq_iq;
+                axi_ntsc_stat_snap  <= cdc_snap_ntsc_stat_iq;
                 cdc_snap_req_axi    <= ~cdc_snap_req_axi;
             end
 
@@ -382,8 +433,8 @@ module dvbt_rx_axi #(
                 w_hold        <= 1'b0;
                 s_axi_bvalid  <= 1'b1;
                 s_axi_bresp   <= 2'b00;
-                case (wr_addr_eff[6:2])
-                    5'h00: begin
+                case (wr_addr_eff[7:2])
+                    6'h00: begin
                         if (wr_strb_eff[0]) begin
                             reg_enable      <= wr_data_eff[0];
                             reg_gi_sel      <= wr_data_eff[2:1];
@@ -407,10 +458,15 @@ module dvbt_rx_axi #(
                             reg_t2_gi_sel    <= wr_data_eff[19:17];
                             reg_t2_hw_fec_en <= (ENABLE_T2_HWFEC != 0) ? wr_data_eff[20] : 1'b0;
                             reg_nb_div       <= wr_data_eff[22:21];
+                            reg_ntsc_mode[0] <= wr_data_eff[23];
+                            cdc_ctrl_dirty   <= 1'b1;
+                        end
+                        if (wr_strb_eff[3]) begin
+                            reg_ntsc_mode[1] <= wr_data_eff[24];
                             cdc_ctrl_dirty   <= 1'b1;
                         end
                     end
-                    5'h07: begin
+                    6'h07: begin
                         if (wr_strb_eff[0]) reg_fft_cfg[7:0]  <= wr_data_eff[7:0];
                         if (wr_strb_eff[1]) reg_fft_cfg[15:8] <= wr_data_eff[15:8];
                         if (wr_strb_eff[0] || wr_strb_eff[1]) begin
@@ -418,15 +474,53 @@ module dvbt_rx_axi #(
                             cdc_fft_dirty  <= 1'b1;
                         end
                     end
-                    5'h15: begin // 0x54 T2_RX_CFG
+                    6'h15: begin // 0x54 T2_RX_CFG
                         if (wr_strb_eff[0]) reg_t2_rx_cfg[7:0]   <= wr_data_eff[7:0];
                         if (wr_strb_eff[1]) reg_t2_rx_cfg[15:8]  <= wr_data_eff[15:8];
                         if (wr_strb_eff[2]) reg_t2_rx_cfg[23:16] <= wr_data_eff[23:16];
                         if (wr_strb_eff[3]) reg_t2_rx_cfg[29:24] <= wr_data_eff[29:24];
                     end
-                    5'h16: begin // 0x58 T2_RX_L1_ADDR
+                    6'h16: begin // 0x58 T2_RX_L1_ADDR
                         if (wr_strb_eff[0]) reg_t2_l1_addr[7:0]  <= wr_data_eff[7:0];
                         if (wr_strb_eff[1]) reg_t2_l1_addr[11:8] <= wr_data_eff[11:8];
+                    end
+                    6'h20: begin // 0x80 RX_CH_TAP_ADDR: [7:0] = {bin[5:0], word_sel[1:0]}
+                        if (wr_strb_eff[0]) reg_ch_tap_addr <= wr_data_eff[7:0];
+                    end
+                    6'h23: begin // 0x8C RX_NTSC_CFG
+                        if (wr_strb_eff[0]) reg_ntsc_cfg[7:0]   <= wr_data_eff[7:0];
+                        if (wr_strb_eff[1]) reg_ntsc_cfg[15:8]  <= wr_data_eff[15:8];
+                        if (wr_strb_eff[2]) reg_ntsc_cfg[23:16] <= wr_data_eff[23:16];
+                        if (wr_strb_eff[3]) reg_ntsc_cfg[31:24] <= wr_data_eff[31:24];
+                        if (|wr_strb_eff)   cdc_ctrl_dirty      <= 1'b1;
+                    end
+                    6'h24: begin // 0x90 RX_NTSC_VC_W0
+                        if (wr_strb_eff[0]) reg_ntsc_vc_w0[7:0]   <= wr_data_eff[7:0];
+                        if (wr_strb_eff[1]) reg_ntsc_vc_w0[15:8]  <= wr_data_eff[15:8];
+                        if (wr_strb_eff[2]) reg_ntsc_vc_w0[23:16] <= wr_data_eff[23:16];
+                        if (wr_strb_eff[3]) reg_ntsc_vc_w0[31:24] <= wr_data_eff[31:24];
+                        if (|wr_strb_eff)   cdc_ctrl_dirty        <= 1'b1;
+                    end
+                    6'h25: begin // 0x94 RX_NTSC_AUD_W0
+                        if (wr_strb_eff[0]) reg_ntsc_aud_w0[7:0]   <= wr_data_eff[7:0];
+                        if (wr_strb_eff[1]) reg_ntsc_aud_w0[15:8]  <= wr_data_eff[15:8];
+                        if (wr_strb_eff[2]) reg_ntsc_aud_w0[23:16] <= wr_data_eff[23:16];
+                        if (wr_strb_eff[3]) reg_ntsc_aud_w0[31:24] <= wr_data_eff[31:24];
+                        if (|wr_strb_eff)   cdc_ctrl_dirty         <= 1'b1;
+                    end
+                    6'h26: begin // 0x98 RX_NTSC_TRAP1
+                        if (wr_strb_eff[0]) reg_ntsc_trap1[7:0]   <= wr_data_eff[7:0];
+                        if (wr_strb_eff[1]) reg_ntsc_trap1[15:8]  <= wr_data_eff[15:8];
+                        if (wr_strb_eff[2]) reg_ntsc_trap1[23:16] <= wr_data_eff[23:16];
+                        if (wr_strb_eff[3]) reg_ntsc_trap1[31:24] <= wr_data_eff[31:24];
+                        if (|wr_strb_eff)   cdc_ctrl_dirty        <= 1'b1;
+                    end
+                    6'h27: begin // 0x9C RX_NTSC_TRAP2
+                        if (wr_strb_eff[0]) reg_ntsc_trap2[7:0]   <= wr_data_eff[7:0];
+                        if (wr_strb_eff[1]) reg_ntsc_trap2[15:8]  <= wr_data_eff[15:8];
+                        if (wr_strb_eff[2]) reg_ntsc_trap2[23:16] <= wr_data_eff[23:16];
+                        if (wr_strb_eff[3]) reg_ntsc_trap2[31:24] <= wr_data_eff[31:24];
+                        if (|wr_strb_eff)   cdc_ctrl_dirty        <= 1'b1;
                     end
                     default: ;
                 endcase
@@ -443,40 +537,50 @@ module dvbt_rx_axi #(
                 s_axi_arready <= 1'b0;
                 s_axi_rvalid  <= 1'b1;
                 s_axi_rresp   <= 2'b00;
-                case (s_axi_araddr[6:2])
-                    5'h00: s_axi_rdata <= {9'd0, reg_nb_div, reg_t2_hw_fec_en, reg_t2_gi_sel, reg_t2_rx_en, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23,
+                case (s_axi_araddr[7:2])
+                    6'h00: s_axi_rdata <= {7'd0, reg_ntsc_mode, reg_nb_div, reg_t2_hw_fec_en, reg_t2_gi_sel, reg_t2_rx_en, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23,
                                           reg_hw_fec_en, reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
-                    5'h01: s_axi_rdata <= CORE_MAGIC;
-                    5'h02: s_axi_rdata <= {5'd0, axi_stat_snap};
-                    5'h03: s_axi_rdata <= axi_cfo_snap;
-                    5'h04: s_axi_rdata <= axi_peak_snap;
-                    5'h05: s_axi_rdata <= axi_sym_snap;
-                    5'h06: s_axi_rdata <= axi_dma_snap;
-                    5'h07: s_axi_rdata <= {16'd0, reg_fft_cfg};
-                    5'h08: s_axi_rdata <= CAP_VER;
-                    5'h09: s_axi_rdata <= axi_ts_ok_snap;
-                    5'h0A: s_axi_rdata <= axi_ts_bad_snap;
-                    5'h0B: s_axi_rdata <= axi_ts_fix_snap;
-                    5'h0C: s_axi_rdata <= axi_mer_zz_snap;
-                    5'h0D: s_axi_rdata <= axi_mer_zh_snap;
-                    5'h0E: s_axi_rdata <= axi_mer_hh_snap;
-                    5'h0F: s_axi_rdata <= {16'd0, axi_mer_cnt_snap};
-                    5'h10: s_axi_rdata <= axi_tps_bits_snap[31:0];
-                    5'h11: s_axi_rdata <= axi_tps_bits_snap[63:32];
-                    5'h12: s_axi_rdata <= {axi_tps_cnt_snap, 5'd0, axi_tps_weak_snap, axi_tps_bits_snap[67:64]};
-                    5'h13: s_axi_rdata <= axi_t2_p1_stat_snap; // 0x4C T2_P1_STATUS
-                    5'h14: s_axi_rdata <= axi_t2_p1_cfo_snap;  // 0x50 T2_P1_CFO
-                    5'h15: s_axi_rdata <= {2'd0, reg_t2_rx_cfg}; // 0x54 T2_RX_CFG
-                    5'h16: s_axi_rdata <= {20'd0, reg_t2_l1_addr}; // 0x58 T2_RX_L1_ADDR
-                    5'h17: s_axi_rdata <= {w_t2_l1_seq, w_t2_l1_data}; // 0x5C T2_RX_L1_DATA
-                    5'h18: s_axi_rdata <= w_t2_mer_err;        // 0x60 T2_RX_MER_ERR
-                    5'h19: s_axi_rdata <= {w_t2_plp_drops[7:0], w_t2_ldpc_iters, w_t2_mer_cnt}; // 0x64 T2_RX_STATUS
-                    5'h1A: s_axi_rdata <= w_t2_ldpc_ok;        // 0x68 T2_RX_LDPC_OK
-                    5'h1B: s_axi_rdata <= w_t2_ldpc_fail;      // 0x6C T2_RX_LDPC_FAIL
-                    5'h1C: s_axi_rdata <= w_t2_bch_ok;         // 0x70 T2_RX_BCH_OK
-                    5'h1D: s_axi_rdata <= w_t2_bch_fail;       // 0x74 T2_RX_BCH_FAIL
-                    5'h1E: s_axi_rdata <= w_t2_bch_fix;        // 0x78 T2_RX_BCH_FIX
-                    5'h1F: s_axi_rdata <= w_t2_ts_pkts;        // 0x7C T2_RX_TS_PKTS
+                    6'h01: s_axi_rdata <= CORE_MAGIC;
+                    6'h02: s_axi_rdata <= {5'd0, axi_stat_snap};
+                    6'h03: s_axi_rdata <= axi_cfo_snap;
+                    6'h04: s_axi_rdata <= axi_peak_snap;
+                    6'h05: s_axi_rdata <= axi_sym_snap;
+                    6'h06: s_axi_rdata <= axi_dma_snap;
+                    6'h07: s_axi_rdata <= {16'd0, reg_fft_cfg};
+                    6'h08: s_axi_rdata <= CAP_VER;
+                    6'h09: s_axi_rdata <= axi_ts_ok_snap;
+                    6'h0A: s_axi_rdata <= axi_ts_bad_snap;
+                    6'h0B: s_axi_rdata <= axi_ts_fix_snap;
+                    6'h0C: s_axi_rdata <= axi_mer_zz_snap;
+                    6'h0D: s_axi_rdata <= axi_mer_zh_snap;
+                    6'h0E: s_axi_rdata <= axi_mer_hh_snap;
+                    6'h0F: s_axi_rdata <= {16'd0, axi_mer_cnt_snap};
+                    6'h10: s_axi_rdata <= axi_tps_bits_snap[31:0];
+                    6'h11: s_axi_rdata <= axi_tps_bits_snap[63:32];
+                    6'h12: s_axi_rdata <= {axi_tps_cnt_snap, 5'd0, axi_tps_weak_snap, axi_tps_bits_snap[67:64]};
+                    6'h13: s_axi_rdata <= axi_t2_p1_stat_snap; // 0x4C T2_P1_STATUS
+                    6'h14: s_axi_rdata <= axi_t2_p1_cfo_snap;  // 0x50 T2_P1_CFO
+                    6'h15: s_axi_rdata <= {2'd0, reg_t2_rx_cfg}; // 0x54 T2_RX_CFG
+                    6'h16: s_axi_rdata <= {20'd0, reg_t2_l1_addr}; // 0x58 T2_RX_L1_ADDR
+                    6'h17: s_axi_rdata <= {w_t2_l1_seq, w_t2_l1_data}; // 0x5C T2_RX_L1_DATA
+                    6'h18: s_axi_rdata <= w_t2_mer_err;        // 0x60 T2_RX_MER_ERR
+                    6'h19: s_axi_rdata <= {w_t2_plp_drops[7:0], w_t2_ldpc_iters, w_t2_mer_cnt}; // 0x64 T2_RX_STATUS
+                    6'h1A: s_axi_rdata <= w_t2_ldpc_ok;        // 0x68 T2_RX_LDPC_OK
+                    6'h1B: s_axi_rdata <= w_t2_ldpc_fail;      // 0x6C T2_RX_LDPC_FAIL
+                    6'h1C: s_axi_rdata <= w_t2_bch_ok;         // 0x70 T2_RX_BCH_OK
+                    6'h1D: s_axi_rdata <= w_t2_bch_fail;       // 0x74 T2_RX_BCH_FAIL
+                    6'h1E: s_axi_rdata <= w_t2_bch_fix;        // 0x78 T2_RX_BCH_FIX
+                    6'h1F: s_axi_rdata <= w_t2_ts_pkts;        // 0x7C T2_RX_TS_PKTS
+                    6'h20: s_axi_rdata <= {24'd0, reg_ch_tap_addr}; // 0x80 RX_CH_TAP_ADDR
+                    6'h21: s_axi_rdata <= w_ch_tap_rdata;      // 0x84 RX_CH_TAP_DATA
+                    6'h22: s_axi_rdata <= {8'd0, 7'd54, (reg_t2_rx_en && reg_t2_hw_fec_en), (reg_t2_rx_en && reg_t2_hw_fec_en) ? w_t2_ch_tap_seq : axi_ch_tap_seq_snap}; // 0x88 RX_CH_TAP_META
+                    6'h23: s_axi_rdata <= reg_ntsc_cfg;        // 0x8C RX_NTSC_CFG
+                    6'h24: s_axi_rdata <= reg_ntsc_vc_w0;      // 0x90 RX_NTSC_VC_W0
+                    6'h25: s_axi_rdata <= reg_ntsc_aud_w0;     // 0x94 RX_NTSC_AUD_W0
+                    6'h26: s_axi_rdata <= reg_ntsc_trap1;      // 0x98 RX_NTSC_TRAP1
+                    6'h27: s_axi_rdata <= reg_ntsc_trap2;      // 0x9C RX_NTSC_TRAP2
+                    6'h28: s_axi_rdata <= {axi_ntsc_stat_snap[12:1], 3'd0, axi_ntsc_stat_snap[0], 15'd0, ntsc_aud_v}; // 0xA0 RX_NTSC_AUD_STAT
+                    6'h29: s_axi_rdata <= ntsc_aud_v ? ntsc_aud_word_axi : 32'd0; // 0xA4 RX_NTSC_AUD_DATA (auto-pops via ntsc_aud_pop_now)
                     default: s_axi_rdata <= 32'd0;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin
@@ -494,8 +598,13 @@ module dvbt_rx_axi #(
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq1;
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq2;
 
-    reg [22:0] iq_ctrl;
+    reg [24:0] iq_ctrl;
     reg [15:0] iq_fft_cfg;
+    reg [31:0] iq_ntsc_cfg;
+    reg [31:0] iq_ntsc_vc_w0;
+    reg [31:0] iq_ntsc_aud_w0;
+    reg [31:0] iq_ntsc_trap1;
+    reg [31:0] iq_ntsc_trap2;
 
     wire       iq_enable        = iq_ctrl[0];
     wire [1:0] iq_gi_sel        = iq_ctrl[2:1];
@@ -512,6 +621,7 @@ module dvbt_rx_axi #(
     wire [2:0] iq_t2_gi_sel     = iq_ctrl[19:17];
     wire       iq_t2_hw_fec_en  = iq_ctrl[20];
     wire [1:0] iq_nb_div        = iq_ctrl[22:21];
+    wire [1:0] iq_ntsc_mode     = iq_ctrl[24:23];
 
     // Cleanly pulse xfft aresetn for 4 iq_clk cycles whenever switching between DVB-T and DVB-T2
     // so partial symbols from gi_sync or t2f never shift xfft's 2048-sample frame boundary.
@@ -530,7 +640,7 @@ module dvbt_rx_axi #(
         end
     end
 
-    assign fft_aresetn = iq_rst_n && iq_enable && !iq_soft_rst && (fft_mode_rst_cnt == 3'd0);
+    assign fft_aresetn = iq_rst_n && iq_enable && !iq_soft_rst && (iq_ntsc_mode == 2'd0) && (fft_mode_rst_cnt == 3'd0);
 
     // ------------------------------------------------------------------------
     // DVB-T 2K QPSK RX Core Instantiation (iq_clk domain)
@@ -566,6 +676,84 @@ module dvbt_rx_axi #(
     wire [14:0] w_t2_p1_norm;
     wire [15:0] w_t2_p1_cnt;
     wire [31:0] w_t2_p1_cfo;
+    wire        w_dvbt_ch_tap_we;
+    wire [7:0]  w_dvbt_ch_tap_addr;
+    wire [31:0] w_dvbt_ch_tap_wdata;
+    wire [15:0] w_dvbt_ch_tap_seq;
+    wire        w_ntsc_aud_valid;
+    wire [31:0] w_ntsc_aud_word;
+    wire        w_ntsc_vc_locked;
+    wire [11:0] w_ntsc_iq_peak;
+
+    // ------------------------------------------------------------------------
+    // Shared 256 x 32-bit True Dual-Port Channel Tilt / Per-Bin MER Tap BRAM
+    //   Port A (iq_clk):      DVB-T pilot_eq writes 4 words/bin ({hpwr,zz,zh,hh})
+    //   Port B (s_axi_aclk):  DVB-T2 demod writes |H|^2 OR AXI-Lite reads bin word
+    //   Uses exactly 1x RAMB18E1 (0.5 RAMB36), 0 LUTs!
+    // ------------------------------------------------------------------------
+    /* verilator lint_off MULTIDRIVEN */
+    (* ram_style = "block" *) reg [31:0] ch_tap_ram [0:255];
+    /* verilator lint_on MULTIDRIVEN */
+    integer cti;
+    initial begin
+        for (cti = 0; cti < 256; cti = cti + 1) ch_tap_ram[cti] = 32'd0;
+    end
+    wire [7:0] ch_tap_b_addr = w_t2_ch_tap_we ? w_t2_ch_tap_addr : reg_ch_tap_addr;
+    always @(posedge iq_clk) begin
+        if (w_dvbt_ch_tap_we)
+            ch_tap_ram[w_dvbt_ch_tap_addr] <= w_dvbt_ch_tap_wdata;
+    end
+    always @(posedge s_axi_aclk) begin
+        if (w_t2_ch_tap_we)
+            ch_tap_ram[ch_tap_b_addr] <= w_t2_ch_tap_wdata;
+        else
+            w_ch_tap_rdata <= ch_tap_ram[ch_tap_b_addr];
+    end
+
+    // ------------------------------------------------------------------------
+    // FPGA Analog NTSC 16 kHz Hardware Audio Async FIFO (512 x 32 = 1024 PCM = 64 ms)
+    //   Uses 1x RAMB18E1 (0.5 RAMB36)
+    // ------------------------------------------------------------------------
+    wire iq_ntsc_en  = iq_rst_n && iq_enable && !iq_soft_rst && (iq_ntsc_mode != 2'd0);
+    wire axi_ntsc_en = s_axi_aresetn && reg_enable && !reg_soft_rst && (reg_ntsc_mode != 2'd0);
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire ntsc_aud_fifo_full;
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire ntsc_aud_pop_now = s_axi_arvalid && s_axi_arready && (s_axi_araddr[7:2] == 6'h29) && ntsc_aud_v;
+    wire ntsc_aud_r_en    = axi_ntsc_en && !ntsc_aud_fifo_empty && (!ntsc_aud_v || ntsc_aud_pop_now) && !ntsc_aud_pend;
+
+    always @(posedge s_axi_aclk) begin
+        if (!axi_ntsc_en) begin
+            ntsc_aud_pend     <= 1'b0;
+            ntsc_aud_v        <= 1'b0;
+            ntsc_aud_word_axi <= 32'd0;
+        end else begin
+            ntsc_aud_pend <= ntsc_aud_r_en;
+            if (ntsc_aud_pend) begin
+                ntsc_aud_word_axi <= ntsc_aud_fifo_rdata;
+                ntsc_aud_v        <= 1'b1;
+            end else if (ntsc_aud_pop_now) begin
+                ntsc_aud_v <= 1'b0;
+            end
+        end
+    end
+
+    dvbt_async_fifo #(
+        .W         (32),
+        .AW        (9),
+        .BLOCK_RAM (1)
+    ) u_ntsc_aud_fifo (
+        .wclk    (iq_clk),
+        .wrst_n  (iq_ntsc_en),
+        .w_en    (iq_ntsc_en && w_ntsc_aud_valid && !ntsc_aud_fifo_full),
+        .w_data  (w_ntsc_aud_word),
+        .w_full  (ntsc_aud_fifo_full),
+        .rclk    (s_axi_aclk),
+        .rrst_n  (axi_ntsc_en),
+        .r_en    (ntsc_aud_r_en),
+        .r_data  (ntsc_aud_fifo_rdata),
+        .r_empty (ntsc_aud_fifo_empty)
+    );
 
     // RF channel select (RX1 / RX2): only the demodulator input switches; the
     // disabled bypass always forwards RX1 exactly as stock.
@@ -596,8 +784,14 @@ module dvbt_rx_axi #(
         .fec_code          (iq_fec_code),
         .fec_auto          (iq_fec_auto),
         .constel           (iq_constel),
-        .t2_rx_en          (iq_t2_rx_en && (fft_mode_rst_cnt == 3'd0)),
+        .t2_rx_en          (iq_t2_rx_en && (iq_ntsc_mode == 2'd0) && (fft_mode_rst_cnt == 3'd0)),
         .t2_gi_sel         (iq_t2_gi_sel),
+        .ntsc_mode         (iq_ntsc_mode),
+        .ntsc_cfg          (iq_ntsc_cfg),
+        .ntsc_vc_w0        (iq_ntsc_vc_w0),
+        .ntsc_aud_w0       (iq_ntsc_aud_w0),
+        .ntsc_trap1        (iq_ntsc_trap1),
+        .ntsc_trap2        (iq_ntsc_trap2),
         .in_valid          (strobe_in),
         .in_i              (core_re_in),
         .in_q              (core_im_in),
@@ -635,7 +829,15 @@ module dvbt_rx_axi #(
         .t2_p1_detected    (w_t2_p1_det),
         .t2_p1_peak_norm   (w_t2_p1_norm),
         .t2_p1_count       (w_t2_p1_cnt),
-        .t2_p1_cfo_vec     (w_t2_p1_cfo)
+        .t2_p1_cfo_vec     (w_t2_p1_cfo),
+        .ch_tap_we         (w_dvbt_ch_tap_we),
+        .ch_tap_addr       (w_dvbt_ch_tap_addr),
+        .ch_tap_wdata      (w_dvbt_ch_tap_wdata),
+        .ch_tap_seq        (w_dvbt_ch_tap_seq),
+        .ntsc_aud_valid    (w_ntsc_aud_valid),
+        .ntsc_aud_word     (w_ntsc_aud_word),
+        .ntsc_vc_locked    (w_ntsc_vc_locked),
+        .ntsc_iq_peak      (w_ntsc_iq_peak)
     );
 
     // ------------------------------------------------------------------------
@@ -645,8 +847,8 @@ module dvbt_rx_axi #(
     // ------------------------------------------------------------------------
     generate
         if (ENABLE_T2_HWFEC != 0) begin : gen_t2_hwfec_rx
-            wire iq_t2_active  = iq_rst_n && iq_enable && !iq_soft_rst && iq_t2_rx_en && iq_t2_hw_fec_en;
-            wire axi_t2_active = s_axi_aresetn && reg_enable && !reg_soft_rst && reg_t2_rx_en && reg_t2_hw_fec_en;
+            wire iq_t2_active  = iq_rst_n && iq_enable && !iq_soft_rst && (iq_ntsc_mode == 2'd0) && iq_t2_rx_en && iq_t2_hw_fec_en;
+            wire axi_t2_active = s_axi_aresetn && reg_enable && !reg_soft_rst && (reg_ntsc_mode == 2'd0) && reg_t2_rx_en && reg_t2_hw_fec_en;
 
             /* verilator lint_off UNUSEDSIGNAL */
             wire        t2_in_full;
@@ -731,7 +933,11 @@ module dvbt_rx_axi #(
                 .bch_fail        (w_t2_bch_fail),
                 .bch_fixed_bits  (w_t2_bch_fix),
                 .bb_hdr_err      (w_t2_bb_hdr_err),
-                .ts_pkts_out     (w_t2_ts_pkts)
+                .ts_pkts_out     (w_t2_ts_pkts),
+                .ch_tap_we       (w_t2_ch_tap_we),
+                .ch_tap_addr     (w_t2_ch_tap_addr),
+                .ch_tap_wdata    (w_t2_ch_tap_wdata),
+                .ch_tap_seq      (w_t2_ch_tap_seq)
             );
 
             // Drain raw 188B MPEG-TS words to adc_pack on iq_clk
@@ -778,6 +984,10 @@ module dvbt_rx_axi #(
             assign w_t2_bch_fail   = 32'd0;
             assign w_t2_bch_fix    = 32'd0;
             assign w_t2_ts_pkts    = 32'd0;
+            assign w_t2_ch_tap_we    = 1'b0;
+            assign w_t2_ch_tap_addr  = 8'd0;
+            assign w_t2_ch_tap_wdata = 32'd0;
+            assign w_t2_ch_tap_seq   = 16'd0;
             assign strobe_out      = core_out_valid;
             assign re_out          = core_out_i;
             assign im_out          = core_out_q;
@@ -802,8 +1012,13 @@ module dvbt_rx_axi #(
             cdc_ctrl_req_iq1      <= 1'b0;
             cdc_ctrl_req_iq2      <= 1'b0;
             cdc_ctrl_ack_iq       <= 1'b0;
-            iq_ctrl               <= 23'd0;
+            iq_ctrl               <= 25'd0;
             iq_fft_cfg            <= 16'h0AAB;
+            iq_ntsc_cfg           <= 32'h3B68_3C06;
+            iq_ntsc_vc_w0         <= 32'hD800_0000;
+            iq_ntsc_aud_w0        <= 32'h5000_0000;
+            iq_ntsc_trap1         <= 32'h3B58_E6E4;
+            iq_ntsc_trap2         <= 32'h3AE4_E57C;
             m_axis_fft_cfg_tvalid <= 1'b1; // send initial config on reset release
             m_axis_fft_cfg_tdata  <= 16'h0AAB;
 
@@ -827,6 +1042,8 @@ module dvbt_rx_axi #(
             cdc_snap_tps_cnt_iq   <= 16'd0;
             cdc_snap_t2_p1_stat_iq <= 32'd0;
             cdc_snap_t2_p1_cfo_iq  <= 32'd0;
+            cdc_snap_ch_tap_seq_iq <= 16'd0;
+            cdc_snap_ntsc_stat_iq  <= 13'd0;
         end else begin
             // 2-FF sync request toggles from s_axi_aclk
             cdc_ctrl_req_iq1 <= cdc_ctrl_req_tog;
@@ -846,6 +1063,11 @@ module dvbt_rx_axi #(
             if (cdc_ctrl_req_iq2 != cdc_ctrl_ack_iq) begin
                 iq_ctrl         <= cdc_ctrl_shadow;
                 iq_fft_cfg      <= cdc_fft_shadow;
+                iq_ntsc_cfg     <= cdc_ntsc_cfg_shadow;
+                iq_ntsc_vc_w0   <= cdc_ntsc_vc_shadow;
+                iq_ntsc_aud_w0  <= cdc_ntsc_aud_shadow;
+                iq_ntsc_trap1   <= cdc_ntsc_t1_shadow;
+                iq_ntsc_trap2   <= cdc_ntsc_t2_shadow;
                 cdc_ctrl_ack_iq <= cdc_ctrl_req_iq2;
                 if (cdc_fft_pulse_shadow) begin
                     m_axis_fft_cfg_tvalid <= 1'b1;
@@ -872,6 +1094,8 @@ module dvbt_rx_axi #(
                 cdc_snap_tps_cnt_iq    <= w_tps_cnt;
                 cdc_snap_t2_p1_stat_iq <= {w_t2_p1_cnt, w_t2_p1_norm, w_t2_p1_det};
                 cdc_snap_t2_p1_cfo_iq  <= w_t2_p1_cfo;
+                cdc_snap_ch_tap_seq_iq <= w_dvbt_ch_tap_seq;
+                cdc_snap_ntsc_stat_iq  <= {w_ntsc_iq_peak, w_ntsc_vc_locked};
                 cdc_snap_ack_iq        <= cdc_snap_req_iq2;
             end
         end

@@ -38,6 +38,14 @@ module dvbt_rx_core #(
     input  wire [1:0]  constel,      // 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM (3 = QPSK)
     input  wire        t2_rx_en,     // 0 = DVB-T RX, 1 = DVB-T2 2K P1-locked HW FFT streamer
     input  wire [2:0]  t2_gi_sel,    // DVB-T2 GI: 0=1/32, 1=1/16, 2=1/8, 3=1/4, 4=1/128, 5=19/256, 6=19/128
+    input  wire [1:0]  ntsc_mode,    // 0=DVB-T/T2, 1=FPGA AM-VSB RX DSP, 2=FPGA FM-ATV RX DSP
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  wire [31:0] ntsc_cfg,     // [0]=invert, [1]=aud_en, [2]=fm_notch_en, [15:8]=aud_decim, [31:16]=fm_a0
+    /* verilator lint_on UNUSEDSIGNAL */
+    input  wire [31:0] ntsc_vc_w0,   // Nominal AM-VSB visual-carrier NCO step
+    input  wire [31:0] ntsc_aud_w0,  // Sound-subcarrier NCO step
+    input  wire [31:0] ntsc_trap1,   // {im[15:0], re[15:0]} Q14 sound trap stage 1
+    input  wire [31:0] ntsc_trap2,   // {im[15:0], re[15:0]} Q14 sound trap stage 2
 
     // Baseband RX IQ input (from mux_decim_{i,q})
     input  wire        in_valid,
@@ -91,10 +99,53 @@ module dvbt_rx_core #(
     output wire        t2_p1_detected,
     output wire [14:0] t2_p1_peak_norm,
     output wire [15:0] t2_p1_count,
-    output wire [31:0] t2_p1_cfo_vec
+    output wire [31:0] t2_p1_cfo_vec,
+
+    // Live 54-bin in-band channel tilt & per-bin MER tap (iq_clk -> TDP BRAM Port A)
+    output wire        ch_tap_we,
+    output wire [7:0]  ch_tap_addr,
+    output wire [31:0] ch_tap_wdata,
+    output wire [15:0] ch_tap_seq,
+
+    // FPGA Analog NTSC RX DSP 16 kHz packed PCM audio & live status
+    output wire        ntsc_aud_valid,
+    output wire [31:0] ntsc_aud_word,
+    output wire        ntsc_vc_locked,
+    output wire [11:0] ntsc_iq_peak
 );
 
-    wire        core_rst_n = rst_n & enable;
+    wire        ntsc_active = enable && (ntsc_mode != 2'd0);
+    wire        core_rst_n  = rst_n & enable & ~ntsc_active;
+
+    // Optional FPGA Analog NTSC (AM-VSB & FM-ATV) Hardware RX Baseband & Audio Demodulator
+    wire        ntsc_out_valid;
+    wire [15:0] ntsc_out_i;
+    wire [15:0] ntsc_out_q;
+
+    ntsc_rx_dsp u_ntsc_rx_dsp (
+        .clk            (clk),
+        .rst_n          (rst_n & enable),
+        .ntsc_mode      (ntsc_mode),
+        .cfg_invert     (ntsc_cfg[0]),
+        .cfg_aud_en     (ntsc_cfg[1]),
+        .cfg_fm_notch_en(ntsc_cfg[2]),
+        .cfg_aud_decim  (ntsc_cfg[15:8]),
+        .cfg_fm_a0      ($signed(ntsc_cfg[31:16])),
+        .cfg_vc_w0      ($signed(ntsc_vc_w0)),
+        .cfg_aud_w0     (ntsc_aud_w0),
+        .cfg_trap1      (ntsc_trap1),
+        .cfg_trap2      (ntsc_trap2),
+        .in_valid       (in_valid),
+        .in_i           (in_i),
+        .in_q           (in_q),
+        .out_valid      (ntsc_out_valid),
+        .out_i          (ntsc_out_i),
+        .out_q          (ntsc_out_q),
+        .aud_word_valid (ntsc_aud_valid),
+        .aud_word_data  (ntsc_aud_word),
+        .vc_locked      (ntsc_vc_locked),
+        .iq_peak_out    (ntsc_iq_peak)
+    );
 
     // Optional narrowband 2x/4x/8x Half-Band decimator (0 BRAM, 6 DSP) ahead of 3x FIR
     wire               nb_out_valid;
@@ -527,6 +578,10 @@ module dvbt_rx_core #(
                 .tps_weak      (tps_weak),
                 .tps_count     (tps_count),
                 .cp_wrap_step  (eq_cp_wrap_step),
+                .ch_tap_we     (ch_tap_we),
+                .ch_tap_addr   (ch_tap_addr),
+                .ch_tap_wdata  (ch_tap_wdata),
+                .ch_tap_seq    (ch_tap_seq),
                 .ext_fft_wr_en   (peq_fft_wr_en),
                 .ext_fft_wr_addr (peq_fft_wr_addr),
                 .ext_fft_wr_data (peq_fft_wr_data),
@@ -577,6 +632,10 @@ module dvbt_rx_core #(
             assign tps_bits       = 68'd0;
             assign tps_weak       = 7'd0;
             assign tps_count      = 16'd0;
+            assign ch_tap_we      = 1'b0;
+            assign ch_tap_addr    = 8'd0;
+            assign ch_tap_wdata   = 32'd0;
+            assign ch_tap_seq     = 16'd0;
         end
     endgenerate
 
@@ -629,9 +688,9 @@ module dvbt_rx_core #(
         end
     endgenerate
 
-    wire        dvbt_out_valid = t2_rx_en ? t2_out_valid : (use_hw_fec ? fec_out_valid : soft_out_valid);
-    wire [15:0] dvbt_out_i     = t2_rx_en ? t2_out_i     : (use_hw_fec ? fec_out_i     : soft_out_i);
-    wire [15:0] dvbt_out_q     = t2_rx_en ? t2_out_q     : (use_hw_fec ? fec_out_q     : soft_out_q);
+    wire        dvbt_out_valid = ntsc_active ? ntsc_out_valid : (t2_rx_en ? t2_out_valid : (use_hw_fec ? fec_out_valid : soft_out_valid));
+    wire [15:0] dvbt_out_i     = ntsc_active ? ntsc_out_i     : (t2_rx_en ? t2_out_i     : (use_hw_fec ? fec_out_i     : soft_out_i));
+    wire [15:0] dvbt_out_q     = ntsc_active ? ntsc_out_q     : (t2_rx_en ? t2_out_q     : (use_hw_fec ? fec_out_q     : soft_out_q));
 
     // Bypass mux: enable=0 -> raw IQ; enable=1 -> soft bits or HW-decoded 188B TS
     assign out_valid = enable ? dvbt_out_valid : in_valid;

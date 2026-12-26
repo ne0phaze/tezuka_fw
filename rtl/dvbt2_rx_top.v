@@ -50,7 +50,13 @@ module dvbt2_rx_top (
     output wire [31:0] bch_fail,
     output wire [31:0] bch_fixed_bits,
     output wire [31:0] bb_hdr_err,
-    output wire [31:0] ts_pkts_out
+    output wire [31:0] ts_pkts_out,
+
+    // Live 54-bin in-band channel response tap
+    output wire        ch_tap_we,
+    output wire [7:0]  ch_tap_addr,
+    output wire [31:0] ch_tap_wdata,
+    output wire [15:0] ch_tap_seq
 );
 
 wire [13:0]       llr_idx;
@@ -84,7 +90,11 @@ dvbt2_rx_demod u_demod (
     .mer_err_acc   (mer_err_acc),
     .mer_cnt       (mer_cnt),
     .frames_rx     (frames_rx),
-    .plp_drops     (plp_drops)
+    .plp_drops     (plp_drops),
+    .ch_tap_we     (ch_tap_we),
+    .ch_tap_addr   (ch_tap_addr),
+    .ch_tap_wdata  (ch_tap_wdata),
+    .ch_tap_seq    (ch_tap_seq)
 );
 
 dvbt2_rx_ldpc u_ldpc (

@@ -223,9 +223,26 @@ impl HevcEncoder {
         for y in 0..uvh {
             let suv = uv_off + y * uv_str;
             if suv + dw <= st.len() {
-                for x in 0..uvw {
-                    self.src_u[y * cuvw + x] = st[suv + x * 2];
-                    self.src_v[y * cuvw + x] = st[suv + x * 2 + 1];
+                let dst_u = &mut self.src_u[y * cuvw..y * cuvw + uvw];
+                let dst_v = &mut self.src_v[y * cuvw..y * cuvw + uvw];
+                let mut x = 0usize;
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                unsafe {
+                    use core::arch::wasm32::*;
+                    while x + 16 <= uvw {
+                        let lo = v128_load(st.as_ptr().add(suv + x * 2) as *const v128);
+                        let hi = v128_load(st.as_ptr().add(suv + x * 2 + 16) as *const v128);
+                        let u_vec = i8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30>(lo, hi);
+                        let v_vec = i8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31>(lo, hi);
+                        v128_store(dst_u.as_mut_ptr().add(x) as *mut v128, u_vec);
+                        v128_store(dst_v.as_mut_ptr().add(x) as *mut v128, v_vec);
+                        x += 16;
+                    }
+                }
+                while x < uvw {
+                    dst_u[x] = st[suv + x * 2];
+                    dst_v[x] = st[suv + x * 2 + 1];
+                    x += 1;
                 }
             }
         }
@@ -241,11 +258,54 @@ impl HevcEncoder {
         if dw * dh * 4 > st.len() {
             return;
         }
-        // BT.709 TV-range RGB -> YUV420p
+        // BT.709 TV-range RGB -> YUV420p (Wasm SIMD128 8-pixel luma path when available)
         for y in 0..dh {
             let row_s = y * dw * 4;
             let row_y = y * cw;
-            for x in 0..dw {
+            let mut x = 0usize;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            unsafe {
+                use core::arch::wasm32::*;
+                let c_r = i16x8_splat(47);
+                let c_g = i16x8_splat(157);
+                let c_b = i16x8_splat(16);
+                let c_128 = i16x8_splat(128);
+                let c_16 = i16x8_splat(16);
+                let c_235 = i16x8_splat(235);
+                while x + 8 <= dw {
+                    let p0 = v128_load(st.as_ptr().add(row_s + x * 4) as *const v128);
+                    let p1 = v128_load(st.as_ptr().add(row_s + x * 4 + 16) as *const v128);
+                    let (r8, b8) = if is_bgra {
+                        (
+                            i8x16_shuffle::<2, 6, 10, 14, 18, 22, 26, 30, 0, 0, 0, 0, 0, 0, 0, 0>(p0, p1),
+                            i8x16_shuffle::<0, 4, 8, 12, 16, 20, 24, 28, 0, 0, 0, 0, 0, 0, 0, 0>(p0, p1),
+                        )
+                    } else {
+                        (
+                            i8x16_shuffle::<0, 4, 8, 12, 16, 20, 24, 28, 0, 0, 0, 0, 0, 0, 0, 0>(p0, p1),
+                            i8x16_shuffle::<2, 6, 10, 14, 18, 22, 26, 30, 0, 0, 0, 0, 0, 0, 0, 0>(p0, p1),
+                        )
+                    };
+                    let g8 = i8x16_shuffle::<1, 5, 9, 13, 17, 21, 25, 29, 0, 0, 0, 0, 0, 0, 0, 0>(p0, p1);
+                    let r16 = u16x8_extend_low_u8x16(r8);
+                    let g16 = u16x8_extend_low_u8x16(g8);
+                    let b16 = u16x8_extend_low_u8x16(b8);
+                    let sum = i16x8_add(
+                        i16x8_add(i16x8_mul(r16, c_r), i16x8_mul(g16, c_g)),
+                        i16x8_add(i16x8_mul(b16, c_b), c_128),
+                    );
+                    let y16 = i16x8_min(i16x8_max(i16x8_add(u16x8_shr(sum, 8), c_16), c_16), c_235);
+                    let y8 = u8x16_narrow_i16x8(y16, y16);
+                    let out64 = u64x2_extract_lane::<0>(y8);
+                    core::ptr::copy_nonoverlapping(
+                        &out64 as *const u64 as *const u8,
+                        self.src_y.as_mut_ptr().add(row_y + x),
+                        8,
+                    );
+                    x += 8;
+                }
+            }
+            while x < dw {
                 let p = row_s + x * 4;
                 let (r, g, b) = if is_bgra {
                     (st[p + 2] as i32, st[p + 1] as i32, st[p] as i32)
@@ -254,6 +314,7 @@ impl HevcEncoder {
                 };
                 let yv = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
                 self.src_y[row_y + x] = yv.clamp(16, 235) as u8;
+                x += 1;
             }
         }
         for y in 0..(dh / 2) {
@@ -289,41 +350,113 @@ impl HevcEncoder {
 
     #[inline]
     fn sad_16x16(a: &[u8], a_str: usize, ax: usize, ay: usize, b: &[u8], b_str: usize, bx: usize, by: usize) -> u32 {
-        let mut s = 0u32;
-        for y in 0..16 {
-            let ra = &a[(ay + y) * a_str + ax..(ay + y) * a_str + ax + 16];
-            let rb = &b[(by + y) * b_str + bx..(by + y) * b_str + bx + 16];
-            for x in 0..16 {
-                s += (ra[x] as i32 - rb[x] as i32).unsigned_abs();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            use core::arch::wasm32::*;
+            let mut acc = u32x4_splat(0);
+            let mut pa = a.as_ptr().add(ay * a_str + ax);
+            let mut pb = b.as_ptr().add(by * b_str + bx);
+            for _ in 0..16 {
+                let va = v128_load(pa as *const v128);
+                let vb = v128_load(pb as *const v128);
+                let diff = i8x16_sub(u8x16_max(va, vb), u8x16_min(va, vb));
+                let s16 = u16x8_extadd_pairwise_u8x16(diff);
+                acc = i32x4_add(acc, u32x4_extadd_pairwise_u16x8(s16));
+                pa = pa.add(a_str);
+                pb = pb.add(b_str);
             }
+            return u32x4_extract_lane::<0>(acc)
+                + u32x4_extract_lane::<1>(acc)
+                + u32x4_extract_lane::<2>(acc)
+                + u32x4_extract_lane::<3>(acc);
         }
-        s
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let mut s = 0u32;
+            for y in 0..16 {
+                let ra = &a[(ay + y) * a_str + ax..(ay + y) * a_str + ax + 16];
+                let rb = &b[(by + y) * b_str + bx..(by + y) * b_str + bx + 16];
+                for x in 0..16 {
+                    s += (ra[x] as i32 - rb[x] as i32).unsigned_abs();
+                }
+            }
+            s
+        }
     }
 
     #[inline]
     fn sad_8x8_u8(src: &[u8], src_str: usize, sx: usize, sy: usize, pred: &[u8]) -> u32 {
-        let mut s = 0u32;
-        for y in 0..8 {
-            let rs = &src[(sy + y) * src_str + sx..(sy + y) * src_str + sx + 8];
-            let rp = &pred[y * 8..y * 8 + 8];
-            for x in 0..8 {
-                s += (rs[x] as i32 - rp[x] as i32).unsigned_abs();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            use core::arch::wasm32::*;
+            let mut acc = u32x4_splat(0);
+            let mut ps = src.as_ptr().add(sy * src_str + sx);
+            let mut pp = pred.as_ptr();
+            // Process 2 rows (16 bytes) per iteration
+            for _ in 0..4 {
+                let r0 = core::ptr::read_unaligned(ps as *const u64);
+                let r1 = core::ptr::read_unaligned(ps.add(src_str) as *const u64);
+                let vs = u64x2(r0, r1);
+                let vp = v128_load(pp as *const v128);
+                let diff = i8x16_sub(u8x16_max(vs, vp), u8x16_min(vs, vp));
+                let s16 = u16x8_extadd_pairwise_u8x16(diff);
+                acc = i32x4_add(acc, u32x4_extadd_pairwise_u16x8(s16));
+                ps = ps.add(src_str * 2);
+                pp = pp.add(16);
             }
+            return u32x4_extract_lane::<0>(acc)
+                + u32x4_extract_lane::<1>(acc)
+                + u32x4_extract_lane::<2>(acc)
+                + u32x4_extract_lane::<3>(acc);
         }
-        s
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let mut s = 0u32;
+            for y in 0..8 {
+                let rs = &src[(sy + y) * src_str + sx..(sy + y) * src_str + sx + 8];
+                let rp = &pred[y * 8..y * 8 + 8];
+                for x in 0..8 {
+                    s += (rs[x] as i32 - rp[x] as i32).unsigned_abs();
+                }
+            }
+            s
+        }
     }
 
     #[inline]
     fn sad_16x16_pred(src: &[u8], src_str: usize, sx: usize, sy: usize, pred: &[u8]) -> u32 {
-        let mut s = 0u32;
-        for y in 0..16 {
-            let rs = &src[(sy + y) * src_str + sx..(sy + y) * src_str + sx + 16];
-            let rp = &pred[y * 16..y * 16 + 16];
-            for x in 0..16 {
-                s += (rs[x] as i32 - rp[x] as i32).unsigned_abs();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            use core::arch::wasm32::*;
+            let mut acc = u32x4_splat(0);
+            let mut ps = src.as_ptr().add(sy * src_str + sx);
+            let mut pp = pred.as_ptr();
+            for _ in 0..16 {
+                let vs = v128_load(ps as *const v128);
+                let vp = v128_load(pp as *const v128);
+                let diff = i8x16_sub(u8x16_max(vs, vp), u8x16_min(vs, vp));
+                let s16 = u16x8_extadd_pairwise_u8x16(diff);
+                acc = i32x4_add(acc, u32x4_extadd_pairwise_u16x8(s16));
+                ps = ps.add(src_str);
+                pp = pp.add(16);
             }
+            return u32x4_extract_lane::<0>(acc)
+                + u32x4_extract_lane::<1>(acc)
+                + u32x4_extract_lane::<2>(acc)
+                + u32x4_extract_lane::<3>(acc);
         }
-        s
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let mut s = 0u32;
+            for y in 0..16 {
+                let rs = &src[(sy + y) * src_str + sx..(sy + y) * src_str + sx + 16];
+                let rp = &pred[y * 16..y * 16 + 16];
+                for x in 0..16 {
+                    s += (rs[x] as i32 - rp[x] as i32).unsigned_abs();
+                }
+            }
+            s
+        }
     }
 
     /// Exact ITU-T H.265 Clause 8.5.3.2.2 Spatial Merge Candidate 0 for 16x16 CTU (MaxNumMergeCand = 1)

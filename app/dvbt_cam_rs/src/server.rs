@@ -533,10 +533,18 @@ fn proxy_rx_transcode_h264(client: &mut TcpStream, sdr_ip: &str, sdr_tok: &str, 
             "-pix_fmt", "yuv420p",
         ]);
     } else {
+        // Cap x264 threads to 1.0x physical cores (max 8) with sliced-threads=1 + lookahead-threads=1
+        // so high-core CPUs never thrash context switches or starve worker threads.
+        let topo = crate::simd_ops::detect_cpu_topology();
+        let x264_t = topo.physical_cores.clamp(2, 8).to_string();
+        let x264_params = format!(
+            "sliced-threads=1:threads={}:lookahead-threads=1:bframes=0:rc-lookahead=0:sync-lookahead=0:repeat-headers=1:aud=1:keyint=30:min-keyint=30:scenecut=0",
+            x264_t
+        );
         cmd.args([
             "-vf", "scale=min(1280\\,iw):-2:flags=fast_bilinear",
-            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-threads", "2",
-            "-x264-params", "sliced-threads=1:bframes=0:rc-lookahead=0:sync-lookahead=0:repeat-headers=1:aud=1:keyint=30:min-keyint=30:scenecut=0",
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-threads", &x264_t,
+            "-x264-params", &x264_params,
             "-pix_fmt", "yuv420p", "-g", "30", "-b:v", "2200k",
         ]);
     }
@@ -1537,7 +1545,10 @@ fn handle_parsed_request(
                     arm.set("fec_rate", fec);
                     arm.set("gi_sel", gi);
                     arm.set("modulation", mod_s);
-                    arm.set("source", tr);
+                    arm.set("source", tr.as_str());
+                    if tr == "tcp" && !is_ntsc_tx {
+                        arm.set("live_tcp", true);
+                    }
                     arm.set("auto_key", !is_ntsc_tx);
                     arm.set("require_heartbeat", true);
                     if is_ntsc_tx {

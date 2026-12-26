@@ -162,6 +162,9 @@ static void iio_dev_set_rate(const char* dev_name, const char* attr, long rate_h
 #define TX_REG_T2_FRAMES  (0x34 / 4)
 #define TX_REG_CFR_CFG    (0x38 / 4)
 #define TX_REG_CFR_CLIPS  (0x3C / 4)
+#define TX_REG_DPD_ADDR   (0x40 / 4)
+#define TX_REG_DPD_DATA   (0x44 / 4)
+#define TX_REG_DPD_CLIPS  (0x48 / 4)
 #define DVBT_TX_MAGIC     0x44565458U // "DVTX"
 
 typedef struct {
@@ -173,6 +176,8 @@ typedef struct {
     int cfr_ok;       // bitstream has 0x38 radial OFDM CFR register: read-back probe
     int nb_hb_ok;     // bitstream has CTRL[17:16] 2x/4x/8x narrowband HB interpolator: read-back probe
     int nb_div;       // active CTRL[17:16] value (0=1x, 1=2x, 2=4x, 3=8x)
+    int dpd_ok;       // bitstream has CTRL[18] + 0x40..0x48 PA DPD LUT: read-back probe
+    int dpd_en;       // active CTRL[18] state
 } TxFpga;
 static volatile int g_tx_nb_hb_ok = 0;
 
@@ -261,6 +266,10 @@ static int tx_fpga_open(TxFpga* f, uint32_t base) {
     f->regs[TX_REG_CTRL] = 3U << 16;
     f->nb_hb_ok = (((f->regs[TX_REG_CTRL] >> 16) & 3U) == 3U) ? 1 : 0;
     __atomic_store_n(&g_tx_nb_hb_ok, f->nb_hb_ok, __ATOMIC_RELEASE);
+    // PA Pre-Distortion (DPD) LUT probe: CTRL[18] read back on Phase 3+ bitstreams
+    f->regs[TX_REG_CTRL] = 1U << 18;
+    f->dpd_ok = ((f->regs[TX_REG_CTRL] >> 18) & 1U) ? 1 : 0;
+    f->dpd_en = 0;
     f->regs[TX_REG_CTRL] = 0U; // Boot safe in bypass/off
     f->regs[TX_REG_TX_GAIN] = 12128U; // 2.961x Q12 -> 6000 LSB RMS (-14.7 dBFS, exact match to sw/dvbt_tx.py)
     // Radial CFR probe (0x38 returns 0 on older bitstreams, readback matches on CFR-enabled cores)
@@ -273,10 +282,63 @@ static int tx_fpga_open(TxFpga* f, uint32_t base) {
                           tx_fpga_has_hw_fec(f) ? " v6 (QPSK/16/64-QAM + HW TX FEC)" :
                           tx_fpga_has_v5(f) ? " v5 (QPSK/16-QAM/64-QAM)" :
                           ((f->cap_ver != 0U) ? " v4" : " v3");
-    fprintf(stderr, "[tx_fpga] Found DVB-T TX core at 0x%08X (MAGIC=DVTX, cap=0x%08X%s%s%s%s)\n",
+    fprintf(stderr, "[tx_fpga] Found DVB-T TX core at 0x%08X (MAGIC=DVTX, cap=0x%08X%s%s%s%s%s)\n",
             base, f->cap_ver, ver_tag, f->chan_sel_ok ? ", TX1/TX2 select" : "",
-            f->cfr_ok ? ", Radial CFR" : "", f->nb_hb_ok ? ", NB-HB 2x/4x/8x" : "");
+            f->cfr_ok ? ", Radial CFR" : "", f->nb_hb_ok ? ", NB-HB 2x/4x/8x" : "",
+            f->dpd_ok ? ", PA DPD LUT" : "");
     return 0;
+}
+
+static void tx_fpga_load_dpd_rapp(TxFpga* f, int enable, double comp_db, double p_knee, double pm_deg) {
+    if (!f || !f->regs || !f->dpd_ok) return;
+    if (comp_db < 0.0) comp_db = 0.0;
+    if (comp_db > 6.5) comp_db = 6.5;
+    if (p_knee < 1.2)  p_knee = 1.2;
+    if (p_knee > 6.0)  p_knee = 6.0;
+    if (pm_deg < -35.0) pm_deg = -35.0;
+    if (pm_deg >  35.0) pm_deg =  35.0;
+
+    int active = (enable && (comp_db > 0.05 || fabs(pm_deg) > 0.2)) ? 1 : 0;
+    f->regs[TX_REG_DPD_ADDR] = 0U;
+    if (!active) {
+        for (int k = 0; k < 128; ++k) f->regs[TX_REG_DPD_DATA] = 0x00002000U; // identity Q13: 1.0 + j0
+    } else {
+        const double r_max = 31000.0;
+        double lin_target = pow(10.0, -comp_db / 20.0);
+        double asat = 1e9;
+        if (comp_db > 0.05) {
+            double term = pow(10.0, (p_knee * comp_db) / 10.0) - 1.0;
+            if (term < 1e-6) term = 1e-6;
+            asat = r_max / pow(term, 1.0 / (2.0 * p_knee));
+        }
+        const double pm_rad = pm_deg * 3.14159265358979323846 / 180.0;
+        for (int k = 0; k < 128; ++k) {
+            double r_in = ((double)k + 0.5) * 256.0;
+            double y_des = r_in * lin_target;
+            double r_pre = y_des;
+            if (comp_db > 0.05) {
+                if (y_des > asat * 0.96) y_des = asat * 0.96;
+                double denom = 1.0 - pow(y_des / asat, 2.0 * p_knee);
+                if (denom < 0.04) denom = 0.04;
+                r_pre = y_des / pow(denom, 1.0 / (2.0 * p_knee));
+            }
+            double g_mag = r_pre / r_in;
+            if (g_mag > 3.5) g_mag = 3.5;
+            double u = (comp_db > 0.05) ? (r_pre / asat) : (r_in / r_max);
+            double phi_pre = -pm_rad * (u * u) / (1.0 + u * u);
+            int gi = (int)llround(g_mag * cos(phi_pre) * 8192.0);
+            int gq = (int)llround(g_mag * sin(phi_pre) * 8192.0);
+            if (gi > 32767) gi = 32767; else if (gi < -32768) gi = -32768;
+            if (gq > 32767) gq = 32767; else if (gq < -32768) gq = -32768;
+            uint32_t w = (((uint32_t)(uint16_t)(int16_t)gq) << 16) | (uint16_t)(int16_t)gi;
+            f->regs[TX_REG_DPD_DATA] = w;
+        }
+    }
+    f->dpd_en = active;
+    uint32_t cur = f->regs[TX_REG_CTRL];
+    if (active) cur |=  (1U << 18);
+    else        cur &= ~(1U << 18);
+    f->regs[TX_REG_CTRL] = cur;
 }
 
 static void tx_fpga_enable_ex(TxFpga* f, int gi_sel, int interp3, int nb_div, int fec_code, int mod_code, uint16_t gain_q12, int hw_fec_en, int t2_mode) {
@@ -284,20 +346,21 @@ static void tx_fpga_enable_ex(TxFpga* f, int gi_sel, int interp3, int nb_div, in
     f->regs[TX_REG_TX_GAIN] = gain_q12;
     f->nb_div = (f->nb_hb_ok && interp3) ? (nb_div & 3) : 0;
     uint32_t nb_bits  = ((uint32_t)(f->nb_div & 3) << 16);
+    uint32_t dpd_bit  = (f->dpd_ok && f->dpd_en) ? (1U << 18) : 0U;
     uint32_t port_bit = (uint32_t)(g_tx_port_live == 2 && f->chan_sel_ok) << 12;
     uint32_t ctrl;
     if (t2_mode && tx_fpga_has_t2(f)) {
-        // DVB-T2 2K mode: CTRL[17:16]=nb_div, CTRL[14]=1, CTRL[15]=hw_fec_en, CTRL[9:8]=RC win, CTRL[4]=interp3, CTRL[12]=chan2, CTRL[0]=enable
+        // DVB-T2 2K mode: CTRL[18]=dpd, CTRL[17:16]=nb_div, CTRL[14]=1, CTRL[15]=hw_fec_en, CTRL[9:8]=RC win, CTRL[4]=interp3, CTRL[12]=chan2, CTRL[0]=enable
         uint32_t win_sel = (f->cap_ver & 1U) ? ((gi_sel == 4) ? 1U : 2U) : 0U;
         uint32_t t2_hw_bit = (hw_fec_en && tx_fpga_has_t2_hw_fec(f)) ? (1U << 15) : 0U;
-        ctrl = nb_bits | t2_hw_bit | (1U << 14) | port_bit | (win_sel << 8) | ((uint32_t)(interp3 ? 1 : 0) << 4) | 1U;
+        ctrl = dpd_bit | nb_bits | t2_hw_bit | (1U << 14) | port_bit | (win_sel << 8) | ((uint32_t)(interp3 ? 1 : 0) << 4) | 1U;
     } else {
         // On v4+ bitstream (cap_ver bit 0 = RC windowing), enable 16-sample raised-cosine edge window (CTRL[9:8]=2)
         uint32_t win_sel  = (f->cap_ver & 1U) ? 2U : 0U;
         // On v5+ bitstream (cap_ver bit 3 = QAM16/64), set CTRL[11:10] = mod_sel (0=QPSK, 1=16QAM, 2=64QAM)
         uint32_t mod_bits = tx_fpga_has_v5(f) ? ((uint32_t)(mod_code & 3) << 10) : 0U;
         uint32_t fec_bit  = (uint32_t)(hw_fec_en && tx_fpga_has_hw_fec(f)) << 13;
-        ctrl = nb_bits | fec_bit | port_bit | mod_bits |
+        ctrl = dpd_bit | nb_bits | fec_bit | port_bit | mod_bits |
                (win_sel << 8) |
                ((uint32_t)(fec_code & 7) << 5) |
                ((uint32_t)(interp3 ? 1 : 0) << 4) |
@@ -1035,6 +1098,11 @@ typedef struct {
     uint16_t tx_gain_q12;  // default 12128 (+9.42 dB)
     uint16_t cfr_thresh;   // 0 = bypassed, 1..32767 = radial CFR ceiling in DAC LSBs
     int      cfr_soft;     // 0 = hard radial limit (optimal before FIR), 1 = soft knee
+    int      dpd_en;       // 0 = bypassed, 1 = hardware PA DPD LUT active
+    char     dpd_preset[16]; // "off", "mild", "kh6htv", "strong", "custom"
+    double   dpd_comp_db;  // Rapp AM-AM peak compression compensation (0..6.5 dB)
+    double   dpd_p;        // Rapp knee smoothness (default 2.5)
+    double   dpd_pm_deg;   // Peak AM-PM phase pre-compensation (-35..+35 deg)
     int      allow_remote_gain; // 0 = block Cloudflare non-admin gain changes (amp protection, default OFF)
     char     rtmp_key[48];      // Configurable OBS RTMP stream key (CSPRNG on first boot, persisted in tx_rf.json)
     int      rtmp_key_generated; // 1 if auto-generated on first boot / via generator
@@ -2998,11 +3066,15 @@ static void sanitize_rtmp_key(const char* in, char* out, size_t out_sz) {
 }
 
 static void tx_rf_prefs_save(const TxDaemon* d) {
-    char buf[512];
+    char buf[768];
     const char* rk = d->rtmp_key;
     int n = snprintf(buf, sizeof(buf),
-                     "{\"atten_db\":%.2f,\"iq_gain_db\":%.2f,\"cfr_thresh\":%u,\"cfr_soft\":%s,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\",\"rf_port\":%d,\"deadman_sec\":%d,\"max_tx_sec\":%d}\n",
+                     "{\"atten_db\":%.2f,\"iq_gain_db\":%.2f,\"cfr_thresh\":%u,\"cfr_soft\":%s,"
+                     "\"dpd_en\":%s,\"dpd_preset\":\"%s\",\"dpd_comp_db\":%.2f,\"dpd_p\":%.2f,\"dpd_pm_deg\":%.1f,"
+                     "\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\",\"rf_port\":%d,\"deadman_sec\":%d,\"max_tx_sec\":%d}\n",
                      d->atten_db, d->iq_gain_db, (unsigned)d->cfr_thresh, d->cfr_soft ? "true" : "false",
+                     d->dpd_en ? "true" : "false", d->dpd_preset[0] ? d->dpd_preset : "off",
+                     d->dpd_comp_db, d->dpd_p > 0.5 ? d->dpd_p : 2.5, d->dpd_pm_deg,
                      d->allow_remote_gain ? "true" : "false", rk,
                      g_tx_rf_port == 2 ? 2 : 1, d->deadman_sec, d->max_tx_sec);
     if (n > 0 && (size_t)n < sizeof(buf)) {
@@ -3014,13 +3086,14 @@ static void tx_rf_prefs_load(TxDaemon* d) {
     FILE* f = fopen("/boot/dvbt/tx_rf.json", "r");
     if (!f) f = fopen("/tmp/dvbt_tx_rf.json", "r");
     if (!f) return;
-    char buf[512] = {0};
+    char buf[768] = {0};
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
     fclose(f);
     buf[n] = '\0';
     double att = d->atten_db, iqg = d->iq_gain_db, cfr_t = (double)d->cfr_thresh;
-    int rem = d->allow_remote_gain, cfr_s = d->cfr_soft;
-    char rk[48] = "";
+    double dpd_c = d->dpd_comp_db, dpd_p = d->dpd_p, dpd_pm = d->dpd_pm_deg;
+    int rem = d->allow_remote_gain, cfr_s = d->cfr_soft, dpd_e = d->dpd_en;
+    char rk[48] = "", dpd_pr[16] = "";
     if (json_get_double(buf, "atten_db", &att) == 0) {
         if (att > 0.0) att = -att;
         if (att < -89.0) att = -89.0;
@@ -3040,6 +3113,13 @@ static void tx_rf_prefs_load(TxDaemon* d) {
     if (json_get_bool(buf, "cfr_soft", &cfr_s) == 0) {
         d->cfr_soft = cfr_s ? 1 : 0;
     }
+    if (json_get_bool(buf, "dpd_en", &dpd_e) == 0) d->dpd_en = dpd_e ? 1 : 0;
+    if (json_get_str(buf, "dpd_preset", dpd_pr, sizeof(dpd_pr)) == 0 && dpd_pr[0]) {
+        snprintf(d->dpd_preset, sizeof(d->dpd_preset), "%s", dpd_pr);
+    }
+    if (json_get_double(buf, "dpd_comp_db", &dpd_c) == 0 && isfinite(dpd_c)) d->dpd_comp_db = dpd_c;
+    if (json_get_double(buf, "dpd_p", &dpd_p) == 0 && isfinite(dpd_p) && dpd_p >= 1.2) d->dpd_p = dpd_p;
+    if (json_get_double(buf, "dpd_pm_deg", &dpd_pm) == 0 && isfinite(dpd_pm)) d->dpd_pm_deg = dpd_pm;
     if (json_get_bool(buf, "allow_remote_gain", &rem) == 0) {
         d->allow_remote_gain = rem ? 1 : 0;
     }
@@ -3994,9 +4074,9 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
     }
 
     int fpga_ok = 0, tx_act = 0, fifo_lvl = 0, fpga_v4 = 0, fpga_v5 = 0, fpga_full = 0, fpga_hwfec = 0, fpga_t2 = 0, fpga_t2_hwfec = 0;
-    uint32_t sym_cnt = 0, und_cnt = 0, clip_cnt = 0, cfr_clips = 0;
+    uint32_t sym_cnt = 0, und_cnt = 0, clip_cnt = 0, cfr_clips = 0, dpd_clips = 0;
     uint16_t hdr_errs = 0, seq_errs = 0, cfr_thresh_live = 0;
-    int cfr_ok = 0, cfr_soft_live = 0;
+    int cfr_ok = 0, cfr_soft_live = 0, dpd_ok = 0, dpd_en_live = 0;
     if (!g_fpga_swapping && d->fpga && d->fpga->regs) {
         fpga_ok = 1;
         uint32_t st = d->fpga->regs[TX_REG_STATUS];
@@ -4018,6 +4098,11 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
                 cfr_thresh_live = (uint16_t)(cc & 0x7FFFU);
                 cfr_soft_live   = (int)((cc >> 15) & 1U);
                 cfr_clips       = d->fpga->regs[TX_REG_CFR_CLIPS];
+            }
+            if (d->fpga->dpd_ok) {
+                dpd_ok      = 1;
+                dpd_en_live = (int)((d->fpga->regs[TX_REG_CTRL] >> 18) & 1U);
+                dpd_clips   = d->fpga->regs[TX_REG_DPD_CLIPS];
             }
             uint32_t ec = d->fpga->regs[TX_REG_ERR_COUNT];
             hdr_errs = (uint16_t)(ec & 0xFFFFU);
@@ -4086,7 +4171,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              "\"latency\":{\"ingest_backlog_ms\":%.1f,\"tcp_queued_bytes\":%d,\"tcp_client\":%s,\"tcp_live\":%s,"
              "\"catchup_drops\":%llu,\"payload_pct\":%d,\"keyup_ms\":%.0f,\"last_unkey_ms\":%.0f,"
              "\"unkey_reason\":\"%s\",\"unkey_idle_ms\":%d,\"catchup_ms\":%d},"
-             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"t2_ok\":%s,\"t2_hw_fec\":%s,\"cfr_ok\":%s,\"cfr_thresh\":%u,\"cfr_soft\":%s,\"cfr_clips\":%u,\"nb_hb_ok\":%s,\"nb_div\":%d,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s}",
+             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"t2_ok\":%s,\"t2_hw_fec\":%s,\"cfr_ok\":%s,\"cfr_thresh\":%u,\"cfr_soft\":%s,\"cfr_clips\":%u,\"dpd_ok\":%s,\"dpd_en\":%s,\"dpd_preset\":\"%s\",\"dpd_comp_db\":%.1f,\"dpd_pm_deg\":%.1f,\"dpd_clips\":%u,\"nb_hb_ok\":%s,\"nb_div\":%d,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s}",
              dev_name,
              d->want_run ? "true" : "false",
              d->on_air ? "true" : "false",
@@ -4140,6 +4225,10 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              (unsigned)cfr_thresh_live,
              cfr_soft_live ? "true" : "false",
              cfr_clips,
+             dpd_ok ? "true" : "false",
+             dpd_en_live ? "true" : "false",
+             d->dpd_preset[0] ? d->dpd_preset : "off",
+             d->dpd_comp_db, d->dpd_pm_deg, dpd_clips,
              (d->fpga && d->fpga->nb_hb_ok) ? "true" : "false",
              (d->fpga ? (d->fpga->nb_div & 3) : 0),
              tx_act ? "true" : "false",
@@ -4415,6 +4504,10 @@ static void fpga_cores_reconcile_hw(const TxFpga* f) {
             }
             return;
         }
+    }
+    // Safety fallback: any DVB-T2 / Unified PL core is always Maia-free even if its manifest is missing
+    if (hw_t2 || hw_t2_fec || hw_unified) {
+        g_fpga_has_maia = 0;
     }
 }
 
@@ -5555,6 +5648,7 @@ static void* ws_tx_ingest_thread(void* arg) {
         remux_wfd = spawn_ws_remux(bin, cur_mux, cur_vbr, is_hevc, tport, &remux_pid);
     }
 
+    int clear_stale_ring = 0;
     pthread_mutex_lock(&d->lock);
     d->ws_sessions++;
     if (remux_wfd >= 0) {
@@ -5564,9 +5658,11 @@ static void* ws_tx_ingest_thread(void* arg) {
         __atomic_add_fetch(&d->ws_pacer_gen, 1U, __ATOMIC_RELEASE);
         __atomic_store_n(&d->ws_direct_pacer, 1, __ATOMIC_RELEASE);
         d->ws_remux_active = 1;
+        if (d->ws_active <= 1 && !d->on_air) clear_stale_ring = 1;
     }
     d->ws_last_muxrate = cur_mux;
     pthread_mutex_unlock(&d->lock);
+    if (clear_stale_ring) ts_ring_clear(&d->ring);
     fprintf(stderr, "[ws_tx] session #%llu start (vcodec=%s, remux=%s, muxrate=%d)\n",
             (unsigned long long)d->ws_sessions, is_hevc ? "h265" : "h264",
             (remux_wfd >= 0) ? bin : "inproc-pacer", cur_mux);
@@ -5689,6 +5785,11 @@ static void* ws_tx_ingest_thread(void* arg) {
                     d->ws_last_muxrate = cur_mux;
                 }
                 pthread_mutex_unlock(&d->lock);
+                // Rate-scaled low-latency ring ceiling (~500 ms of active RF muxrate, 256..TS_RING_PKTS):
+                // absorbs 1080p IDR keyframe bursts without drops while capping worst-case backlog to 0.5 s.
+                int ws_max_pkts = (cur_mux > 0) ? (int)(((int64_t)cur_mux * 500LL) / (188LL * 8LL * 1000LL)) : 512;
+                if (ws_max_pkts < 256) ws_max_pkts = 256;
+                if (ws_max_pkts > TS_RING_PKTS) ws_max_pkts = TS_RING_PKTS;
                 int bn = 0;
                 for (size_t i = 0; i < (size_t)plen; ) {
                     if (ts_acc_len == 0) {
@@ -5699,7 +5800,7 @@ static void* ws_tx_ingest_thread(void* arg) {
                                 memcpy(ws_batch + (size_t)bn * 188, payload + i, 188);
                                 bn++;
                                 if (bn >= 128) {
-                                    ts_ring_push_batch_capped_src(&d->ring, ws_batch, bn, TS_RING_PKTS, is_on_air, 0);
+                                    ts_ring_push_batch_capped_src(&d->ring, ws_batch, bn, ws_max_pkts, is_on_air, 0);
                                     bn = 0;
                                 }
                             }
@@ -5714,7 +5815,7 @@ static void* ws_tx_ingest_thread(void* arg) {
                             memcpy(ws_batch + (size_t)bn * 188, ts_acc, 188);
                             bn++;
                             if (bn >= 128) {
-                                ts_ring_push_batch_capped_src(&d->ring, ws_batch, bn, TS_RING_PKTS, is_on_air, 0);
+                                ts_ring_push_batch_capped_src(&d->ring, ws_batch, bn, ws_max_pkts, is_on_air, 0);
                                 bn = 0;
                             }
                         }
@@ -5722,7 +5823,7 @@ static void* ws_tx_ingest_thread(void* arg) {
                     }
                 }
                 if (bn > 0) {
-                    ts_ring_push_batch_capped_src(&d->ring, ws_batch, bn, TS_RING_PKTS, is_on_air, 0);
+                    ts_ring_push_batch_capped_src(&d->ring, ws_batch, bn, ws_max_pkts, is_on_air, 0);
                 }
             }
         }
@@ -5918,6 +6019,8 @@ int main(int argc, char** argv) {
     g_tx.deadman_sec = 15;      // RF Safety: drop TX if browser/control session lost > 15 s
     g_tx.max_tx_sec  = 180;     // RF Safety: 3-minute default max TX time-out timer (FCC 97.213)
     g_tx.rtmp_key[0] = '\0';    // Generated randomly on first boot (fresh SD) if not in tx_rf.json
+    g_tx.dpd_p       = 2.5;
+    snprintf(g_tx.dpd_preset, sizeof(g_tx.dpd_preset), "off");
     tx_rf_prefs_load(&g_tx);
     presets_load();
     if (cli_rf_port) g_tx_rf_port = cli_rf_port;
@@ -5925,6 +6028,8 @@ int main(int argc, char** argv) {
         g_tx.fpga->regs[TX_REG_TX_GAIN] = g_tx.tx_gain_q12;
         if (g_tx.fpga->cfr_ok)
             g_tx.fpga->regs[TX_REG_CFR_CFG] = ((uint32_t)(g_tx.cfr_soft ? 1U : 0U) << 15) | (g_tx.cfr_thresh & 0x7FFFU);
+        if (g_tx.fpga->dpd_ok)
+            tx_fpga_load_dpd_rapp(g_tx.fpga, g_tx.dpd_en, g_tx.dpd_comp_db, g_tx.dpd_p, g_tx.dpd_pm_deg);
     }
     strcpy(g_tx.source, "udp");
     if (!g_fpga_has_tx_axi) {
@@ -7953,7 +8058,7 @@ static void* tx_http_worker_fn(void* arg) {
                     }
                     char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
-            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tx/iq_gain") == 0) {
+            } else if (strcmp(method, "POST") == 0 && (strcmp(path, "/api/tx/iq_gain") == 0 || strcmp(path, "/api/tx/dpd") == 0)) {
                 pthread_mutex_lock(&g_tx.lock);
                 int can_gain = (!via_cf || dvbt_role_is_admin(req_role) || g_tx.allow_remote_gain) ? 1 : 0;
                 pthread_mutex_unlock(&g_tx.lock);
@@ -7963,12 +8068,18 @@ static void* tx_http_worker_fn(void* arg) {
                     dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Blocked remote /api/tx/iq_gain");
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Permission denied\"}");
                 } else {
-                    double iqg = 0.0, cfr_t = 0.0;
-                    int cfr_s = 0;
+                    double iqg = 0.0, cfr_t = 0.0, dpd_c = 0.0, dpd_p = 2.5, dpd_pm = 0.0;
+                    int cfr_s = 0, dpd_e = 0;
+                    char dpd_pr[16] = "";
                     int got_iqg = (json_get_double(body, "iq_gain_db", &iqg) == 0 && isfinite(iqg));
                     int got_cfr_t = (json_get_double(body, "cfr_thresh", &cfr_t) == 0 && isfinite(cfr_t));
                     int got_cfr_s = (json_get_bool(body, "cfr_soft", &cfr_s) == 0);
-                    if (got_iqg || got_cfr_t || got_cfr_s) {
+                    int got_dpd_pr = (json_get_str(body, "dpd_preset", dpd_pr, sizeof(dpd_pr)) == 0 && dpd_pr[0]);
+                    int got_dpd_e  = (json_get_bool(body, "dpd_en", &dpd_e) == 0);
+                    int got_dpd_c  = (json_get_double(body, "dpd_comp_db", &dpd_c) == 0 && isfinite(dpd_c));
+                    int got_dpd_p  = (json_get_double(body, "dpd_p", &dpd_p) == 0 && isfinite(dpd_p));
+                    int got_dpd_pm = (json_get_double(body, "dpd_pm_deg", &dpd_pm) == 0 && isfinite(dpd_pm));
+                    if (got_iqg || got_cfr_t || got_cfr_s || got_dpd_pr || got_dpd_e || got_dpd_c || got_dpd_p || got_dpd_pm) {
                         pthread_mutex_lock(&g_tx.lock);
                         if (got_iqg) {
                             if (iqg < -12.0) iqg = -12.0;
@@ -7987,6 +8098,32 @@ static void* tx_http_worker_fn(void* arg) {
                             if (g_tx.fpga && g_tx.fpga->regs && g_tx.fpga->cfr_ok) {
                                 g_tx.fpga->regs[TX_REG_CFR_CFG] = ((uint32_t)(g_tx.cfr_soft ? 1U : 0U) << 15) | (g_tx.cfr_thresh & 0x7FFFU);
                             }
+                            tx_rf_prefs_save(&g_tx);
+                        }
+                        if ((got_dpd_pr || got_dpd_e || got_dpd_c || got_dpd_p || got_dpd_pm) && !g_tx.sdr_disarmed) {
+                            if (got_dpd_pr) {
+                                if (strcmp(dpd_pr, "off") == 0) {
+                                    g_tx.dpd_en = 0; g_tx.dpd_comp_db = 0.0; g_tx.dpd_p = 2.5; g_tx.dpd_pm_deg = 0.0;
+                                    snprintf(g_tx.dpd_preset, sizeof(g_tx.dpd_preset), "off");
+                                } else if (strcmp(dpd_pr, "mild") == 0) {
+                                    g_tx.dpd_en = 1; g_tx.dpd_comp_db = 2.0; g_tx.dpd_p = 3.0; g_tx.dpd_pm_deg = -5.0;
+                                    snprintf(g_tx.dpd_preset, sizeof(g_tx.dpd_preset), "mild");
+                                } else if (strcmp(dpd_pr, "kh6htv") == 0) {
+                                    g_tx.dpd_en = 1; g_tx.dpd_comp_db = 3.5; g_tx.dpd_p = 2.5; g_tx.dpd_pm_deg = -10.0;
+                                    snprintf(g_tx.dpd_preset, sizeof(g_tx.dpd_preset), "kh6htv");
+                                } else if (strcmp(dpd_pr, "strong") == 0) {
+                                    g_tx.dpd_en = 1; g_tx.dpd_comp_db = 5.0; g_tx.dpd_p = 2.2; g_tx.dpd_pm_deg = -15.0;
+                                    snprintf(g_tx.dpd_preset, sizeof(g_tx.dpd_preset), "strong");
+                                } else {
+                                    snprintf(g_tx.dpd_preset, sizeof(g_tx.dpd_preset), "custom");
+                                }
+                            }
+                            if (got_dpd_e)  g_tx.dpd_en = dpd_e ? 1 : 0;
+                            if (got_dpd_c)  { g_tx.dpd_comp_db = dpd_c; if (!got_dpd_pr) snprintf(g_tx.dpd_preset, sizeof(g_tx.dpd_preset), "custom"); }
+                            if (got_dpd_p)  g_tx.dpd_p = dpd_p;
+                            if (got_dpd_pm) { g_tx.dpd_pm_deg = dpd_pm; if (!got_dpd_pr) snprintf(g_tx.dpd_preset, sizeof(g_tx.dpd_preset), "custom"); }
+                            if (g_tx.dpd_p < 1.2) g_tx.dpd_p = 2.5;
+                            tx_fpga_load_dpd_rapp(g_tx.fpga, g_tx.dpd_en, g_tx.dpd_comp_db, g_tx.dpd_p, g_tx.dpd_pm_deg);
                             tx_rf_prefs_save(&g_tx);
                         }
                         pthread_mutex_unlock(&g_tx.lock);

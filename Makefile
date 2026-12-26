@@ -9,7 +9,7 @@ TMPDIR    ?= /tmp
 HOST_CFLAGS  := -O3 -Wall -Wextra -Werror
 HOST_SAN_CFLAGS := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror
 HOST_CXXFLAG := -O3 -march=native -Wall -Wextra -Werror
-ARM_CFLAGS   := -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -ffunction-sections -fdata-sections -Wl,--gc-sections -static -Wall -Wextra -Werror
+ARM_CFLAGS   := -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections -Wl,--gc-sections -static -Wall -Wextra -Werror
 
 # Optional in-process mbedTLS 3.6 LTS (built via ./scripts/build_mbedtls.sh)
 ifneq ($(wildcard build/mbedtls/host/lib/libmbedtls.a),)
@@ -21,7 +21,7 @@ ARM_TLS_CFLAGS  := -DDVBT_WITH_MBEDTLS -Ibuild/mbedtls/arm/include
 ARM_TLS_LIBS    := build/mbedtls/arm/lib/libmbedtls.a build/mbedtls/arm/lib/libmbedx509.a build/mbedtls/arm/lib/libmbedcrypto.a
 endif
 
-.PHONY: all build host arm verify verify-pairing verify-sanitize verify-qam verify-rx-fec verify-dvbt2 verify-dvbt2-hw start stop deploy vivado-pkg clean help
+.PHONY: all build host arm verify verify-pairing verify-sanitize verify-qam verify-rx-fec verify-dvbt2 verify-dvbt2-hw verify-phase3 start stop deploy vivado-pkg clean help
 
 all: build
 
@@ -127,8 +127,8 @@ verify: host
 	@rm -f "$(TMPDIR)/dvbt_make_verify.cs16"
 	@if command -v verilator >/dev/null 2>&1; then \
 		echo "=== 3. Verilator RTL Lint (RX + HW FEC + QAM/MER/TPS + T2 P1/OFDM + TX + HW FEC) ==="; \
-		verilator --lint-only -Wall -Irtl rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/dvbt2_p1_sync.v rtl/nb_decim_hb.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v; \
-		verilator --lint-only -Wall -Irtl rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/nb_interp_hb.v; \
+		verilator --lint-only -Wall -Irtl rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/ntsc_rx_dsp.v rtl/dvbt2_p1_sync.v rtl/nb_decim_hb.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v; \
+		verilator --lint-only -Wall -Irtl rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/nb_interp_hb.v rtl/tx_dpd_lut.v; \
 	fi
 	@echo "=== ALL CHECKS PASSED ==="
 
@@ -139,19 +139,19 @@ verify-qam:
 	"$(TMPDIR)/obj_dvbt_tx_fec/Vdvbt_tx_fec"
 	@echo "=== 2. Verilator FPGA v6 TX QAM + HW FEC Verification (QPSK / 16-QAM / 64-QAM) ==="
 	verilator --cc --exe --build -j 0 -Wall -Irtl -CFLAGS "-I$(CURDIR)/sw" --Mdir "$(TMPDIR)/obj_dvbt_tx_qam" \
-		rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/nb_interp_hb.v \
+		rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/nb_interp_hb.v rtl/tx_dpd_lut.v \
 		$(CURDIR)/sim/tb_dvbt_tx_qam.cpp -o Vdvbt_tx_qam
 	"$(TMPDIR)/obj_dvbt_tx_qam/Vdvbt_tx_qam"
 	@echo "=== 3. Verilator Radial Soft-Knee OFDM CFR Verification (PAPR / MER / ACLR) ==="
 	verilator --cc --exe --build -j 0 -Wall -Irtl -CFLAGS "-I$(CURDIR)/sw" --Mdir "$(TMPDIR)/obj_tx_cfr" \
-		rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/nb_interp_hb.v \
+		rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/nb_interp_hb.v rtl/tx_dpd_lut.v \
 		$(CURDIR)/sim/tb_tx_cfr.cpp -o Vtx_cfr
 	"$(TMPDIR)/obj_tx_cfr/Vtx_cfr"
 	@echo "=== 4. Verilator Narrowband 2x/4x/8x HB Decim/Interp Verification (6x/12x/24x 64-QAM HW-FEC + ACLR) ==="
 	verilator --cc --exe --build -j 0 -O3 -CFLAGS -O2 -Wall -Irtl --Mdir "$(TMPDIR)/obj_nb_hb" \
 		sim/dvbt2_top_sim.v \
-		rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/nb_interp_hb.v \
-		rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/dvbt2_p1_sync.v rtl/nb_decim_hb.v rtl/decim3_fir.v rtl/gi_sync.v \
+		rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/nb_interp_hb.v rtl/tx_dpd_lut.v \
+		rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/ntsc_rx_dsp.v rtl/dvbt2_p1_sync.v rtl/nb_decim_hb.v rtl/decim3_fir.v rtl/gi_sync.v \
 		rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v rtl/dvbt_rx_fec.v \
 		rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v \
 		rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v \
@@ -172,7 +172,7 @@ verify-rx-fec: host
 	"$(TMPDIR)/obj_rx_fec/Vdvbt_rx_fec" sim/pl_softbits.s8 "$(TMPDIR)/hw_r12_auto.ts" 1 1 0
 	@echo "=== 3. Verilator Full PL dvbt_rx_axi (IQ -> RX1/RX2 + HW FEC + MER + TPS -> 188B TS) ==="
 	verilator --cc --exe --build -j 0 -Wall -Irtl -CFLAGS "-I$(CURDIR)/sw" --Mdir "$(TMPDIR)/obj_rx_axi" \
-		rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/dvbt2_p1_sync.v rtl/nb_decim_hb.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
+		rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/ntsc_rx_dsp.v rtl/dvbt2_p1_sync.v rtl/nb_decim_hb.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
 		rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v \
 		$(CURDIR)/sim/tb_dvbt_rx_axi.cpp -o Vdvbt_rx_axi
 	"$(TMPDIR)/obj_rx_axi/Vdvbt_rx_axi" captures/repeater_6m_qpsk.cs16
@@ -186,8 +186,8 @@ verify-dvbt2:
 	@echo "=== 2. Verilator DVB-T2 2K TX -> RX Hardware Loopback (6 MHz 1x + GI 19/256 + 2 MHz 3x FIR) ==="
 	verilator --cc --exe --build -j 0 -Wall -Irtl --Mdir "$(TMPDIR)/obj_t2_loop" \
 		sim/dvbt2_top_sim.v \
-		rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/nb_interp_hb.v \
-		rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/dvbt2_p1_sync.v rtl/nb_decim_hb.v rtl/decim3_fir.v rtl/gi_sync.v \
+		rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/nb_interp_hb.v rtl/tx_dpd_lut.v \
+		rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/ntsc_rx_dsp.v rtl/dvbt2_p1_sync.v rtl/nb_decim_hb.v rtl/decim3_fir.v rtl/gi_sync.v \
 		rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v rtl/dvbt_rx_fec.v \
 		rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v \
 		rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v \
@@ -214,6 +214,24 @@ verify-dvbt2-hw:
 		-lm -pthread -latomic -o "$(TMPDIR)/Vdvbt2_hw_loopback"
 	"$(TMPDIR)/Vdvbt2_hw_loopback"
 	@rm -rf "$(TMPDIR)/obj_t2_hw_tx" "$(TMPDIR)/obj_t2_hw_rx" "$(TMPDIR)/Vdvbt2_hw_loopback"
+
+verify-phase3:
+	@echo "=== Verilator Phase 3 Suite (3A FPGA NTSC AM/FM + 3B TX PA DPD LUT + 3C 54-bin ChTap) ==="
+	verilator --cc --build -j 0 -O3 -Wall -Irtl --Mdir "$(TMPDIR)/obj_p3_tx" \
+		rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/nb_interp_hb.v rtl/tx_dpd_lut.v rtl/dvbt_async_fifo.v
+	verilator --cc --build -j 0 -O3 -Wall -Irtl --Mdir "$(TMPDIR)/obj_p3_rx" \
+		rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/ntsc_rx_dsp.v rtl/dvbt2_p1_sync.v rtl/nb_decim_hb.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
+		rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v
+	$(CXX) -O2 -I$(CURDIR)/sw -I/usr/share/verilator/include -I/usr/share/verilator/include/vltstd \
+		-I"$(TMPDIR)/obj_p3_tx" -I"$(TMPDIR)/obj_p3_rx" \
+		$(CURDIR)/sim/tb_phase3_rtl.cpp \
+		"$(TMPDIR)/obj_p3_tx/Vdvbt_tx_axi__ALL.a" \
+		"$(TMPDIR)/obj_p3_rx/Vdvbt_rx_axi__ALL.a" \
+		"$(TMPDIR)/obj_p3_tx/verilated.o" \
+		"$(TMPDIR)/obj_p3_tx/verilated_threads.o" \
+		-lm -pthread -latomic -o "$(TMPDIR)/Vphase3_rtl"
+	"$(TMPDIR)/Vphase3_rtl"
+	@rm -rf "$(TMPDIR)/obj_p3_tx" "$(TMPDIR)/obj_p3_rx" "$(TMPDIR)/Vphase3_rtl"
 
 deploy: arm
 	./sw/deploy_to_libresdr.sh "$(SDR_IP)"

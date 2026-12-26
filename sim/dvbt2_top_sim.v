@@ -6,7 +6,7 @@ module dvbt2_top_sim (
     input  wire        rst_n,
 
     // TX AXI-Lite
-    input  wire [6:0]  tx_awaddr,
+    input  wire [7:0]  tx_awaddr,
     input  wire        tx_awvalid,
     output wire        tx_awready,
     input  wire [31:0] tx_wdata,
@@ -16,7 +16,7 @@ module dvbt2_top_sim (
     output wire [1:0]  tx_bresp,
     output wire        tx_bvalid,
     input  wire        tx_bready,
-    input  wire [6:0]  tx_araddr,
+    input  wire [7:0]  tx_araddr,
     input  wire        tx_arvalid,
     output wire        tx_arready,
     output wire [31:0] tx_rdata,
@@ -44,7 +44,7 @@ module dvbt2_top_sim (
     output wire [15:0] dac_q,
 
     // RX AXI-Lite
-    input  wire [6:0]  rx_awaddr,
+    input  wire [7:0]  rx_awaddr,
     input  wire        rx_awvalid,
     output wire        rx_awready,
     input  wire [31:0] rx_wdata,
@@ -54,7 +54,7 @@ module dvbt2_top_sim (
     output wire [1:0]  rx_bresp,
     output wire        rx_bvalid,
     input  wire        rx_bready,
-    input  wire [6:0]  rx_araddr,
+    input  wire [7:0]  rx_araddr,
     input  wire        rx_arvalid,
     output wire        rx_arready,
     output wire [31:0] rx_rdata,

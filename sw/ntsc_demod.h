@@ -15,6 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -147,9 +150,11 @@ typedef struct {
 typedef struct {
     int       ready;
     NtHuffLut ydc, cdc, yac, cac;
-    float     dct_c[8][8];
-    float     inv_qy[64];
-    float     inv_qc[64];
+    // Fast integer AAN 8x8 DCT reciprocal quantization tables (Q20 fixed-point, fits in uint16_t):
+    // inv_q_aan[v*8+u] = round(2^20 / (16 * a_v * a_u * Q[v*8+u]))
+    // Matches 2D AAN output scale (input << 2 -> row >> 1 -> col = 16 * a_v * a_u * DCT_ortho).
+    uint16_t  aan_inv_qy[64];
+    uint16_t  aan_inv_qc[64];
 } NtJpegTables;
 
 static NtJpegTables g_ntj_tbl;
@@ -174,52 +179,207 @@ static void ntj_init_tables(void) {
     ntj_build_huff(&g_ntj_tbl.cdc, NTJ_CDC_BITS, NTJ_CDC_VALS);
     ntj_build_huff(&g_ntj_tbl.yac, NTJ_YAC_BITS, NTJ_YAC_VALS);
     ntj_build_huff(&g_ntj_tbl.cac, NTJ_CAC_BITS, NTJ_CAC_VALS);
-    for (int u = 0; u < 8; ++u) {
-        float au = (u == 0) ? (float)(1.0 / sqrt(8.0)) : (float)(0.5);
-        for (int x = 0; x < 8; ++x) {
-            g_ntj_tbl.dct_c[u][x] = au * cosf((float)((2 * x + 1) * u * M_PI / 16.0));
+    static const double AAN_S[8] = {
+        1.0,
+        1.3870398453221475, // sqrt(2) * cos(1*pi/16)
+        1.3065629648763766, // sqrt(2) * cos(2*pi/16)
+        1.1758756024193588, // sqrt(2) * cos(3*pi/16)
+        1.0,                // sqrt(2) * cos(4*pi/16)
+        0.7856949583871022, // sqrt(2) * cos(5*pi/16)
+        0.5411961001461970, // sqrt(2) * cos(6*pi/16)
+        0.2758993792829430  // sqrt(2) * cos(7*pi/16)
+    };
+    for (int v = 0; v < 8; ++v) {
+        for (int u = 0; u < 8; ++u) {
+            int i = v * 8 + u;
+            double denom = 16.0 * AAN_S[v] * AAN_S[u];
+            long qy = llround(1048576.0 / (denom * (double)NTJ_QY[i]));
+            long qc = llround(1048576.0 / (denom * (double)NTJ_QC[i]));
+            g_ntj_tbl.aan_inv_qy[i] = (uint16_t)(qy > 65535L ? 65535L : (qy < 1L ? 1L : qy));
+            g_ntj_tbl.aan_inv_qc[i] = (uint16_t)(qc > 65535L ? 65535L : (qc < 1L ? 1L : qc));
         }
-    }
-    for (int i = 0; i < 64; ++i) {
-        g_ntj_tbl.inv_qy[i] = 1.0f / (float)NTJ_QY[i];
-        g_ntj_tbl.inv_qc[i] = 1.0f / (float)NTJ_QC[i];
     }
     g_ntj_tbl.ready = 1;
 }
 
 static inline int ntj_bit_size(int v) {
-    int a = (v < 0) ? -v : v;
-    int n = 0;
-    while (a > 0) { a >>= 1; n++; }
-    return n;
+    unsigned int a = (unsigned int)((v < 0) ? -v : v);
+    return a ? (32 - __builtin_clz(a)) : 0;
 }
 
-static void ntj_encode_block(NtJpegWriter* w, const float block[64], const float inv_q[64],
-                             int* dc_prev, const NtHuffLut* dc_lut, const NtHuffLut* ac_lut) {
-    float tmp[64];
-    const float (*C)[8] = g_ntj_tbl.dct_c;
-    // Separable 2D DCT: rows then cols
+// Fast integer 8x8 AAN Forward DCT + symmetric Q20 quantization -> int16_t qcoef[64].
+// On ARM Cortex-A9 NEON, processes all 8 rows/cols simultaneously in int16x8_t registers
+// using single-cycle VQRDMULH.S16 (~8x faster than naive scalar float matrix DCT!).
+static inline void ntj_fdct_quant_8x8(const uint8_t* src, int stride,
+                                      const uint16_t inv_q[64], int16_t qcoef[64]) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const int16x8_t c128 = vdupq_n_s16(128);
+    // Load 8x8 uint8 -> (val - 128) << 2 in int16x8_t (range [-512..+508], +2 bits precision!)
+    int16x8_t r0 = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src + 0 * stride))), c128), 2);
+    int16x8_t r1 = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src + 1 * stride))), c128), 2);
+    int16x8_t r2 = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src + 2 * stride))), c128), 2);
+    int16x8_t r3 = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src + 3 * stride))), c128), 2);
+    int16x8_t r4 = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src + 4 * stride))), c128), 2);
+    int16x8_t r5 = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src + 5 * stride))), c128), 2);
+    int16x8_t r6 = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src + 6 * stride))), c128), 2);
+    int16x8_t r7 = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src + 7 * stride))), c128), 2);
+
+#define NTJ_NEON_TRANSPOSE8(a0,a1,a2,a3,a4,a5,a6,a7) do { \
+    int16x8x2_t t0_ = vtrnq_s16((a0), (a1)); \
+    int16x8x2_t t1_ = vtrnq_s16((a2), (a3)); \
+    int16x8x2_t t2_ = vtrnq_s16((a4), (a5)); \
+    int16x8x2_t t3_ = vtrnq_s16((a6), (a7)); \
+    int32x4x2_t u0_ = vtrnq_s32(vreinterpretq_s32_s16(t0_.val[0]), vreinterpretq_s32_s16(t1_.val[0])); \
+    int32x4x2_t u1_ = vtrnq_s32(vreinterpretq_s32_s16(t0_.val[1]), vreinterpretq_s32_s16(t1_.val[1])); \
+    int32x4x2_t u2_ = vtrnq_s32(vreinterpretq_s32_s16(t2_.val[0]), vreinterpretq_s32_s16(t3_.val[0])); \
+    int32x4x2_t u3_ = vtrnq_s32(vreinterpretq_s32_s16(t2_.val[1]), vreinterpretq_s32_s16(t3_.val[1])); \
+    (a0) = vreinterpretq_s16_s32(vcombine_s32(vget_low_s32(u0_.val[0]),  vget_low_s32(u2_.val[0]))); \
+    (a1) = vreinterpretq_s16_s32(vcombine_s32(vget_low_s32(u1_.val[0]),  vget_low_s32(u3_.val[0]))); \
+    (a2) = vreinterpretq_s16_s32(vcombine_s32(vget_low_s32(u0_.val[1]),  vget_low_s32(u2_.val[1]))); \
+    (a3) = vreinterpretq_s16_s32(vcombine_s32(vget_low_s32(u1_.val[1]),  vget_low_s32(u3_.val[1]))); \
+    (a4) = vreinterpretq_s16_s32(vcombine_s32(vget_high_s32(u0_.val[0]), vget_high_s32(u2_.val[0]))); \
+    (a5) = vreinterpretq_s16_s32(vcombine_s32(vget_high_s32(u1_.val[0]), vget_high_s32(u3_.val[0]))); \
+    (a6) = vreinterpretq_s16_s32(vcombine_s32(vget_high_s32(u0_.val[1]), vget_high_s32(u2_.val[1]))); \
+    (a7) = vreinterpretq_s16_s32(vcombine_s32(vget_high_s32(u1_.val[1]), vget_high_s32(u3_.val[1]))); \
+} while (0)
+
+#define NTJ_NEON_AAN_1D(d0,d1,d2,d3,d4,d5,d6,d7) do { \
+    int16x8_t m0_ = vaddq_s16((d0), (d7)); int16x8_t m7_ = vsubq_s16((d0), (d7)); \
+    int16x8_t m1_ = vaddq_s16((d1), (d6)); int16x8_t m6_ = vsubq_s16((d1), (d6)); \
+    int16x8_t m2_ = vaddq_s16((d2), (d5)); int16x8_t m5_ = vsubq_s16((d2), (d5)); \
+    int16x8_t m3_ = vaddq_s16((d3), (d4)); int16x8_t m4_ = vsubq_s16((d3), (d4)); \
+    int16x8_t m10_ = vaddq_s16(m0_, m3_); int16x8_t m13_ = vsubq_s16(m0_, m3_); \
+    int16x8_t m11_ = vaddq_s16(m1_, m2_); int16x8_t m12_ = vsubq_s16(m1_, m2_); \
+    (d0) = vaddq_s16(m10_, m11_); \
+    (d4) = vsubq_s16(m10_, m11_); \
+    int16x8_t z1_ = vqrdmulhq_n_s16(vaddq_s16(m12_, m13_), 23170); \
+    (d2) = vaddq_s16(m13_, z1_); \
+    (d6) = vsubq_s16(m13_, z1_); \
+    m10_ = vaddq_s16(m4_, m5_); \
+    m11_ = vaddq_s16(m5_, m6_); \
+    m12_ = vaddq_s16(m6_, m7_); \
+    int16x8_t z5_ = vqrdmulhq_n_s16(vsubq_s16(m10_, m12_), 12540); \
+    int16x8_t z2_ = vaddq_s16(vqrdmulhq_n_s16(m10_, 17734), z5_); \
+    int16x8_t z4_ = vaddq_s16(vaddq_s16(m12_, vqrdmulhq_n_s16(m12_, 10045)), z5_); \
+    int16x8_t z3_ = vqrdmulhq_n_s16(m11_, 23170); \
+    int16x8_t z11_ = vaddq_s16(m7_, z3_); \
+    int16x8_t z13_ = vsubq_s16(m7_, z3_); \
+    (d5) = vaddq_s16(z13_, z2_); \
+    (d3) = vsubq_s16(z13_, z2_); \
+    (d1) = vaddq_s16(z11_, z4_); \
+    (d7) = vsubq_s16(z11_, z4_); \
+} while (0)
+
+    // Pass 1 (columns of transposed = rows of input), then scale >> 1 to prevent col-pass overflow
+    NTJ_NEON_TRANSPOSE8(r0, r1, r2, r3, r4, r5, r6, r7);
+    NTJ_NEON_AAN_1D(r0, r1, r2, r3, r4, r5, r6, r7);
+    r0 = vrshrq_n_s16(r0, 1); r1 = vrshrq_n_s16(r1, 1);
+    r2 = vrshrq_n_s16(r2, 1); r3 = vrshrq_n_s16(r3, 1);
+    r4 = vrshrq_n_s16(r4, 1); r5 = vrshrq_n_s16(r5, 1);
+    r6 = vrshrq_n_s16(r6, 1); r7 = vrshrq_n_s16(r7, 1);
+
+    // Pass 2 (transpose back -> columns of input)
+    NTJ_NEON_TRANSPOSE8(r0, r1, r2, r3, r4, r5, r6, r7);
+    NTJ_NEON_AAN_1D(r0, r1, r2, r3, r4, r5, r6, r7);
+
+    // Symmetric Q20 quantization (8 lanes at a time)
+    const int16x8_t vzero = vdupq_n_s16(0);
+    const uint32x4_t vhalf = vdupq_n_u32(1U << 19);
+#define NTJ_NEON_QUANT_ROW(rv, row_idx) do { \
+    uint16x8_t ax_ = vreinterpretq_u16_s16(vabsq_s16((rv))); \
+    uint16x8_t iq_ = vld1q_u16(inv_q + (row_idx) * 8); \
+    uint32x4_t lo_ = vaddq_u32(vmull_u16(vget_low_u16(ax_),  vget_low_u16(iq_)),  vhalf); \
+    uint32x4_t hi_ = vaddq_u32(vmull_u16(vget_high_u16(ax_), vget_high_u16(iq_)), vhalf); \
+    uint16x8_t mag_ = vshrq_n_u16(vcombine_u16(vshrn_n_u32(lo_, 16), vshrn_n_u32(hi_, 16)), 4); \
+    int16x8_t smag_ = vreinterpretq_s16_u16(mag_); \
+    int16x8_t qv_ = vbslq_s16(vcltq_s16((rv), vzero), vnegq_s16(smag_), smag_); \
+    vst1q_s16(qcoef + (row_idx) * 8, qv_); \
+} while (0)
+    NTJ_NEON_QUANT_ROW(r0, 0); NTJ_NEON_QUANT_ROW(r1, 1);
+    NTJ_NEON_QUANT_ROW(r2, 2); NTJ_NEON_QUANT_ROW(r3, 3);
+    NTJ_NEON_QUANT_ROW(r4, 4); NTJ_NEON_QUANT_ROW(r5, 5);
+    NTJ_NEON_QUANT_ROW(r6, 6); NTJ_NEON_QUANT_ROW(r7, 7);
+#undef NTJ_NEON_QUANT_ROW
+#undef NTJ_NEON_AAN_1D
+#undef NTJ_NEON_TRANSPOSE8
+#else
+    int32_t tmp[64];
+#define NTJ_MUL_Q15(x, c) (((int32_t)(x) * (c) + 16384) >> 15)
+    // Pass 1: rows (input shifted << 2, output shifted >> 1 with rounding)
     for (int r = 0; r < 8; ++r) {
-        const float* row = block + r * 8;
-        float* out = tmp + r * 8;
-        for (int u = 0; u < 8; ++u) {
-            const float* cu = C[u];
-            out[u] = row[0]*cu[0] + row[1]*cu[1] + row[2]*cu[2] + row[3]*cu[3]
-                   + row[4]*cu[4] + row[5]*cu[5] + row[6]*cu[6] + row[7]*cu[7];
-        }
+        const uint8_t* p = src + r * stride;
+        int32_t d0 = ((int32_t)p[0] - 128) * 4, d1 = ((int32_t)p[1] - 128) * 4;
+        int32_t d2 = ((int32_t)p[2] - 128) * 4, d3 = ((int32_t)p[3] - 128) * 4;
+        int32_t d4 = ((int32_t)p[4] - 128) * 4, d5 = ((int32_t)p[5] - 128) * 4;
+        int32_t d6 = ((int32_t)p[6] - 128) * 4, d7 = ((int32_t)p[7] - 128) * 4;
+        int32_t m0 = d0 + d7, m7 = d0 - d7;
+        int32_t m1 = d1 + d6, m6 = d1 - d6;
+        int32_t m2 = d2 + d5, m5 = d2 - d5;
+        int32_t m3 = d3 + d4, m4 = d3 - d4;
+        int32_t m10 = m0 + m3, m13 = m0 - m3;
+        int32_t m11 = m1 + m2, m12 = m1 - m2;
+        int32_t z1 = NTJ_MUL_Q15(m12 + m13, 23170);
+        int32_t* o = tmp + r * 8;
+        o[0] = (m10 + m11 + 1) >> 1;
+        o[4] = (m10 - m11 + 1) >> 1;
+        o[2] = (m13 + z1 + 1) >> 1;
+        o[6] = (m13 - z1 + 1) >> 1;
+        m10 = m4 + m5; m11 = m5 + m6; m12 = m6 + m7;
+        int32_t z5 = NTJ_MUL_Q15(m10 - m12, 12540);
+        int32_t z2 = NTJ_MUL_Q15(m10, 17734) + z5;
+        int32_t z4 = m12 + NTJ_MUL_Q15(m12, 10045) + z5;
+        int32_t z3 = NTJ_MUL_Q15(m11, 23170);
+        int32_t z11 = m7 + z3, z13 = m7 - z3;
+        o[5] = (z13 + z2 + 1) >> 1;
+        o[3] = (z13 - z2 + 1) >> 1;
+        o[1] = (z11 + z4 + 1) >> 1;
+        o[7] = (z11 - z4 + 1) >> 1;
     }
-    int qcoef[64];
-    for (int v = 0; v < 8; ++v) {
-        const float* cv = C[v];
-        for (int u = 0; u < 8; ++u) {
-            float s = tmp[0*8+u]*cv[0] + tmp[1*8+u]*cv[1] + tmp[2*8+u]*cv[2] + tmp[3*8+u]*cv[3]
-                    + tmp[4*8+u]*cv[4] + tmp[5*8+u]*cv[5] + tmp[6*8+u]*cv[6] + tmp[7*8+u]*cv[7];
+    // Pass 2: columns + symmetric Q20 quantization
+    for (int u = 0; u < 8; ++u) {
+        int32_t d0 = tmp[0*8+u], d1 = tmp[1*8+u], d2 = tmp[2*8+u], d3 = tmp[3*8+u];
+        int32_t d4 = tmp[4*8+u], d5 = tmp[5*8+u], d6 = tmp[6*8+u], d7 = tmp[7*8+u];
+        int32_t m0 = d0 + d7, m7 = d0 - d7;
+        int32_t m1 = d1 + d6, m6 = d1 - d6;
+        int32_t m2 = d2 + d5, m5 = d2 - d5;
+        int32_t m3 = d3 + d4, m4 = d3 - d4;
+        int32_t m10 = m0 + m3, m13 = m0 - m3;
+        int32_t m11 = m1 + m2, m12 = m1 - m2;
+        int32_t z1 = NTJ_MUL_Q15(m12 + m13, 23170);
+        int32_t col[8];
+        col[0] = m10 + m11;
+        col[4] = m10 - m11;
+        col[2] = m13 + z1;
+        col[6] = m13 - z1;
+        m10 = m4 + m5; m11 = m5 + m6; m12 = m6 + m7;
+        int32_t z5 = NTJ_MUL_Q15(m10 - m12, 12540);
+        int32_t z2 = NTJ_MUL_Q15(m10, 17734) + z5;
+        int32_t z4 = m12 + NTJ_MUL_Q15(m12, 10045) + z5;
+        int32_t z3 = NTJ_MUL_Q15(m11, 23170);
+        int32_t z11 = m7 + z3, z13 = m7 - z3;
+        col[5] = z13 + z2;
+        col[3] = z13 - z2;
+        col[1] = z11 + z4;
+        col[7] = z11 - z4;
+        for (int v = 0; v < 8; ++v) {
             int idx = v * 8 + u;
-            float qf = s * inv_q[idx];
-            qcoef[idx] = (int)(qf >= 0.0f ? (qf + 0.5f) : (qf - 0.5f));
+            int32_t x = col[v];
+            uint32_t ax = (uint32_t)(x < 0 ? -x : x);
+            int32_t qm = (int32_t)((ax * (uint32_t)inv_q[idx] + (1U << 19)) >> 20);
+            qcoef[idx] = (int16_t)(x < 0 ? -qm : qm);
         }
     }
-    int dc = qcoef[0];
+#undef NTJ_MUL_Q15
+#endif
+}
+
+static void ntj_encode_block_u8(NtJpegWriter* w, const uint8_t* src, int stride,
+                                const uint16_t inv_q[64], int* dc_prev,
+                                const NtHuffLut* dc_lut, const NtHuffLut* ac_lut) {
+    int16_t qcoef[64];
+    ntj_fdct_quant_8x8(src, stride, inv_q, qcoef);
+
+    int dc = (int)qcoef[0];
     int diff = dc - *dc_prev;
     *dc_prev = dc;
     int sz = ntj_bit_size(diff);
@@ -230,7 +390,7 @@ static void ntj_encode_block(NtJpegWriter* w, const float block[64], const float
     }
     int zero_run = 0;
     for (int k = 1; k < 64; ++k) {
-        int val = qcoef[NTJ_ZIGZAG[k]];
+        int val = (int)qcoef[NTJ_ZIGZAG[k]];
         if (val == 0) {
             zero_run++;
             continue;
@@ -307,35 +467,23 @@ static size_t ntsc_jpeg_encode_yuv420(const uint8_t* y_plane, const uint8_t* cb_
 
     int dc_y = 0, dc_cb = 0, dc_cr = 0;
     int cw = w >> 1;
-    float blk[64];
 
     for (int my = 0; my < h; my += 16) {
         for (int mx = 0; mx < w; mx += 16) {
-            // 4 Y blocks (TL, TR, BL, BR)
-            for (int by = 0; by < 16; by += 8) {
-                for (int bx = 0; bx < 16; bx += 8) {
-                    for (int r = 0; r < 8; ++r) {
-                        const uint8_t* src = y_plane + (my + by + r) * w + (mx + bx);
-                        float* dst = blk + r * 8;
-                        for (int c = 0; c < 8; ++c) dst[c] = (float)src[c] - 128.0f;
-                    }
-                    ntj_encode_block(&wr, blk, g_ntj_tbl.inv_qy, &dc_y, &g_ntj_tbl.ydc, &g_ntj_tbl.yac);
-                }
-            }
-            // Cb block
-            for (int r = 0; r < 8; ++r) {
-                const uint8_t* src = cb_plane + ((my >> 1) + r) * cw + (mx >> 1);
-                float* dst = blk + r * 8;
-                for (int c = 0; c < 8; ++c) dst[c] = (float)src[c] - 128.0f;
-            }
-            ntj_encode_block(&wr, blk, g_ntj_tbl.inv_qc, &dc_cb, &g_ntj_tbl.cdc, &g_ntj_tbl.cac);
-            // Cr block
-            for (int r = 0; r < 8; ++r) {
-                const uint8_t* src = cr_plane + ((my >> 1) + r) * cw + (mx >> 1);
-                float* dst = blk + r * 8;
-                for (int c = 0; c < 8; ++c) dst[c] = (float)src[c] - 128.0f;
-            }
-            ntj_encode_block(&wr, blk, g_ntj_tbl.inv_qc, &dc_cr, &g_ntj_tbl.cdc, &g_ntj_tbl.cac);
+            // 4 Y blocks (TL, TR, BL, BR) directly from Y plane (zero float copy!)
+            ntj_encode_block_u8(&wr, y_plane + (my + 0) * w + (mx + 0), w,
+                                g_ntj_tbl.aan_inv_qy, &dc_y, &g_ntj_tbl.ydc, &g_ntj_tbl.yac);
+            ntj_encode_block_u8(&wr, y_plane + (my + 0) * w + (mx + 8), w,
+                                g_ntj_tbl.aan_inv_qy, &dc_y, &g_ntj_tbl.ydc, &g_ntj_tbl.yac);
+            ntj_encode_block_u8(&wr, y_plane + (my + 8) * w + (mx + 0), w,
+                                g_ntj_tbl.aan_inv_qy, &dc_y, &g_ntj_tbl.ydc, &g_ntj_tbl.yac);
+            ntj_encode_block_u8(&wr, y_plane + (my + 8) * w + (mx + 8), w,
+                                g_ntj_tbl.aan_inv_qy, &dc_y, &g_ntj_tbl.ydc, &g_ntj_tbl.yac);
+            // Cb & Cr blocks
+            ntj_encode_block_u8(&wr, cb_plane + (my >> 1) * cw + (mx >> 1), cw,
+                                g_ntj_tbl.aan_inv_qc, &dc_cb, &g_ntj_tbl.cdc, &g_ntj_tbl.cac);
+            ntj_encode_block_u8(&wr, cr_plane + (my >> 1) * cw + (mx >> 1), cw,
+                                g_ntj_tbl.aan_inv_qc, &dc_cr, &g_ntj_tbl.cdc, &g_ntj_tbl.cac);
         }
     }
 
@@ -404,6 +552,7 @@ typedef struct {
     float    iq_peak_ema;    // Adaptive 12-bit/16-bit IQ amplitude normalizer
     int      burst_mode;     // 1 = contiguous multi-field burst capture (always emit clean full field per burst!)
     int      burst_got_vsync;// 1 = anchored to first VSYNC in current burst (prevents vertically rolled partial fields)
+    int      burst_emitted;  // 1 = clean full field emitted in current burst (early-exit remaining burst samples!)
     float    snr_est_db;
     uint64_t frames_out;
     uint64_t fields_seen;
@@ -580,6 +729,7 @@ static inline void ntsc_demod_begin_burst(NtscDemod* d) {
     // Reset line/field framing at burst boundary while preserving AGC, sync/blank, and lock tracking!
     d->burst_mode = 1;
     d->burst_got_vsync = 0;
+    d->burst_emitted = 0;
     d->line_fill = 0;
     d->line_pos = 0.0;
     d->line_idx = 0;
@@ -606,9 +756,27 @@ static void ntsc_emit_field(NtscDemod* d) {
         const uint8_t* r1 = d->fld_y + y1 * NTSC_OUT_W;
         uint8_t* dst = d->out_y + y * NTSC_OUT_W;
         int fi = (int)(f * 256.0f);
+        if (fi < 0) fi = 0;
+        if (fi > 256) fi = 256;
         int fi0 = 256 - fi;
-        for (int x = 0; x < NTSC_OUT_W; ++x) {
-            dst[x] = (uint8_t)((r0[x] * fi0 + r1[x] * fi) >> 8);
+        if (fi == 0) {
+            memcpy(dst, r0, NTSC_OUT_W);
+        } else if (fi == 256) {
+            memcpy(dst, r1, NTSC_OUT_W);
+        } else {
+            int x = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            const uint8x8_t vfi0 = vdup_n_u8((uint8_t)fi0);
+            const uint8x8_t vfi1 = vdup_n_u8((uint8_t)fi);
+            for (; x + 8 <= NTSC_OUT_W; x += 8) {
+                uint16x8_t acc = vmull_u8(vld1_u8(r0 + x), vfi0);
+                acc = vmlal_u8(acc, vld1_u8(r1 + x), vfi1);
+                vst1_u8(dst + x, vshrn_n_u16(acc, 8));
+            }
+#endif
+            for (; x < NTSC_OUT_W; ++x) {
+                dst[x] = (uint8_t)((r0[x] * fi0 + r1[x] * fi) >> 8);
+            }
         }
     }
     int cw = NTSC_OUT_W >> 1;
@@ -625,6 +793,7 @@ static void ntsc_emit_field(NtscDemod* d) {
                                           NTSC_OUT_W, NTSC_OUT_H, d->jpeg_buf, sizeof(d->jpeg_buf));
     if (jlen > 0) {
         d->frames_out++;
+        d->burst_emitted = 1;
         d->frame_cb(d->jpeg_buf, jlen, d->frame_user);
     }
 }
@@ -633,21 +802,28 @@ static void ntsc_decode_line(NtscDemod* d, int line_num) {
     // Active visible NTSC field lines: 20..259 -> 0..239
     int vis = line_num - 20;
     if (vis < 0 || vis >= NTSC_FIELD_LINES) return;
+    // In burst mode while locked, skip decoding discarded partial lines before the first VSYNC
+    if (d->burst_mode && d->vsync_locked && !d->burst_got_vsync) return;
     // In continuous mode, skip heavy Y/C + resample on fields that won't be JPEG-encoded
     if (!d->burst_mode && d->frames_out >= 2 && ((d->fields_seen + 1ULL) & 3ULL) != 0 && d->vsync_locked) return;
     int n = d->line_fill;
     if (n < 120) return;
 
     // Anchor exact line timing to the raw HSYNC rising edge (exact t = 4.70 us in NTSC-M),
-    // eliminating sync_lpf group delay and horizontal trigger jitter across AM-VSB and FM-ATV!
+    // requiring sync-tip presence first so front-porch samples can NEVER false-trigger rise_idx!
     double us_to_s = d->fs_hz * 1e-6;
-    int search_end = (int)(9.0 * us_to_s);
+    int search_end = (int)(10.0 * us_to_s);
     if (search_end >= n - 2) search_end = n - 2;
     float edge_thr = d->sig_min + 0.20f * (d->sig_max - d->sig_min);
     int rise_idx = (int)(4.7 * us_to_s);
     double rise_f = (double)rise_idx;
     int found_rise = 0;
-    for (int i = (int)(1.0 * us_to_s); i < search_end; ++i) {
+    int saw_sync = 0;
+    for (int i = (int)(0.5 * us_to_s); i < search_end; ++i) {
+        if (!saw_sync) {
+            if (d->line_buf[i] <= edge_thr) saw_sync = 1;
+            continue;
+        }
         if (d->line_buf[i] > edge_thr && d->line_buf[i + 1] > edge_thr) {
             rise_idx = i;
             rise_f = (double)i;
@@ -712,11 +888,23 @@ static void ntsc_decode_line(NtscDemod* d, int line_num) {
     const float ya0 = d->y_notch_a0;
     const float ya1 = d->y_notch_a1;
     const int margin = 4;
-    for (int i = 0; i < n; ++i) {
-        if (i < 1 || i >= n - 1) {
-            y_notch[i] = d->line_buf[i];
-            c_bp[i] = 0.0f;
-        } else {
+    y_notch[0] = d->line_buf[0]; c_bp[0] = 0.0f;
+    y_notch[n - 1] = d->line_buf[n - 1]; c_bp[n - 1] = 0.0f;
+    {
+        int i = 1;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        const float32x4_t vya0 = vdupq_n_f32(ya0);
+        const float32x4_t vya1 = vdupq_n_f32(ya1);
+        for (; i + 4 <= n - 1; i += 4) {
+            float32x4_t xm = vld1q_f32(d->line_buf + i - 1);
+            float32x4_t x0 = vld1q_f32(d->line_buf + i);
+            float32x4_t xp = vld1q_f32(d->line_buf + i + 1);
+            float32x4_t yn = vmlaq_f32(vmulq_f32(vya0, x0), vya1, vaddq_f32(xm, xp));
+            vst1q_f32(y_notch + i, yn);
+            vst1q_f32(c_bp + i, vsubq_f32(x0, yn));
+        }
+#endif
+        for (; i < n - 1; ++i) {
             float yn = ya0 * d->line_buf[i] + ya1 * (d->line_buf[i - 1] + d->line_buf[i + 1]);
             y_notch[i] = yn;
             c_bp[i] = d->line_buf[i] - yn;
@@ -724,16 +912,22 @@ static void ntsc_decode_line(NtscDemod* d, int line_num) {
     }
 
     // Hann-windowed colorburst phase & amplitude on zero-DC chroma bandpass during back porch
-    // (5.3..7.8 us): windowing eliminates non-integer-cycle 2*f_sc ripple & edge transients,
-    // cutting line-to-line chroma phase/amplitude jitter to <0.02 deg!
+    // (5.3..7.8 us): fast 2nd-order recurrence avoids 30+ cosf() calls per line!
     float burst_cos = 0.0f, burst_sin = 0.0f;
     float burst_wsum = 0.0f;
     int burst_len = bp1 - bp0;
     if (d->color_en && burst_len > 6) {
-        const double inv_nm1 = 2.0 * M_PI / (double)(burst_len - 1);
+        const float step_w = (float)(2.0 * M_PI / (double)(burst_len - 1));
+        const float c_step = cosf(step_w);
+        const float two_c  = 2.0f * c_step;
+        float c_prev = c_step; // cos(-step_w)
+        float c_curr = 1.0f;   // cos(0)
         for (int k = 0; k < burst_len; ++k) {
             int i = bp0 + k;
-            float w = 0.5f - 0.5f * cosf((float)((double)k * inv_nm1));
+            float w = 0.5f - 0.5f * c_curr;
+            float c_next = two_c * c_curr - c_prev;
+            c_prev = c_curr;
+            c_curr = c_next;
             float ac = c_bp[i] * w;
             burst_cos += ac * d->fsc_cos[i];
             burst_sin += ac * d->fsc_sin[i];
@@ -792,11 +986,27 @@ static void ntsc_decode_line(NtscDemod* d, int line_num) {
         if (r1 >= n) r1 = n - 1;
         const float cos_phi = cosf(phi) * (2.0f * chroma_gain);
         const float sin_phi = sinf(phi) * (2.0f * chroma_gain);
-        for (int i = r0; i <= r1; ++i) {
-            float c0 = d->fsc_cos[i], s0 = d->fsc_sin[i];
-            float cb = c_bp[i];
-            u_raw[i] = cb * (s0 * cos_phi + c0 * sin_phi);
-            v_raw[i] = cb * (c0 * cos_phi - s0 * sin_phi);
+        {
+            int i = r0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            const float32x4_t vcphi = vdupq_n_f32(cos_phi);
+            const float32x4_t vsphi = vdupq_n_f32(sin_phi);
+            for (; i + 4 <= r1 + 1; i += 4) {
+                float32x4_t c0 = vld1q_f32(d->fsc_cos + i);
+                float32x4_t s0 = vld1q_f32(d->fsc_sin + i);
+                float32x4_t cb = vld1q_f32(c_bp + i);
+                float32x4_t ru = vmlaq_f32(vmulq_f32(s0, vcphi), c0, vsphi);
+                float32x4_t rv = vmlsq_f32(vmulq_f32(c0, vcphi), s0, vsphi);
+                vst1q_f32(u_raw + i, vmulq_f32(cb, ru));
+                vst1q_f32(v_raw + i, vmulq_f32(cb, rv));
+            }
+#endif
+            for (; i <= r1; ++i) {
+                float c0 = d->fsc_cos[i], s0 = d->fsc_sin[i];
+                float cb = c_bp[i];
+                u_raw[i] = cb * (s0 * cos_phi + c0 * sin_phi);
+                v_raw[i] = cb * (c0 * cos_phi - s0 * sin_phi);
+            }
         }
         // Exact analytical 3-tap 2*f_sc null, followed by 7-tap ~1.1 MHz binomial chroma LPF
         const float ub0 = d->uv_notch_b0;
@@ -805,20 +1015,70 @@ static void ntsc_decode_line(NtscDemod* d, int line_num) {
         float v_not[NTSC_MAX_LINE_SAMP];
         int n0 = (r0 + 1 > 1) ? (r0 + 1) : 1;
         int n1 = (r1 - 1 < n - 2) ? (r1 - 1) : (n - 2);
-        for (int i = n0; i <= n1; ++i) {
-            u_not[i] = ub0 * u_raw[i] + ub1 * (u_raw[i - 1] + u_raw[i + 1]);
-            v_not[i] = ub0 * v_raw[i] + ub1 * (v_raw[i - 1] + v_raw[i + 1]);
+        {
+            int i = n0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            const float32x4_t vub0 = vdupq_n_f32(ub0);
+            const float32x4_t vub1 = vdupq_n_f32(ub1);
+            for (; i + 4 <= n1 + 1; i += 4) {
+                float32x4_t um = vld1q_f32(u_raw + i - 1);
+                float32x4_t u0 = vld1q_f32(u_raw + i);
+                float32x4_t up = vld1q_f32(u_raw + i + 1);
+                vst1q_f32(u_not + i, vmlaq_f32(vmulq_f32(vub0, u0), vub1, vaddq_f32(um, up)));
+                float32x4_t vm = vld1q_f32(v_raw + i - 1);
+                float32x4_t v0 = vld1q_f32(v_raw + i);
+                float32x4_t vp = vld1q_f32(v_raw + i + 1);
+                vst1q_f32(v_not + i, vmlaq_f32(vmulq_f32(vub0, v0), vub1, vaddq_f32(vm, vp)));
+            }
+#endif
+            for (; i <= n1; ++i) {
+                u_not[i] = ub0 * u_raw[i] + ub1 * (u_raw[i - 1] + u_raw[i + 1]);
+                v_not[i] = ub0 * v_raw[i] + ub1 * (v_raw[i - 1] + v_raw[i + 1]);
+            }
         }
-        for (int i = i_start; i <= i_end; ++i) {
-            y_line[i] = (y_notch[i] - black_lvl) * inv_span;
-            if (i >= n0 + 3 && i <= n1 - 3) {
+        {
+            int b0 = (i_start > n0 + 3) ? i_start : (n0 + 3);
+            int b1 = (i_end < n1 - 3) ? i_end : (n1 - 3);
+            for (int i = i_start; i < b0 && i <= i_end; ++i) {
+                y_line[i] = (y_notch[i] - black_lvl) * inv_span;
+                u_line[i] = u_not[i];
+                v_line[i] = v_not[i];
+            }
+            int i = b0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            const float32x4_t vblk = vdupq_n_f32(black_lvl);
+            const float32x4_t vinv = vdupq_n_f32(inv_span);
+            const float32x4_t vc6  = vdupq_n_f32(6.0f);
+            const float32x4_t vc15 = vdupq_n_f32(15.0f);
+            const float32x4_t vc20 = vdupq_n_f32(20.0f);
+            const float32x4_t vc64 = vdupq_n_f32(1.0f / 64.0f);
+            for (; i + 4 <= b1 + 1; i += 4) {
+                vst1q_f32(y_line + i, vmulq_f32(vsubq_f32(vld1q_f32(y_notch + i), vblk), vinv));
+                float32x4_t us = vaddq_f32(vld1q_f32(u_not + i - 3), vld1q_f32(u_not + i + 3));
+                us = vmlaq_f32(us, vc6,  vaddq_f32(vld1q_f32(u_not + i - 2), vld1q_f32(u_not + i + 2)));
+                us = vmlaq_f32(us, vc15, vaddq_f32(vld1q_f32(u_not + i - 1), vld1q_f32(u_not + i + 1)));
+                us = vmlaq_f32(us, vc20, vld1q_f32(u_not + i));
+                vst1q_f32(u_line + i, vmulq_f32(us, vc64));
+                float32x4_t vs = vaddq_f32(vld1q_f32(v_not + i - 3), vld1q_f32(v_not + i + 3));
+                vs = vmlaq_f32(vs, vc6,  vaddq_f32(vld1q_f32(v_not + i - 2), vld1q_f32(v_not + i + 2)));
+                vs = vmlaq_f32(vs, vc15, vaddq_f32(vld1q_f32(v_not + i - 1), vld1q_f32(v_not + i + 1)));
+                vs = vmlaq_f32(vs, vc20, vld1q_f32(v_not + i));
+                vst1q_f32(v_line + i, vmulq_f32(vs, vc64));
+            }
+#endif
+            for (; i <= b1; ++i) {
+                y_line[i] = (y_notch[i] - black_lvl) * inv_span;
                 u_line[i] = (u_not[i-3] + 6.0f*u_not[i-2] + 15.0f*u_not[i-1] + 20.0f*u_not[i] +
                              15.0f*u_not[i+1] + 6.0f*u_not[i+2] + u_not[i+3]) * (1.0f / 64.0f);
                 v_line[i] = (v_not[i-3] + 6.0f*v_not[i-2] + 15.0f*v_not[i-1] + 20.0f*v_not[i] +
                              15.0f*v_not[i+1] + 6.0f*v_not[i+2] + v_not[i+3]) * (1.0f / 64.0f);
-            } else {
-                u_line[i] = u_not[i];
-                v_line[i] = v_not[i];
+            }
+            for (int j = b1 + 1; j <= i_end; ++j) {
+                if (j >= i_start) {
+                    y_line[j] = (y_notch[j] - black_lvl) * inv_span;
+                    u_line[j] = u_not[j];
+                    v_line[j] = v_not[j];
+                }
             }
         }
     } else {
@@ -830,31 +1090,57 @@ static void ntsc_decode_line(NtscDemod* d, int line_num) {
     }
 
     // Resample active line to 480 pixels (full-range JFIF Y 0..255) and 240 pixels (Cb/Cr)
+    // Pre-clamp & convert y_line[i_start..i_end] -> Q4 int16 [0..4080] via ARM NEON so the
+    // 480-pixel bilinear horizontal resample runs in pure branchless integer arithmetic!
+    int16_t y_q4[NTSC_MAX_LINE_SAMP];
+    {
+        int i = i_start;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        const float32x4_t vzero = vdupq_n_f32(0.0f);
+        const float32x4_t vmax  = vdupq_n_f32(4080.0f);
+        const float32x4_t v4080 = vdupq_n_f32(255.0f * 16.0f);
+        for (; i + 4 <= i_end + 1; i += 4) {
+            float32x4_t yv = vmulq_f32(vld1q_f32(y_line + i), v4080);
+            yv = vminq_f32(vmaxq_f32(yv, vzero), vmax);
+            int16x4_t q4 = vmovn_s32(vcvtq_s32_f32(yv));
+            vst1_s16(y_q4 + i, q4);
+        }
+#endif
+        for (; i <= i_end; ++i) {
+            float yv = y_line[i] * (255.0f * 16.0f);
+            if (yv <= 0.0f) y_q4[i] = 0;
+            else if (yv >= 4080.0f) y_q4[i] = 4080;
+            else y_q4[i] = (int16_t)(yv + 0.5f);
+        }
+    }
     uint8_t* dst_y = d->fld_y + vis * NTSC_OUT_W;
-    double step = act_len / (double)NTSC_OUT_W;
+    uint32_t pos_q16 = (uint32_t)(act0 * 65536.0);
+    const uint32_t step_q16 = (uint32_t)((act_len / (double)NTSC_OUT_W) * 65536.0);
     for (int x = 0; x < NTSC_OUT_W; ++x) {
-        double p = act0 + (double)x * step;
-        int idx = (int)p;
-        float f = (float)(p - (double)idx);
+        int idx = (int)(pos_q16 >> 16);
+        int f4  = (int)((pos_q16 >> 12) & 15U);
+        pos_q16 += step_q16;
         if (idx < i_start) idx = i_start;
         if (idx >= i_end) idx = i_end - 1;
-        float yv = y_line[idx] * (1.0f - f) + y_line[idx + 1] * f;
-        dst_y[x] = ntsc_clamp_u8(yv * 255.0f);
+        int y0 = (int)y_q4[idx];
+        int y1 = (int)y_q4[idx + 1];
+        dst_y[x] = (uint8_t)((y0 * (16 - f4) + y1 * f4 + 128) >> 8);
     }
     if ((vis & 1) == 0) {
         int cw = NTSC_OUT_W >> 1;
         uint8_t* dst_cb = d->fld_cb + (vis >> 1) * cw;
         uint8_t* dst_cr = d->fld_cr + (vis >> 1) * cw;
-        double cstep = act_len / (double)cw;
+        const uint32_t cstep_q16 = step_q16 << 1;
+        uint32_t cpos_q16 = (uint32_t)((act0 + 0.5 * (act_len / (double)cw)) * 65536.0);
+        const float u_to_cb = 255.0f * (0.564334f / 0.492111f);
+        const float v_to_cr = 255.0f * (0.713267f / 0.877283f);
         for (int x = 0; x < cw; ++x) {
-            int idx = (int)(act0 + ((double)x + 0.5) * cstep);
+            int idx = (int)(cpos_q16 >> 16);
+            cpos_q16 += cstep_q16;
             if (idx < i_start) idx = i_start;
             if (idx > i_end) idx = i_end;
-            // Convert NTSC U (0.492111*(B-Y)) & V (0.877283*(R-Y)) -> full-range JFIF Cb, Cr
-            float cb = 128.0f + u_line[idx] * (255.0f * (0.564334f / 0.492111f));
-            float cr = 128.0f + v_line[idx] * (255.0f * (0.713267f / 0.877283f));
-            dst_cb[x] = ntsc_clamp_u8(cb);
-            dst_cr[x] = ntsc_clamp_u8(cr);
+            dst_cb[x] = ntsc_clamp_u8(128.0f + u_line[idx] * u_to_cb);
+            dst_cr[x] = ntsc_clamp_u8(128.0f + v_line[idx] * v_to_cr);
         }
     }
 }
@@ -1091,6 +1377,216 @@ static void ntsc_demod_process_iq(NtscDemod* d, const int16_t* iq, size_t n_iq) 
         }
     }
     // Rough SNR estimate from sync-to-blank stability
+    float span = d->sig_max - d->sig_min;
+    d->snr_est_db = d->hsync_locked ? (12.0f + (d->color_locked ? 10.0f : 0.0f) + fminf(12.0f, span * 20.0f)) : 0.0f;
+}
+
+static inline void ntsc_s16_to_f32_scaled(const int16_t* src, float* dst, int n, float scale) {
+    int i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const float32x4_t vsc = vdupq_n_f32(scale);
+    for (; i + 8 <= n; i += 8) {
+        int16x8_t v = vld1q_s16(src + i);
+        float32x4_t lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(v)));
+        float32x4_t hi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(v)));
+        vst1q_f32(dst + i,     vmulq_f32(lo, vsc));
+        vst1q_f32(dst + i + 4, vmulq_f32(hi, vsc));
+    }
+#endif
+    for (; i < n; ++i) dst[i] = (float)src[i] * scale;
+}
+
+// Feed pre-demodulated 16-bit real CVBS samples from FPGA ntsc_rx_dsp (2 samples per 32-bit DMA word).
+// Skips all 9.6/14.4 MSPS IQ scaling, complex sound traps, carrier PLL, FM atan2, and audio NCO DSP!
+// Runs a 4x-decimated (2.4 / 3.6 MSPS) shift-only zero-multiply sync separator with zero-copy line
+// slicing directly out of cvbs_s16[], converting only the 240 active lines via ARM NEON!
+static inline void ntsc_demod_process_cvbs(NtscDemod* d, const int16_t* cvbs_s16, size_t n_samp) {
+    if (n_samp < 4) return;
+    float cvbs_scale;
+    if (d->mode == NTSC_MODE_FM_ATV) {
+        cvbs_scale = (float)(M_PI / 32768.0); // FPGA CORDIC [-32768..+32767] == [-pi..+pi] rad
+    } else {
+        int32_t blk_pk = 0;
+        for (size_t k = 0; k < n_samp; k += 16) {
+            int32_t av = abs((int)cvbs_s16[k]);
+            if (av > blk_pk) blk_pk = av;
+        }
+        float fpk = (float)blk_pk;
+        if (d->iq_peak_ema < 1.0f) d->iq_peak_ema = (fpk > 32.0f) ? fpk : 512.0f;
+        else if (fpk > 16.0f)      d->iq_peak_ema = d->iq_peak_ema * 0.85f + fpk * 0.15f;
+        cvbs_scale = 0.72f / ((d->iq_peak_ema > 32.0f) ? d->iq_peak_ema : 32.0f);
+    }
+
+    const double us_to_s  = d->fs_hz * 1e-6;
+    const double us_to_s4 = us_to_s * 0.25; // 4x decimated sync rate: 2.4 MSPS (AM) / 3.6 MSPS (FM)
+    const int min_hsync4     = (int)(2.5 * us_to_s4);
+    const int min_hsync_s    = min_hsync4 * 4;
+    const int vsync_trig4    = (int)(16.0 * us_to_s4);
+    const int line_win_lo4   = (int)(d->line_len * 0.78 * 0.25);
+    const int line_win_hi4   = (int)(d->line_len * 1.03 * 0.25);
+    const int vsync_cd_reset = (int)(d->line_len * 200.0 * 0.25);
+
+    // 1-pole leaky integrator with shift=6 (tau = 64 dec4 steps = 26.7 us @ 9.6M, 17.8 us @ 14.4M)
+    const int32_t vsync_thr_q16 = 32 << 16; // 50% of tau=64 (HSYNC <= 23%, VSYNC serration ~84%)
+    const int32_t vsync_rel_q16 = 16 << 16; // 25% of tau=64
+
+    const double f_to_q12 = 4096.0 / (double)cvbs_scale;
+    const float  q12_to_f = cvbs_scale * (1.0f / 4096.0f);
+    int32_t rng_min_q12 = (int32_t)llround(0.02 * f_to_q12);
+    if (rng_min_q12 < 1) rng_min_q12 = 1;
+
+    if (!d->agc_init) {
+        float c0 = (float)cvbs_s16[0] * cvbs_scale;
+        d->sync_lpf  = c0;
+        d->sig_min   = c0;
+        d->sig_max   = c0 + 0.05f;
+        d->sync_tip  = c0;
+        d->blank_lvl = c0 + 0.02f;
+        d->agc_init  = 1;
+    }
+
+    double sl_d = (double)d->sync_lpf * f_to_q12;
+    double mn_d = (double)d->sig_min  * f_to_q12;
+    double mx_d = (double)d->sig_max  * f_to_q12;
+    if (sl_d >  1.5e8) sl_d =  1.5e8; else if (sl_d < -1.5e8) sl_d = -1.5e8;
+    if (mn_d >  1.5e8) mn_d =  1.5e8; else if (mn_d < -1.5e8) mn_d = -1.5e8;
+    if (mx_d >  1.5e8) mx_d =  1.5e8; else if (mx_d < -1.5e8) mx_d = -1.5e8;
+
+    int32_t s_lpf          = (int32_t)llround(sl_d);
+    int32_t s_min          = (int32_t)llround(mn_d);
+    int32_t s_max          = (int32_t)llround(mx_d);
+    int32_t vsync_int_q16  = (int32_t)llround((double)d->vsync_int * 16384.0);
+    int     sync_run4      = d->sync_run >> 2;
+    int     in_vsync       = d->in_vsync;
+    int     vsync_cooldown = d->vsync_cooldown >> 2;
+    int     line_idx       = d->line_idx;
+    int     line_pos4      = ((int)d->line_pos) >> 2;
+    int     hsync_hits     = d->hsync_hits;
+    int     hsync_misses   = d->hsync_misses;
+    int     hsync_locked   = d->hsync_locked;
+    int     vsync_locked   = d->vsync_locked;
+    int     burst_mode     = d->burst_mode;
+    int     burst_got_vs   = d->burst_got_vsync;
+    size_t  line_start_k   = 0;
+
+    int cap_line = (line_idx >= 20 && line_idx < 20 + NTSC_FIELD_LINES &&
+                    !(burst_mode && vsync_locked && !burst_got_vs));
+
+    const size_t n4 = n_samp & ~(size_t)3U;
+    for (size_t k = 0; k < n4; k += 4) {
+        // 4-tap boxcar pre-LPF (nulls 3.58 MHz chroma & 4.5 MHz audio) + 1-pole shift LPF (zero multiplies!)
+        int32_t avg4 = (int32_t)cvbs_s16[k] + (int32_t)cvbs_s16[k + 1]
+                     + (int32_t)cvbs_s16[k + 2] + (int32_t)cvbs_s16[k + 3];
+        int32_t x_q12 = avg4 * 1024;
+        s_lpf += (x_q12 - s_lpf) >> 1;
+        int32_t sv = s_lpf;
+
+        if (sv < s_min) s_min += (sv - s_min) >> 3;
+        else            s_min += (sv - s_min) >> 12;
+        if (sv > s_max) s_max += (sv - s_max) >> 3;
+        else            s_max += (sv - s_max) >> 12;
+
+        int32_t rng = s_max - s_min;
+        if (rng < rng_min_q12) rng = rng_min_q12;
+        // 20.3% sync slice threshold: (1/8 + 1/16 + 1/64) * rng — zero multiplies!
+        int32_t s_thr = s_min + (rng >> 3) + (rng >> 4) + (rng >> 6);
+
+        int is_sync = (sv < s_thr) ? 1 : 0;
+        vsync_int_q16 = vsync_int_q16 - (vsync_int_q16 >> 6) + (is_sync << 16);
+        if (is_sync) sync_run4++;
+        else         sync_run4 = 0;
+
+        if (vsync_cooldown > 0) vsync_cooldown--;
+        if (!in_vsync && vsync_cooldown == 0 &&
+            (sync_run4 >= vsync_trig4 || vsync_int_q16 >= vsync_thr_q16)) {
+            in_vsync = 1;
+            vsync_cooldown = vsync_cd_reset;
+            vsync_locked = 1;
+            if (line_idx > 180 && (!burst_mode || burst_got_vs)) {
+                d->vsync_locked = vsync_locked;
+                d->hsync_locked = hsync_locked;
+                ntsc_emit_field(d);
+                if (burst_mode && d->burst_emitted) break;
+            }
+            burst_got_vs = 1;
+            line_idx = 3;
+            d->field_parity ^= 1;
+            cap_line = 0;
+        } else if (in_vsync && !is_sync && vsync_int_q16 < vsync_rel_q16) {
+            in_vsync = 0;
+        }
+
+        int trig_line = 0;
+        if (sync_run4 == min_hsync4 && line_pos4 > line_win_lo4) {
+            trig_line = 1;
+            hsync_hits++;
+            if (hsync_hits > 30) hsync_locked = 1;
+            hsync_misses = 0;
+        } else if (line_pos4 >= line_win_hi4) {
+            trig_line = 1;
+            hsync_misses++;
+            if (hsync_misses > 40) {
+                hsync_locked = 0;
+                vsync_locked = 0;
+                d->color_locked = 0;
+                hsync_hits = 0;
+            }
+        }
+
+        if (trig_line) {
+            if (cap_line && k > line_start_k) {
+                size_t raw_len = k - line_start_k;
+                int n_line = (raw_len > (size_t)NTSC_MAX_LINE_SAMP) ? NTSC_MAX_LINE_SAMP : (int)raw_len;
+                if (n_line >= 120) {
+                    d->sig_min = (float)s_min * q12_to_f;
+                    d->sig_max = (float)s_max * q12_to_f;
+                    d->vsync_locked = vsync_locked;
+                    d->burst_got_vsync = burst_got_vs;
+                    d->line_fill = n_line;
+                    ntsc_s16_to_f32_scaled(cvbs_s16 + line_start_k, d->line_buf, n_line, cvbs_scale);
+                    ntsc_decode_line(d, line_idx);
+                }
+            }
+            line_idx++;
+            if (line_idx >= 275) {
+                d->vsync_locked = vsync_locked;
+                d->hsync_locked = hsync_locked;
+                ntsc_emit_field(d);
+                line_idx = 0;
+            }
+            if (burst_mode && d->burst_emitted) break;
+            cap_line = (line_idx >= 20 && line_idx < 20 + NTSC_FIELD_LINES &&
+                        !(burst_mode && vsync_locked && !burst_got_vs));
+            if (sync_run4 == min_hsync4) {
+                line_pos4 = min_hsync4;
+                size_t back_s = (min_hsync_s > 4) ? (size_t)(min_hsync_s - 4) : 0;
+                line_start_k = (k >= back_s) ? (k - back_s) : 0;
+            } else {
+                line_pos4 = 0;
+                line_start_k = k;
+            }
+        } else {
+            line_pos4++;
+        }
+    }
+
+    d->sync_lpf        = (float)s_lpf * q12_to_f;
+    d->sig_min         = (float)s_min * q12_to_f;
+    d->sig_max         = (float)s_max * q12_to_f;
+    d->sync_thr        = d->sig_min + 0.20f * fmaxf(0.02f, d->sig_max - d->sig_min);
+    d->vsync_int       = (float)vsync_int_q16 * (1.0f / 16384.0f);
+    d->sync_run        = sync_run4 << 2;
+    d->in_vsync        = in_vsync;
+    d->vsync_cooldown  = vsync_cooldown << 2;
+    d->line_idx        = line_idx;
+    d->line_pos        = (double)(line_pos4 << 2);
+    d->line_fill       = 0;
+    d->hsync_hits      = hsync_hits;
+    d->hsync_misses    = hsync_misses;
+    d->hsync_locked    = hsync_locked;
+    d->vsync_locked    = vsync_locked;
+    d->burst_got_vsync = burst_got_vs;
+
     float span = d->sig_max - d->sig_min;
     d->snr_est_db = d->hsync_locked ? (12.0f + (d->color_locked ? 10.0f : 0.0f) + fminf(12.0f, span * 20.0f)) : 0.0f;
 }
